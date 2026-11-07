@@ -1,0 +1,6 @@
+# Preserve the existing bytes/line endings, including legacy Chinese comments.
+# Do not let the machine-wide core.autocrlf setting rewrite this baseline.
+* -text
+
+*.png binary
+*.hex binary

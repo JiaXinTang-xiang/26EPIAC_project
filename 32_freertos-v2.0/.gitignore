@@ -1,0 +1,40 @@
+# 已有目录备份继续保留在磁盘，不重复放进Git。
+/backups/
+/_analysis/
+
+# 编辑器、Keil界面布局和临时文件。保留uvprojx及含下载配置的uvoptx。
+.vscode/
+*.uvguix.*
+*.bak
+*.tmp
+*.swp
+*.uvprojx.bak
+*.uvoptx.bak
+__pycache__/
+*.pyc
+
+# 可重新生成的编译、调试和电脑测试输出。
+*.o
+*.obj
+*.d
+*.crf
+*.axf
+*.elf
+*.bin
+*.hex
+*.exe
+*.map
+*.lst
+*.lnp
+*.dep
+*.log
+*.build_log.htm
+/MDK-ARM/2026GongChuang/*
+/tests/**/*.ppm
+/tests/**/*.png
+/tests/runmap/oled-frames.txt
+
+# 当前版本保留可直接下载的固件、成功编译记录和最新OLED预览。
+!/MDK-ARM/2026GongChuang/2026GongChuang.hex
+!/MDK-ARM/runmap-feedback-fix-build.log
+!/tests/runmap/runmap-oled-preview.png
