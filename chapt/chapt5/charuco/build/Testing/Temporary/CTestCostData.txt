@@ -1,0 +1,2 @@
+physical_charuco_layout 1 0.207308
+---

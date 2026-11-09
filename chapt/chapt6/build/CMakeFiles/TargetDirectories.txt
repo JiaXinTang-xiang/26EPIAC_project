@@ -1,0 +1,3 @@
+/home/jiaxintang/桌面/work/chapt6/build/CMakeFiles/hw1_multithread.dir
+/home/jiaxintang/桌面/work/chapt6/build/CMakeFiles/edit_cache.dir
+/home/jiaxintang/桌面/work/chapt6/build/CMakeFiles/rebuild_cache.dir

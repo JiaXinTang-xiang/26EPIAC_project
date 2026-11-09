@@ -1,0 +1,24 @@
+Start testing: Oct 18 22:05 CST
+----------------------------------------------------------
+1/1 Testing: physical_charuco_layout
+1/1 Test: physical_charuco_layout
+Command: "/home/jiaxintang/桌面/work/chapt5/charuco/build/test_physical_board" "/home/jiaxintang/桌面/work/chapt5/charuco/my_charuco.jpg"
+Directory: /home/jiaxintang/桌面/work/chapt5/charuco/build
+"physical_charuco_layout" start time: Oct 18 22:05 CST
+Output:
+----------------------------------------------------------
+variant 0: 34 corners, maximum planar residual 0.74337 px
+variant 1: 34 corners, maximum planar residual 0.720284 px
+variant 2: 34 corners, maximum planar residual 0.71326 px
+variant 3: 34 corners, maximum planar residual 0.733651 px
+variant 4: 40 corners, maximum planar residual 0.481288 px
+variant 5: 31 corners, maximum planar residual 0.740601 px
+<end of output>
+Test time =   0.21 sec
+----------------------------------------------------------
+Test Passed.
+"physical_charuco_layout" end time: Oct 18 22:05 CST
+"physical_charuco_layout" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Oct 18 22:05 CST
