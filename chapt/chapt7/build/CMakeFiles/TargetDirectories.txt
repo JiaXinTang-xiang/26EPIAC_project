@@ -1,5 +1,0 @@
-/home/jiaxintang/桌面/work/chapt7/build/CMakeFiles/test_pack.dir
-/home/jiaxintang/桌面/work/chapt7/build/CMakeFiles/hw1_loopback.dir
-/home/jiaxintang/桌面/work/chapt7/build/CMakeFiles/hw2_corrupt_test.dir
-/home/jiaxintang/桌面/work/chapt7/build/CMakeFiles/edit_cache.dir
-/home/jiaxintang/桌面/work/chapt7/build/CMakeFiles/rebuild_cache.dir

@@ -1,3 +1,0 @@
-/home/jiaxintang/桌面/work/chapt8/build/CMakeFiles/prop_vision_node.dir
-/home/jiaxintang/桌面/work/chapt8/build/CMakeFiles/edit_cache.dir
-/home/jiaxintang/桌面/work/chapt8/build/CMakeFiles/rebuild_cache.dir
