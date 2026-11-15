@@ -1,0 +1,173 @@
+"""115200串口后台轮询和请求会话；唯一串口线程收发，主线程只提交结果。"""
+
+from collections import deque
+import struct
+import threading
+import time
+
+from uart_protocol import (
+    CMD_ACK, CMD_ECHO, CMD_MODE, CMD_QUERY, MODE_TASKS, TASK_MODES,
+    FrameParser, ModeRequest, encode_result, pack_frame,
+)
+
+
+class VisionSession:
+    """独立于硬件的通信会话，锁保护模式/结果，不缓存待发送视频帧。"""
+
+    def __init__(self, send_hz=10, max_age_s=0.5):
+        self.interval = 1 / send_hz
+        self.max_age_s = max_age_s
+        self.lock = threading.RLock()
+        self.request = ModeRequest(0, None, 0, "startup")
+        self.pending = None
+        self.latest = None
+        self.controls = deque(maxlen=64)
+        self.next_send = 0.0
+        self.qr_sent = False
+        self.query_pending = False
+        self.poll_next = 0.0
+
+    def _switch(self, mode, request_id, source):
+        """锁内开始新一代请求，立即撤销旧帧、旧查询和旧二维码发送锁存。"""
+        self.request = ModeRequest(self.request.generation + 1, mode, request_id, source)
+        self.pending = self.request
+        self.latest = None
+        self.next_send = 0.0
+        self.qr_sent = False
+        self.query_pending = False
+        return self.request
+
+    def keyboard_mode(self, mode):
+        """键盘调试使用请求号0，最后生效的键盘/串口事件接管当前模式。"""
+        with self.lock:
+            request = self._switch(mode, 0, "keyboard")
+            self.controls.clear()
+            # 通知串口工具当前是键盘接管，不把本地结果误认成上一条主控请求。
+            self.controls.append(pack_frame(CMD_ACK, struct.pack("<HBB", 0, MODE_TASKS[mode], 4)))
+            return request
+
+    def handle(self, command, payload, now):
+        """后台收到完整好帧后分发；未知命令/错长度静默丢弃，不影响识别。"""
+        with self.lock:
+            if command == CMD_MODE and len(payload) == 4:
+                task, target, request_id = struct.unpack("<BBH", payload)
+                code = 1 if task not in TASK_MODES else 2 if target != 0 else 3 if request_id == 0 else 0
+                if code == 0:
+                    # 每条有效模式帧都是一次新观察；重复发送也会清空历史。
+                    self._switch(TASK_MODES[task], request_id, "serial")
+                self.controls.append(pack_frame(CMD_ACK, struct.pack("<HBB", request_id, task, code)))
+            elif command == CMD_QUERY and len(payload) == 2:
+                request_id = struct.unpack("<H", payload)[0]
+                if self.request.mode is not None and request_id == self.request.request_id:
+                    self.query_pending = True
+            elif command == CMD_ECHO:
+                self.controls.append(pack_frame(CMD_ECHO, payload))
+
+    def take_request(self):
+        """主循环取得最新模式请求；快速连发时只观察最终模式，ACK仍逐条回传。"""
+        with self.lock:
+            request, self.pending = self.pending, None
+            return request
+
+    def publish(self, generation, result):
+        """主循环提交测量；模型推理期间已换请求时丢弃本帧。"""
+        with self.lock:
+            if generation == self.request.generation and result.get("mode") == self.request.mode:
+                self.latest = result
+
+    def disconnected(self):
+        """断开时停止通信会话，主循环退回待机；重连不自动重放之前的动作请求。"""
+        with self.lock:
+            self.controls.clear()
+            if self.request.source != "disconnect" or self.request.mode is not None:
+                self._switch(None, 0, "disconnect")
+
+    def _next_packet(self, now):
+        """锁内选包；控制应答优先，定位最多10Hz，确认二维码自动只发一次。"""
+        if self.controls:
+            return self.controls.popleft()
+        request = self.request
+        if request.mode is None:
+            return None
+        poll = self.query_pending and now >= self.poll_next
+        if now < self.next_send or (not poll and request.mode == "qr" and self.qr_sent):
+            return None
+        result = self.latest or {"mode": request.mode, "status": "waiting", "valid": False}
+        packet = encode_result(request.mode, request.request_id, result, now, self.max_age_s)
+        if poll:
+            self.query_pending = False
+            self.poll_next = now + self.interval
+        self.next_send = now + self.interval
+        if request.mode == "qr" and packet[5] == 0:
+            self.qr_sent = True
+        return packet
+
+    def transmit(self, writer, now):
+        """串口线程唯一发送入口；持锁进行有界短写，确保换请求后不会发旧坐标。
+
+        writer 必须有写超时，成功返回完整长度。写失败由链路关闭连接并清空会话，
+        不在新连接上接着发送旧半包。
+        """
+        with self.lock:
+            packet = self._next_packet(now)
+            if packet is None:
+                return False
+            if writer(packet) != len(packet):
+                raise OSError("串口未写完一帧")
+            return True
+
+
+class SerialLink:
+    """独立线程以10ms周期检查接收/发送，串口异常后重连原端口。"""
+
+    def __init__(self, port, session):
+        """port 由用户显式指定；115200、8N1、无流控，禁止自动探测其他端口。"""
+        self.port, self.session = port, session
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def start(self):
+        """仅串口启用时导入 pyserial；未启用串口时不要求此依赖。"""
+        import serial
+
+        self.serial_module = serial
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        """接收不阻塞主界面；故障同类只提示一次，连接恢复时中文提示。"""
+        last_error = None
+        while not self.stop_event.is_set():
+            parser = FrameParser()
+            uart = None
+            try:
+                uart = self.serial_module.Serial(
+                    self.port, 115200, bytesize=8, parity="N", stopbits=1,
+                    timeout=0, write_timeout=0.1, xonxoff=False, rtscts=False,
+                    dsrdtr=False, exclusive=True,
+                )
+                print(f"串口已连接：{self.port}，115200。", flush=True)
+                last_error = None
+                while not self.stop_event.is_set():
+                    data = uart.read(min(max(uart.in_waiting, 1), 4096))
+                    now = time.monotonic()
+                    for command, payload in parser.feed(data, now):
+                        self.session.handle(command, payload, now)
+                    self.session.transmit(uart.write, now)
+                    self.stop_event.wait(0.01)
+            except (self.serial_module.SerialException, OSError) as exc:
+                detail = str(exc)
+                if detail != last_error:
+                    print(f"串口未连接或已断开：{detail}；正在重试。", flush=True)
+                    last_error = detail
+                self.session.disconnected()
+            finally:
+                if uart is not None:
+                    uart.close()
+            self.stop_event.wait(1.0)
+
+    def close(self):
+        """退出时停止轮询并等待线程释放端口。"""
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)

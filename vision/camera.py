@@ -1,0 +1,83 @@
+"""双 USB 相机独立采集，始终只保留最新帧，不在推理后积压队列。"""
+
+from dataclasses import dataclass
+import threading
+import time
+
+import cv2
+
+
+@dataclass(frozen=True)
+class CameraFrame:
+    """一帧 BGR 图；timestamp 为读帧完成时的单调秒数，非硬件曝光时间。"""
+
+    image: object
+    sequence: int
+    timestamp: float
+
+
+class CameraStream:
+    """每台相机一个采集线程；断开后清帧重试，不自动换成其他相机。"""
+
+    def __init__(self, device, width, height, fps):
+        """device 使用稳定 by-id 路径；严格检查实际图像尺寸，不强制拉伸。"""
+        self.device = device
+        self.width, self.height, self.fps = width, height, fps
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._latest = None
+        self._error = "等待相机"
+        self._sequence = 0
+
+    def start(self):
+        """开始后台采集；必须在退出时调用 close。"""
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def snapshot(self):
+        """返回最新帧和当前错误；主线程只读图像，不在原图上画标记。"""
+        with self._lock:
+            return self._latest, self._error
+
+    def _invalidate(self, detail):
+        """错误发生即删除旧帧，阻止断开后继续输出旧坐标。"""
+        with self._lock:
+            self._latest, self._error = None, detail
+
+    def _run(self):
+        """相机线程独占 VideoCapture，失败后等待一秒再尝试同一设备。"""
+        while not self._stop.is_set():
+            cap = cv2.VideoCapture()
+            try:
+                if not cap.open(self.device, cv2.CAP_V4L2):
+                    raise RuntimeError(f"无法打开相机: {self.device}")
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                cap.set(cv2.CAP_PROP_FPS, self.fps)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                while not self._stop.is_set():
+                    ok, frame = cap.read()
+                    timestamp = time.monotonic()
+                    if not ok or frame is None:
+                        raise RuntimeError("相机读帧失败")
+                    if frame.shape[:2] != (self.height, self.width):
+                        raise RuntimeError(f"相机尺寸不符: {frame.shape[1]}x{frame.shape[0]}")
+                    with self._lock:
+                        self._sequence += 1
+                        self._latest = CameraFrame(frame, self._sequence, timestamp)
+                        self._error = ""
+            except (cv2.error, RuntimeError) as exc:
+                self._invalidate(str(exc))
+            finally:
+                cap.release()
+            self._stop.wait(1.0)
+
+    def close(self):
+        """请求停止；不从其他线程强制 release 正在读帧的相机。"""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                print(f"相机驱动仍在等待读帧，进程退出时释放: {self.device}", flush=True)

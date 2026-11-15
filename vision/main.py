@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""键盘三模式视觉入口：1 HJ 扫码，2 Generic 物料，3 Generic 编号靶。"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+
+import cv2
+import numpy as np
+
+from camera import CameraStream
+from recognition import QrDetector, YoloDetector
+from serial_link import SerialLink, VisionSession
+
+
+MODES = {"1": "qr", "2": "material", "3": "ring"}
+MODE_LABELS = {None: "WAITING", "qr": "1 QR / HJ", "material": "2 MATERIAL / Generic",
+               "ring": "3 RING / Generic"}
+MODE_NAMES = {None: "待机", "qr": "二维码识别（HJ）", "material": "原料区物料识别（Generic）",
+              "ring": "空靶定位（Generic）"}
+WINDOW = "Vision - 1 QR | 2 Material | 3 Ring | Esc Exit"
+
+
+def load_config(path):
+    """读取并校验统一配置；权重路径相对于配置文件，而非终端工作目录。"""
+    path = Path(path).resolve()
+    config = json.loads(path.read_text(encoding="utf-8"))
+    capture = config["capture"]
+    for name in ("width", "height", "fps"):
+        if type(capture[name]) is not int or capture[name] <= 0:
+            raise ValueError(f"capture.{name} 必须为正整数")
+    if not 0 < capture["max_frame_age_s"] < float("inf"):
+        raise ValueError("max_frame_age_s 必须为有限正数")
+    for name in ("work", "qr"):
+        if not isinstance(config["cameras"][name], str) or not config["cameras"][name]:
+            raise ValueError("相机必须指定设备路径")
+    if config["cameras"]["work"] == config["cameras"]["qr"]:
+        raise ValueError("作业和扫码相机不能使用同一路径")
+    for model in config["models"].values():
+        model["weights"] = (path.parent / model["weights"]).resolve()
+        if not model["weights"].is_file():
+            raise ValueError(f"权重不存在: {model['weights']}")
+        if not 0 < model["confidence"] <= 1:
+            raise ValueError("模型 confidence 应在 (0,1] 内")
+    inference = config["inference"]
+    if type(inference["image_size"]) is not int or inference["image_size"] <= 0:
+        raise ValueError("image_size 必须为正整数")
+    if not 0 < inference["iou"] <= 1:
+        raise ValueError("iou 应在 (0,1] 内")
+    qr = config["qr"]
+    if type(qr["confirmation_frames"]) is not int or qr["confirmation_frames"] < 1:
+        raise ValueError("confirmation_frames 必须为正整数")
+    if not 0 < qr["max_gap_s"] < float("inf"):
+        raise ValueError("max_gap_s 必须为有限正数")
+    return config
+
+
+def empty_result(mode, status, detail=""):
+    """构造不携带旧位置/任务的无效结果；每次错误或模式切换重新构造。"""
+    return {
+        "mode": mode, "status": status, "valid": False,
+        "coordinate_space": "raw_image_px", "detections": [],
+        "frame_id": None, "read_time_monotonic_s": None,
+        "data_age_ms": None, "processing_ms": None, "detail": detail,
+    }
+
+
+def expire_result(result, now, max_age_s):
+    """在推理后和每次显示前检查年龄，旧画面不继续作为有效位置/扫码结果。"""
+    timestamp = result.get("read_time_monotonic_s")
+    if timestamp is None:
+        return result
+    age = now - timestamp
+    if age > max_age_s:
+        expired = empty_result(result["mode"], "stale", "画面或推理结果已过期")
+        expired.update(frame_id=result["frame_id"], read_time_monotonic_s=timestamp,
+                       data_age_ms=round(age * 1000, 1),
+                       processing_ms=result.get("processing_ms"))
+        return expired
+    result["data_age_ms"] = round(age * 1000, 1)
+    return result
+
+
+def process_frame(packet, mode, yolo, qr):
+    """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
+    started = time.monotonic()
+    result = empty_result(mode, "not_found")
+    result.update(frame_id=packet.sequence, read_time_monotonic_s=packet.timestamp)
+    if mode == "qr":
+        qr_result = qr.detect(packet.image, packet.timestamp)
+        result.update(qr_result)
+        # 格式合法但未达到多帧确认，也不能当作已确认任务使用。
+        result["valid"] = qr_result["confirmed"]
+    else:
+        detections = yolo.detect(packet.image, mode)
+        result.update(
+            detections=[item.to_dict() for item in detections],
+            status="detected_coarse" if detections else "not_found",
+            valid=bool(detections), point_method="bbox_center_coarse",
+        )
+    result["processing_ms"] = round((time.monotonic() - started) * 1000, 1)
+    return result
+
+
+def report_camera_problem(result, previous_problem):
+    """终端仅提示实际相机故障，同一故障不重复刷屏；识别结果只在窗口显示。"""
+    problem = None
+    if result["status"] == "camera_error" and result["detail"] != "等待相机":
+        problem = result["detail"]
+    if problem and problem != previous_problem:
+        print(f"相机异常：{problem}；正在重试连接。", flush=True)
+    return problem
+
+
+def draw_view(image, result, fps, size):
+    """原图等尺寸显示，右侧单独显示状态；英文 UI 避免依赖中文字体。"""
+    width, height = size
+    if image is None:
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+    else:
+        frame = image.copy()
+    for item in result.get("detections", []):
+        x1, y1, x2, y2 = (int(round(value)) for value in item["bbox"])
+        u, v = (int(round(value)) for value in item["center"])
+        color = (0, 220, 255) if item["competition_id"] is None else (80, 240, 80)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.drawMarker(frame, (u, v), color, cv2.MARKER_CROSS, 14, 2)
+        label = f"{item['name']} {item['confidence']:.2f} ({u},{v})"
+        cv2.putText(frame, label, (x1, max(17, y1 - 7)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+    for polygon in result.get("polygons", []):
+        cv2.polylines(frame, [np.asarray(polygon, dtype=np.int32)], True, (0, 220, 255), 2)
+    panel = np.zeros((height, 460, 3), dtype=np.uint8)
+    lines = [
+        MODE_LABELS[result["mode"]],
+        "1 QR | 2 Material | 3 Ring | Esc Exit",
+        f"Status: {result['status']}  Valid: {result['valid']}",
+        f"Processing FPS: {fps:.1f}",
+        f"Age: {result.get('data_age_ms')} ms  Infer: {result.get('processing_ms')} ms",
+        "RAW pixels: origin top-left, u right, v down",
+        "BBOX CENTER = COARSE, NOT calibrated grasp",
+        "Coarse pixels only / No motion control",
+    ]
+    if result["mode"] == "qr":
+        lines.extend([
+            f"Task: {str(result.get('text') or '-')[:40]}",
+            f"Confirmation frames: {result.get('confirmation_count', 0)}",
+        ])
+        for name, values in (result.get("task") or {}).items():
+            lines.append(f"{name}: {values}")
+    else:
+        lines.append(f"Objects: {len(result['detections'])}")
+        for item in result["detections"]:
+            identity = "TEST/UNKNOWN" if item["competition_id"] is None else f"ID={item['competition_id']}"
+            u, v = item["center"]
+            lines.append(f"{item['name']} {identity} ({u:.1f},{v:.1f})")
+    max_lines = (height - 15) // 24
+    if len(lines) > max_lines:
+        lines = lines[:max_lines - 1] + ["... more objects marked in image"]
+    for index, line in enumerate(lines):
+        cv2.putText(panel, line, (10, 22 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48, (220, 220, 220), 1, cv2.LINE_AA)
+    return np.hstack((frame, panel))
+
+
+def parse_args():
+    """命令行只提供调参和有界诊断；默认进入等待按键界面。"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
+    parser.add_argument("--mode", choices=("qr", "material", "ring"), help="启动时直接进入指定模式")
+    parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
+    parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
+    parser.add_argument("--headless", action="store_true", help="不显示窗口，仅用于终端诊断")
+    parser.add_argument("--max-frames", type=int, default=0, help="处理指定帧数后退出，0 为不限")
+    parser.add_argument("--duration", type=float, default=0, help="运行指定秒数后退出，0 为不限")
+    args = parser.parse_args()
+    if args.headless and ((args.mode is None and not args.serial_port)
+                          or (args.max_frames <= 0 and args.duration <= 0)):
+        parser.error("headless 须指定 --mode 或 --serial-port，另指定正数 --max-frames 或 --duration")
+    if args.max_frames < 0 or args.duration < 0 or not np.isfinite(args.duration):
+        parser.error("诊断帧数/时长不能为负数，时长须为有限数")
+    return args
+
+
+def run(args):
+    """双路采集、单路识别；模式切换清历史，关闭窗口也可正常退出。"""
+    config = load_config(args.config)
+    if args.device is not None:
+        config["inference"]["device"] = args.device
+    capture = config["capture"]
+    cameras = {
+        name: CameraStream(device, capture["width"], capture["height"], capture["fps"])
+        for name, device in config["cameras"].items()
+    }
+    yolo = YoloDetector(config["models"], config["inference"])
+    qr = QrDetector(config["qr"])
+    session = VisionSession(send_hz=10, max_age_s=capture["max_frame_age_s"])
+    link = SerialLink(args.serial_port, session) if args.serial_port else None
+    generation = session.keyboard_mode(args.mode).generation if args.mode is not None else 0
+    mode = args.mode
+    result = empty_result(mode, "waiting")
+    view_image = None
+    last_sequence = None
+    last_problem, last_processed = None, None
+    fps, processed = 0.0, 0
+    started = time.monotonic()
+    mode_started = started
+    print("按图像窗口中的 1 扫码 / 2 物料 / 3 空靶 / Esc 退出。", flush=True)
+    if mode is not None:
+        print(f"当前模式：{MODE_NAMES[mode]}。", flush=True)
+    try:
+        if not args.headless:
+            # pip OpenCV 导入时会覆盖 QT_QPA_FONTDIR，需在导入后修正缺失目录。
+            font_dir = os.environ.get("QT_QPA_FONTDIR")
+            system_fonts = Path("/usr/share/fonts/truetype/dejavu")
+            if font_dir and not Path(font_dir).is_dir() and system_fonts.is_dir():
+                os.environ["QT_QPA_FONTDIR"] = str(system_fonts)
+            cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+        for camera in cameras.values():
+            camera.start()
+        if link is not None:
+            link.start()
+        while True:
+            now = time.monotonic()
+            if args.duration and now - started >= args.duration:
+                break
+            request = session.take_request()
+            if request is not None:
+                mode, generation = request.mode, request.generation
+                qr.reset()
+                result = empty_result(mode, "waiting")
+                view_image, last_sequence, last_processed = None, None, None
+                mode_started = time.monotonic()
+                fps = 0.0
+                if request.source != "keyboard":
+                    source = "串口断开" if request.source == "disconnect" else "主控指令"
+                    print(f"{source}：{MODE_NAMES[mode]}。", flush=True)
+            if mode is not None:
+                camera = cameras["qr" if mode == "qr" else "work"]
+                packet, error = camera.snapshot()
+                if packet is None:
+                    result = empty_result(mode, "camera_error", error)
+                    view_image = None
+                    qr.reset()
+                elif now - packet.timestamp > capture["max_frame_age_s"]:
+                    result = empty_result(mode, "stale", "采集帧过期")
+                    view_image = None
+                    qr.reset()
+                elif packet.sequence != last_sequence and packet.timestamp >= mode_started:
+                    last_sequence = packet.sequence
+                    result = process_frame(packet, mode, yolo, qr)
+                    view_image = packet.image
+                    processed += 1
+                    finished = time.monotonic()
+                    if last_processed is not None:
+                        fps = 1.0 / max(finished - last_processed, 1e-6)
+                    last_processed = finished
+                result = expire_result(result, time.monotonic(), capture["max_frame_age_s"])
+                # 推理过程中相机可能已经断开；本轮结果也应作废。
+                _, current_error = camera.snapshot()
+                if current_error:
+                    result = empty_result(mode, "camera_error", current_error)
+                    view_image = None
+                if result["status"] in ("stale", "camera_error"):
+                    qr.reset()
+                last_problem = report_camera_problem(result, last_problem)
+                session.publish(generation, result)
+            if args.headless:
+                time.sleep(0.005)
+            else:
+                cv2.imshow(WINDOW, draw_view(
+                    view_image, result, fps, (capture["width"], capture["height"]),
+                ))
+                key = cv2.waitKey(10) & 0xFF
+                if key == 27 or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+                selected = MODES.get(chr(key))
+                if selected is not None:
+                    session.keyboard_mode(selected)
+                    print(f"已切换：{MODE_NAMES[selected]}。", flush=True)
+            if args.max_frames and processed >= args.max_frames:
+                break
+    finally:
+        if link is not None:
+            link.close()
+        for camera in cameras.values():
+            camera.close()
+        if not args.headless:
+            cv2.destroyAllWindows()
+
+
+def main():
+    """集中报告依赖/配置/推理错误；不悄悄降级到其他相机或旧结果。"""
+    try:
+        run(parse_args())
+    except KeyboardInterrupt:
+        print("已停止。")
+    except (OSError, ValueError, KeyError, RuntimeError, ImportError, cv2.error) as exc:
+        print(f"视觉程序错误: {exc}", flush=True)
+        raise SystemExit(1) from exc
+
+
+if __name__ == "__main__":
+    main()

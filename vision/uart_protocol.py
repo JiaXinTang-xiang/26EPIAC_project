@@ -1,0 +1,165 @@
+"""沿用 UART_YC 帧格式的 v0.2 协议；纯字节逻辑，不操作串口和相机。"""
+
+from dataclasses import dataclass
+import math
+import struct
+import time
+
+from recognition import parse_task_code
+
+
+SOF_HOST, SOF_MCU, TAIL = 0xA5, 0xA6, 0x5A
+CMD_MODE, CMD_ACK, CMD_QUERY = 0x01, 0x02, 0x03
+CMD_QR, CMD_MATERIAL, CMD_RING, CMD_ECHO = 0x10, 0x12, 0x13, 0x7F
+TASK_MODES = {0x00: None, 0x09: "qr", 0x02: "material", 0x03: "ring"}
+MODE_TASKS = {value: key for key, value in TASK_MODES.items()}
+RESULT_COMMANDS = {"qr": CMD_QR, "material": CMD_MATERIAL, "ring": CMD_RING}
+
+# 业务状态；OK 仅代表新鲜检测/已确认二维码，不表示停稳或允许抓取。
+OK, NOT_FOUND, WAITING, CAMERA_ERROR, STALE, INVALID, AMBIGUOUS, OVERFLOW = range(8)
+STATUS_CODES = {
+    "detected_coarse": OK, "confirmed": OK, "not_found": NOT_FOUND,
+    "waiting": WAITING, "confirming": WAITING, "camera_error": CAMERA_ERROR,
+    "stale": STALE, "invalid": INVALID, "ambiguous": AMBIGUOUS,
+}
+
+
+def crc16(data):
+    """CRC16/Modbus，初值 FFFF，多项式 A001，与 UART_YC 的 C/C++ 一致。"""
+    value = 0xFFFF
+    for byte in data:
+        value ^= byte
+        for _ in range(8):
+            value = (value >> 1) ^ (0xA001 if value & 1 else 0)
+    return value
+
+
+def pack_frame(command, payload=b"", direction=SOF_HOST):
+    """打包 LEN/CMD/PAYLOAD 的 CRC，帧长 LEN+6；多字节字段由调用方小端编码。"""
+    payload = bytes(payload)
+    if direction not in (SOF_HOST, SOF_MCU) or not 0 <= command <= 255:
+        raise ValueError("帧方向或命令字非法")
+    if len(payload) > 255:
+        raise ValueError("数据区超过255字节")
+    body = bytes((len(payload), command)) + payload
+    return bytes((direction,)) + body + struct.pack("<H", crc16(body)) + bytes((TAIL,))
+
+
+class FrameParser:
+    """有界缓冲流式解析，支持分包/粘包/噪声；坏帧逐字节找下一合法帧。
+
+    timeout_s 是一帧从首次进入缓冲起的期限；单帧最多261字节。
+    接收轮询即使没有新字节也应调用 feed(b'')，以清除半帧。
+    """
+
+    def __init__(self, direction=SOF_MCU, timeout_s=0.2):
+        self.direction = direction
+        self.timeout_s = timeout_s
+        self.reset()
+
+    def reset(self):
+        """断线时清空半帧，禁止跨重连拼包。"""
+        self.buffer = bytearray()
+        self.started = None
+
+    def feed(self, data, now=None):
+        """输入任意字节块，返回 [(command, payload), ...]；不打印错误帧。"""
+        now = time.monotonic() if now is None else now
+        if self.started is not None and now - self.started > self.timeout_s:
+            # 扔掉阻塞的候选帧头，仍尝试保留后续完整帧。
+            del self.buffer[:1]
+            self.started = None
+        self.buffer.extend(data)
+        frames = []
+        while self.buffer:
+            index = self.buffer.find(bytes((self.direction,)))
+            if index < 0:
+                self.buffer.clear()
+                break
+            if index:
+                del self.buffer[:index]
+                self.started = None
+            if self.started is None:
+                self.started = now
+            if len(self.buffer) < 3:
+                break
+            size = self.buffer[1] + 6
+            command = self.buffer[2]
+            # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
+            expected = {CMD_MODE: 4, CMD_QUERY: 2}
+            if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
+                del self.buffer[0]
+                self.started = None
+                continue
+            if len(self.buffer) < size:
+                break
+            candidate = self.buffer[:size]
+            checksum = struct.unpack("<H", candidate[-3:-1])[0]
+            if candidate[-1] == TAIL and crc16(candidate[1:-3]) == checksum:
+                frames.append((command, bytes(candidate[3:-3])))
+                del self.buffer[:size]
+            else:
+                del self.buffer[0]
+            self.started = None
+        return frames
+
+
+@dataclass(frozen=True)
+class ModeRequest:
+    """本地主循环的模式请求；generation 防止切模式时正在推理的旧帧泄漏。"""
+
+    generation: int
+    mode: str | None
+    request_id: int
+    source: str
+
+
+def encode_result(mode, request_id, result, now, max_age_s):
+    """生成一帧结果。发包前再次检查新鲜度，不把旧坐标排队发送。
+
+    定位：u16请求号/u8状态/u8数量/重复(u8身份,i16 u,i16 v)。
+    二维码：u16请求号/u8状态/12个数字字节，无效时12字节全零。
+    """
+    status = STATUS_CODES.get(result.get("status"), WAITING)
+    timestamp = result.get("read_time_monotonic_s")
+    if status == OK:
+        if result.get("mode") != mode or not result.get("valid"):
+            status = WAITING
+        elif timestamp is None or not math.isfinite(timestamp) or not 0 <= now - timestamp <= max_age_s:
+            status = STALE
+    if mode == "qr":
+        digits = bytes(12)
+        if status == OK:
+            try:
+                text = result["text"]
+                parse_task_code(text)
+                if not result.get("confirmed"):
+                    raise ValueError("未确认二维码")
+                digits = bytes(int(char) for char in text if char != "+")
+            except (KeyError, TypeError, ValueError):
+                status = INVALID
+        payload = struct.pack("<HB", request_id, status) + digits
+    else:
+        records = []
+        if status == OK:
+            items = result.get("detections", [])
+            if len(items) > 50:
+                status = OVERFLOW
+            else:
+                for item in items:
+                    identity = item["competition_id"]
+                    identity = 0 if identity is None else identity
+                    u, v = item["center"]
+                    limit = 6 if mode == "material" else 3
+                    if (not isinstance(identity, int) or not 0 <= identity <= limit
+                            or not math.isfinite(u) or not math.isfinite(v)
+                            or not 0 <= u <= 32767 or not 0 <= v <= 32767):
+                        status = INVALID
+                        break
+                    records.append(struct.pack("<Bhh", identity, int(u + 0.5), int(v + 0.5)))
+                if not records and status == OK:
+                    status = NOT_FOUND
+        if status != OK:
+            records = []
+        payload = struct.pack("<HBB", request_id, status, len(records)) + b"".join(records)
+    return pack_frame(RESULT_COMMANDS[mode], payload)

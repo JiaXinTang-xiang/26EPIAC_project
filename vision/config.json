@@ -1,0 +1,18 @@
+{
+  "cameras": {
+    "work": "/dev/v4l/by-id/usb-Generic_RGB_Camera_200901010001-video-index0",
+    "qr": "/dev/v4l/by-id/usb-HJ_USB_2.0_Camera_HJ_USB_2.0_Camera_SN0001-video-index0"
+  },
+  "capture": {
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "max_frame_age_s": 0.5
+  },
+  "models": {
+    "material": {"weights": "../best_color.pt", "confidence": 0.4},
+    "ring": {"weights": "../best_object.pt", "confidence": 0.4}
+  },
+  "inference": {"image_size": 640, "iou": 0.45, "device": "auto"},
+  "qr": {"confirmation_frames": 3, "max_gap_s": 0.5}
+}
