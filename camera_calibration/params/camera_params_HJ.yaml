@@ -1,0 +1,25 @@
+%YAML:1.0
+---
+camera_matrix: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [ 3.1028728459505413e+02, 0., 3.1790230414131548e+02, 0.,
+       3.0984064764178413e+02, 2.4616772161060524e+02, 0., 0., 1. ]
+dist_coeffs: !!opencv-matrix
+   rows: 1
+   cols: 5
+   dt: d
+   data: [ 6.4287798881635452e-02, -1.0504795436943823e-01,
+       -1.2284112891972842e-05, -8.2662867862222790e-04,
+       2.9487850445670528e-02 ]
+image_width: 640
+image_height: 480
+reprojection_rms: 7.9103954855623027e-01
+frame_count: 22
+board_layout: my_charuco_photo_9x6_5x5_row_major_black_top_left
+dictionary: DICT_5X5_50
+squares_x: 9
+squares_y: 6
+square_length: 2.4000000208616257e-02
+marker_length: 1.7999999225139618e-02

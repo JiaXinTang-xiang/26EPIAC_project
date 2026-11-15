@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
     };
 
     // 离群帧（糊/抖/反光）会拖垮最小二乘解：反复剔除误差最大的帧并重新求解
-    const double maxFrameErr = 1.5;   // 单帧误差超过此值就剔除（可调）
+    const double maxFrameErr = 2.0;   // 单帧误差超过此值就剔除（可调）
     int removed = 0;
     double repError = 0.0;
     while (true) {
