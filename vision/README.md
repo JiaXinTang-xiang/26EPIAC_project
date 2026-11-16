@@ -24,6 +24,9 @@ bash vision/run.sh
 启动先等待按键；重复按当前模式键也会清空历史，重新观察。只有这些模式，
 没有选颜色、槽位分配、取回、码垛或动作成功判断。
 
+默认两台相机分别按本机标定参数去畸变，再识别和显示；窗口标记 `UNDISTORTED`。
+要对照旧原图，重启时使用 `bash vision/run.sh --raw`，窗口标记 `RAW`，不增加模式切换按键。
+
 ## 串口（可选）
 
 只检查USB串口收发时，短接适配器自己的TXD与RXD，运行独立测试，不启动相机：
@@ -37,14 +40,17 @@ bash vision/run.sh
 需要看原始字节时加 `--hex`；默认仅显示结果，失败时显示本次收发内容便于对照。
 协议及独立回环只依赖标准库/pyserial，不加载OpenCV或YOLO。
 
-协议和串口工具可复制HEX帧见 [上下位机通信协议v0.2](通信协议_v0.2.md)。
+帧格式和串口工具可复制HEX帧见 [上下位机通信协议v0.2](通信协议_v0.2.md)，
+默认矫正图像素的变化见 [v0.3坐标约定](通信协议_v0.3_矫正坐标.md)。
 沿用UART_YC的A5/A6、LEN、CMD、CRC16和5A帧尾，但业务字段已更新，不兼容旧v0.1结构体。
 
 ```bash
 # 端口换成实际设备；不加此参数仍完全按原键盘版运行
-bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备
+bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-coordinate-space undistorted_image_px
 # 仅联调排错时开启HEX抓包，平时不用加
-bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-debug
+bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-coordinate-space undistorted_image_px --serial-debug
+# 旧v0.2原图坐标接收端
+bash vision/run.sh --raw --serial-port /dev/serial/by-id/实际串口设备
 ```
 
 固定115200/8N1，无流控。后台10ms轮询，主控发模式请求，上位机ACK并切换，
@@ -64,6 +70,7 @@ bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-d
 - `recognition.py`：模型推理、名称映射、二维码解码和多帧确认。
 - `task_code.py`：公用任务码格式校验，视觉/协议共用，不依赖第三方库。
 - `camera.py`：相机采集和断开重试。
+- `image_correction.py`：分别校验两台相机标定，启动时预计算映射，识别前统一矫正。
 - `uart_protocol.py`：帧/CRC/流式解析/业务编码；`serial_link.py`：后台收发、请求与新鲜度控制。
 - `protocol_tool.py`：仅生成HEX指令，不打开串口。
 - `serial_loopback.py`：独立硬件回环；`serial_debug.py`：手动开启的HEX抓包与错误限频。
@@ -85,10 +92,18 @@ VISION_PYTHON=/absolute/path/to/python bash vision/run.sh
 
 ## 坐标与结果边界
 
-本版使用 **原始 640×480 图像，不做去畸变**。坐标左上角 `(0,0)`，u 向右、v 向下，单位 px。
+默认使用 **去畸变后的640×480图像**，不裁剪、不拉伸；`--raw`才使用原图。
+坐标左上角 `(0,0)`，u 向右、v 向下，单位px，检测、显示和回传坐标一致。
 UI 上十字和结果 `center` 是 **检测框中心（粗定位）**，并非圆环精确几何中心、
-物料顶面/夹取作业点或毫米坐标。不会加载 HJ 的参数来处理 Generic，也不输出未经标定的 mm。
-未来增加精定位/去畸变后，应明确改变点类型/坐标空间，而非复用相同含义。
+物料顶面/夹取作业点或毫米坐标。不会加载HJ参数处理Generic，也不输出未经标定的mm。
+
+`config.json`的 `correction.work/qr` 分别指向Generic和HJ独立参数，相对配置文件定位。
+使用OpenCV预计算映射和每帧remap；Knew固定按alpha=0生成。触及无效重映射边缘的定位框会被过滤。
+启用矫正时标定缺失、参数非法、尺寸不符或已记录相机路径不符会明确退出，禁止静默回退。
+Generic已有标定总体RMS约1.03px，仍需独立实拍验收；去畸变不代表已达到抓放精度。
+旧ROI、准心、固定抓取位参考像素必须在矫正图上重新核对。开启串口须显式确认v0.3坐标约定，
+线上布局未加版本字节，不自动协商；旧接收端请用 `--raw`。
+未来增加精定位、毫米映射或改变矫正规则时，应明确改变点类型/坐标空间，而非复用相同含义。
 
 物料/靶识别结果包括所有检测实例：`class_id`、`name`、`confidence`、`bbox`、`center`、
 `competition_id`、`point_method=bbox_center_coarse`。物料颜色按名称显式映射：
@@ -120,7 +135,7 @@ UI 显示 `TEST/UNKNOWN`。新增颜色后自动读取权重类别表，不依�
 实物仍需验证：实际工作距离下的类别准确率、蓝/浅蓝等混淆、框中心偏差、扫码读取率、
 相机重插恢复、模型帧率。当前不承诺抓取/放置精度；框内精定位和作业坐标标定留待实拍调整。
 
-### 本次验证记录（2026-11-15）
+### 首版验证记录（2026-11-15）
 
 - 13项回归通过，含合成四组任务二维码的 OpenCV 解码和连续确认。
 - 本机两台真实相机同时采集成功，Generic 两模型均完成实际 CUDA 推理，
@@ -129,3 +144,9 @@ UI 显示 `TEST/UNKNOWN`。新增颜色后自动读取权重类别表，不依�
   使用测试注入验证，非人工按键。窗口截图检查通过。
 - 当前镜头画面没有可用物料/编号靶/任务二维码，实物识别准确率和真实任务扫码仍待验证。
 - 窗口初始化针对本机 pip OpenCV 缺失 Qt 字体目录的警告使用系统字体，不修改环境文件。
+
+### 畸变矫正接入验证
+
+- 当前39项回归通过，包含独立相机映射、OpenCV去畸变结果对照、元数据保留、无效边缘过滤、识别与显示坐标一致、串口坐标约定检查。
+- 本机真实相机有界运行检查：矫正后的扫码、物料、空靶模式，以及原图物料对照均实际处理6帧并正常结束。
+- 以上不代表实物识别准确率或抓放精度验收；最终工作距离、机构姿态和边缘目标仍需实测。

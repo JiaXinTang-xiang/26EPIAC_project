@@ -9,6 +9,10 @@
     "fps": 30,
     "max_frame_age_s": 0.5
   },
+  "correction": {
+    "work": "../camera_calibration/params/charuco_params_Generic.yaml",
+    "qr": "../camera_calibration/params/camera_params_HJ.yaml"
+  },
   "models": {
     "material": {"weights": "../best_color.pt", "confidence": 0.4},
     "ring": {"weights": "../best_object.pt", "confidence": 0.4}

@@ -14,6 +14,8 @@ class CameraFrame:
     image: object
     sequence: int
     timestamp: float
+    coordinate_space: str = "raw_image_px"
+    valid_mask: object = None
 
 
 class CameraStream:

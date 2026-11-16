@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from camera import CameraStream
+from image_correction import ImageCorrection
 from recognition import QrDetector, YoloDetector
 from serial_link import SerialLink, VisionSession
 from serial_debug import HexTrace
@@ -45,6 +46,10 @@ def load_config(path):
             raise ValueError(f"权重不存在: {model['weights']}")
         if not 0 < model["confidence"] <= 1:
             raise ValueError("模型 confidence 应在 (0,1] 内")
+    config["correction"] = {
+        name: (path.parent / value).resolve()
+        for name, value in config.get("correction", {}).items()
+    }
     inference = config["inference"]
     if type(inference["image_size"]) is not int or inference["image_size"] <= 0:
         raise ValueError("image_size 必须为正整数")
@@ -58,11 +63,11 @@ def load_config(path):
     return config
 
 
-def empty_result(mode, status, detail=""):
+def empty_result(mode, status, detail="", coordinate_space="raw_image_px"):
     """构造不携带旧位置/任务的无效结果；每次错误或模式切换重新构造。"""
     return {
         "mode": mode, "status": status, "valid": False,
-        "coordinate_space": "raw_image_px", "detections": [],
+        "coordinate_space": coordinate_space, "detections": [],
         "frame_id": None, "read_time_monotonic_s": None,
         "data_age_ms": None, "processing_ms": None, "detail": detail,
     }
@@ -75,7 +80,8 @@ def expire_result(result, now, max_age_s):
         return result
     age = now - timestamp
     if age > max_age_s:
-        expired = empty_result(result["mode"], "stale", "画面或推理结果已过期")
+        expired = empty_result(result["mode"], "stale", "画面或推理结果已过期",
+                               result["coordinate_space"])
         expired.update(frame_id=result["frame_id"], read_time_monotonic_s=timestamp,
                        data_age_ms=round(age * 1000, 1),
                        processing_ms=result.get("processing_ms"))
@@ -87,7 +93,7 @@ def expire_result(result, now, max_age_s):
 def process_frame(packet, mode, yolo, qr):
     """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
     started = time.monotonic()
-    result = empty_result(mode, "not_found")
+    result = empty_result(mode, "not_found", coordinate_space=packet.coordinate_space)
     result.update(frame_id=packet.sequence, read_time_monotonic_s=packet.timestamp)
     if mode == "qr":
         qr_result = qr.detect(packet.image, packet.timestamp)
@@ -96,6 +102,9 @@ def process_frame(packet, mode, yolo, qr):
         result["valid"] = qr_result["confirmed"]
     else:
         detections = yolo.detect(packet.image, mode)
+        if packet.valid_mask is not None:
+            # 保守丢弃触及重映射无效边缘的框，不把黑边作为物料/靶定位。
+            detections = [item for item in detections if valid_detection(item, packet.valid_mask)]
         result.update(
             detections=[item.to_dict() for item in detections],
             status="detected_coarse" if detections else "not_found",
@@ -103,6 +112,15 @@ def process_frame(packet, mode, yolo, qr):
         )
     result["processing_ms"] = round((time.monotonic() - started) * 1000, 1)
     return result
+
+
+def valid_detection(item, mask):
+    """检测框覆盖区域必须完整来自原图有效采样，含框边界像素。"""
+    x1, y1, x2, y2 = item.bbox
+    left, top = max(0, int(np.floor(x1))), max(0, int(np.floor(y1)))
+    right = min(mask.shape[1], int(np.ceil(x2)) + 1)
+    bottom = min(mask.shape[0], int(np.ceil(y2)) + 1)
+    return right > left and bottom > top and bool(mask[top:bottom, left:right].all())
 
 
 def report_camera_problem(result, previous_problem):
@@ -116,7 +134,7 @@ def report_camera_problem(result, previous_problem):
 
 
 def draw_view(image, result, fps, size):
-    """原图等尺寸显示，右侧单独显示状态；英文 UI 避免依赖中文字体。"""
+    """识别使用的图像等尺寸显示，右侧单独显示状态。"""
     width, height = size
     if image is None:
         frame = np.zeros((height, width, 3), dtype=np.uint8)
@@ -140,7 +158,7 @@ def draw_view(image, result, fps, size):
         f"Status: {result['status']}  Valid: {result['valid']}",
         f"Processing FPS: {fps:.1f}",
         f"Age: {result.get('data_age_ms')} ms  Infer: {result.get('processing_ms')} ms",
-        "RAW pixels: origin top-left, u right, v down",
+        f"{'UNDISTORTED' if result['coordinate_space'] == 'undistorted_image_px' else 'RAW'} pixels: u right, v down",
         "BBOX CENTER = COARSE, NOT calibrated grasp",
         "Coarse pixels only / No motion control",
     ]
@@ -174,12 +192,20 @@ def parse_args():
     parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
     parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
     parser.add_argument("--serial-debug", action="store_true", help="手动开启串口HEX抓包；默认不输出收发数据")
+    parser.add_argument("--raw", action="store_true", help="显式关闭两台相机畸变矫正，仅用于原图对照/旧协议")
+    parser.add_argument("--serial-coordinate-space", choices=("raw_image_px", "undistorted_image_px"),
+                        help="启用串口时确认接收端坐标约定；矫正图必须显式选择undistorted_image_px")
     parser.add_argument("--headless", action="store_true", help="不显示窗口，仅用于终端诊断")
     parser.add_argument("--max-frames", type=int, default=0, help="处理指定帧数后退出，0 为不限")
     parser.add_argument("--duration", type=float, default=0, help="运行指定秒数后退出，0 为不限")
     args = parser.parse_args()
     if args.serial_debug and not args.serial_port:
         parser.error("--serial-debug 需要同时指定 --serial-port")
+    space = "raw_image_px" if args.raw else "undistorted_image_px"
+    if args.serial_coordinate_space and args.serial_coordinate_space != space:
+        parser.error("串口坐标约定与 --raw/畸变矫正状态不一致")
+    if args.serial_port and not args.raw and args.serial_coordinate_space != space:
+        parser.error("矫正图串口请显式指定 --serial-coordinate-space undistorted_image_px（v0.3坐标约定）")
     if args.headless and ((args.mode is None and not args.serial_port)
                           or (args.max_frames <= 0 and args.duration <= 0)):
         parser.error("headless 须指定 --mode 或 --serial-port，另指定正数 --max-frames 或 --duration")
@@ -194,6 +220,11 @@ def run(args):
     if args.device is not None:
         config["inference"]["device"] = args.device
     capture = config["capture"]
+    coordinate_space = "raw_image_px" if args.raw else "undistorted_image_px"
+    corrections = {} if args.raw else {
+        name: ImageCorrection(config["correction"][name], capture["width"], capture["height"], device)
+        for name, device in config["cameras"].items()
+    }
     cameras = {
         name: CameraStream(device, capture["width"], capture["height"], capture["fps"])
         for name, device in config["cameras"].items()
@@ -213,6 +244,7 @@ def run(args):
     started = time.monotonic()
     mode_started = started
     print("按图像窗口中的 1 扫码 / 2 物料 / 3 空靶 / Esc 退出。", flush=True)
+    print("图像：原图对照，未去畸变。" if args.raw else "图像：两台相机独立畸变矫正，坐标为矫正图像素。", flush=True)
     if mode is not None:
         print(f"当前模式：{MODE_NAMES[mode]}。", flush=True)
     try:
@@ -255,13 +287,18 @@ def run(args):
                     qr.reset()
                 elif packet.sequence != last_sequence and packet.timestamp >= mode_started:
                     last_sequence = packet.sequence
+                    preparation_started = time.monotonic()
+                    if corrections:
+                        packet = corrections["qr" if mode == "qr" else "work"].apply(packet)
                     result = process_frame(packet, mode, yolo, qr)
+                    result["processing_ms"] = round((time.monotonic() - preparation_started) * 1000, 1)
                     view_image = packet.image
                     processed += 1
                     finished = time.monotonic()
                     if last_processed is not None:
                         fps = 1.0 / max(finished - last_processed, 1e-6)
                     last_processed = finished
+                result["coordinate_space"] = coordinate_space
                 result = expire_result(result, time.monotonic(), capture["max_frame_age_s"])
                 # 推理过程中相机可能已经断开；本轮结果也应作废。
                 _, current_error = camera.snapshot()
@@ -270,11 +307,13 @@ def run(args):
                     view_image = None
                 if result["status"] in ("stale", "camera_error"):
                     qr.reset()
+                result["coordinate_space"] = coordinate_space
                 last_problem = report_camera_problem(result, last_problem)
                 session.publish(generation, result)
             if args.headless:
                 time.sleep(0.005)
             else:
+                result["coordinate_space"] = coordinate_space
                 cv2.imshow(WINDOW, draw_view(
                     view_image, result, fps, (capture["width"], capture["height"]),
                 ))
