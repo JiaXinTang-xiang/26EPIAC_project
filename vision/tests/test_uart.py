@@ -5,12 +5,14 @@ from pathlib import Path
 import pty
 import select
 import struct
+import subprocess
 import sys
 import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serial_link import SerialLink, VisionSession
+from serial_debug import HexTrace
 from uart_protocol import (
     SOF_HOST, SOF_MCU, CMD_MODE, CMD_QUERY, CMD_ACK, CMD_ECHO,
     CMD_MATERIAL, CMD_RING, CMD_QR, FrameParser,
@@ -48,6 +50,37 @@ def transmit(session, now):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_protocol_import_without_vision_or_site_packages(self):
+        # -S不加载任何第三方包；纯协议和会话必须仍可工作。
+        source = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import uart_protocol, serial_link, serial_debug; "
+            "assert uart_protocol.crc16(b'123456789') == 0x4B37; "
+            "assert not {'cv2', 'numpy', 'torch', 'ultralytics', 'serial'} & set(sys.modules)"
+        )
+        subprocess.run([sys.executable, "-S", "-c", source,
+                        str(Path(__file__).resolve().parents[1])], check=True)
+
+    def test_debug_bad_frame_bytes_and_recovery(self):
+        errors = []
+        parser = FrameParser(on_error=lambda reason, data: errors.append((reason, data)))
+        good = pack_frame(CMD_MODE, request(), SOF_MCU)
+        damaged = bytearray(good)
+        damaged[-3] ^= 1
+        self.assertEqual(parser.feed(damaged + good, 1), [(CMD_MODE, request())])
+        self.assertEqual(errors, [("CRC校验失败", bytes(damaged))])
+
+    def test_hex_trace_chunks_and_error_throttle(self):
+        lines = []
+        trace = HexTrace(lines.append)
+        trace("发送", b"\xa5\x00\x5a")
+        self.assertIn("A5 00 5A", lines[0])
+        trace("CRC校验失败", b"\x01")
+        trace("CRC校验失败", b"\x02")
+        self.assertEqual(len(lines), 2)
+        trace("接收", b"\x00" * 65)
+        self.assertEqual(len(lines), 4)
+
     def test_documented_hex_frames(self):
         cases = [
             ("A6 04 01 09 00 01 00 3E 53 5A", CMD_MODE, request(9, 1)),
@@ -194,7 +227,9 @@ class PtyTests(unittest.TestCase):
     def test_real_pyserial_receive_poll_echo_and_result(self):
         master, slave = pty.openpty()
         session = VisionSession()
-        link = SerialLink(os.ttyname(slave), session)
+        trace_events = []
+        link = SerialLink(os.ttyname(slave), session,
+                          trace=lambda event, data: trace_events.append((event, bytes(data))))
         parser = FrameParser(SOF_HOST)
         received = []
 
@@ -220,6 +255,8 @@ class PtyTests(unittest.TestCase):
                 if (CMD_ECHO, b"hello") in received:
                     break
             self.assertIn((CMD_ECHO, b"hello"), received)
+            self.assertTrue(any(event == "接收" for event, _ in trace_events))
+            self.assertTrue(any(event == "发送" for event, _ in trace_events))
             received.clear()
             frame = pack_frame(CMD_MODE, request(2, 33), SOF_MCU)
             os.write(master, b"noise" + frame[:3])

@@ -5,7 +5,7 @@ import math
 import struct
 import time
 
-from recognition import parse_task_code
+from task_code import parse_task_code
 
 
 SOF_HOST, SOF_MCU, TAIL = 0xA5, 0xA6, 0x5A
@@ -52,9 +52,11 @@ class FrameParser:
     接收轮询即使没有新字节也应调用 feed(b'')，以清除半帧。
     """
 
-    def __init__(self, direction=SOF_MCU, timeout_s=0.2):
+    def __init__(self, direction=SOF_MCU, timeout_s=0.2, on_error=None):
+        """on_error可选接收(中文原因, 原始候选字节)，默认坏帧静默丢弃。"""
         self.direction = direction
         self.timeout_s = timeout_s
+        self.on_error = on_error
         self.reset()
 
     def reset(self):
@@ -66,6 +68,8 @@ class FrameParser:
         """输入任意字节块，返回 [(command, payload), ...]；不打印错误帧。"""
         now = time.monotonic() if now is None else now
         if self.started is not None and now - self.started > self.timeout_s:
+            if self.on_error is not None:
+                self.on_error("半帧超时", bytes(self.buffer))
             # 扔掉阻塞的候选帧头，仍尝试保留后续完整帧。
             del self.buffer[:1]
             self.started = None
@@ -88,6 +92,8 @@ class FrameParser:
             # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
             expected = {CMD_MODE: 4, CMD_QUERY: 2}
             if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
+                if self.on_error is not None:
+                    self.on_error("载荷长度错误", bytes(self.buffer[:3]))
                 del self.buffer[0]
                 self.started = None
                 continue
@@ -99,6 +105,9 @@ class FrameParser:
                 frames.append((command, bytes(candidate[3:-3])))
                 del self.buffer[:size]
             else:
+                if self.on_error is not None:
+                    reason = "帧尾错误" if candidate[-1] != TAIL else "CRC校验失败"
+                    self.on_error(reason, bytes(candidate))
                 del self.buffer[0]
             self.started = None
         return frames

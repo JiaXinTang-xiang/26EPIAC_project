@@ -120,9 +120,10 @@ class VisionSession:
 class SerialLink:
     """独立线程以10ms周期检查接收/发送，串口异常后重连原端口。"""
 
-    def __init__(self, port, session):
+    def __init__(self, port, session, trace=None):
         """port 由用户显式指定；115200、8N1、无流控，禁止自动探测其他端口。"""
         self.port, self.session = port, session
+        self.trace = trace
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -138,7 +139,7 @@ class SerialLink:
         """接收不阻塞主界面；故障同类只提示一次，连接恢复时中文提示。"""
         last_error = None
         while not self.stop_event.is_set():
-            parser = FrameParser()
+            parser = FrameParser(on_error=self.trace)
             uart = None
             try:
                 uart = self.serial_module.Serial(
@@ -148,12 +149,22 @@ class SerialLink:
                 )
                 print(f"串口已连接：{self.port}，115200。", flush=True)
                 last_error = None
+
+                def write_packet(packet):
+                    """写后记录实际已提交给驱动的字节；短写交由会话处理。"""
+                    written = uart.write(packet)
+                    if self.trace is not None and written:
+                        self.trace("发送", packet[:written])
+                    return written
+
                 while not self.stop_event.is_set():
                     data = uart.read(min(max(uart.in_waiting, 1), 4096))
+                    if self.trace is not None and data:
+                        self.trace("接收", data)
                     now = time.monotonic()
                     for command, payload in parser.feed(data, now):
                         self.session.handle(command, payload, now)
-                    self.session.transmit(uart.write, now)
+                    self.session.transmit(write_packet, now)
                     self.stop_event.wait(0.01)
             except (self.serial_module.SerialException, OSError) as exc:
                 detail = str(exc)

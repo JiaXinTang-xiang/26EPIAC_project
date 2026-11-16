@@ -13,6 +13,7 @@ import numpy as np
 from camera import CameraStream
 from recognition import QrDetector, YoloDetector
 from serial_link import SerialLink, VisionSession
+from serial_debug import HexTrace
 
 
 MODES = {"1": "qr", "2": "material", "3": "ring"}
@@ -172,10 +173,13 @@ def parse_args():
     parser.add_argument("--mode", choices=("qr", "material", "ring"), help="启动时直接进入指定模式")
     parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
     parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
+    parser.add_argument("--serial-debug", action="store_true", help="手动开启串口HEX抓包；默认不输出收发数据")
     parser.add_argument("--headless", action="store_true", help="不显示窗口，仅用于终端诊断")
     parser.add_argument("--max-frames", type=int, default=0, help="处理指定帧数后退出，0 为不限")
     parser.add_argument("--duration", type=float, default=0, help="运行指定秒数后退出，0 为不限")
     args = parser.parse_args()
+    if args.serial_debug and not args.serial_port:
+        parser.error("--serial-debug 需要同时指定 --serial-port")
     if args.headless and ((args.mode is None and not args.serial_port)
                           or (args.max_frames <= 0 and args.duration <= 0)):
         parser.error("headless 须指定 --mode 或 --serial-port，另指定正数 --max-frames 或 --duration")
@@ -197,7 +201,8 @@ def run(args):
     yolo = YoloDetector(config["models"], config["inference"])
     qr = QrDetector(config["qr"])
     session = VisionSession(send_hz=10, max_age_s=capture["max_frame_age_s"])
-    link = SerialLink(args.serial_port, session) if args.serial_port else None
+    trace = HexTrace() if args.serial_debug else None
+    link = SerialLink(args.serial_port, session, trace=trace) if args.serial_port else None
     generation = session.keyboard_mode(args.mode).generation if args.mode is not None else 0
     mode = args.mode
     result = empty_result(mode, "waiting")

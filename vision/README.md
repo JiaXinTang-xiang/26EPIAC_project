@@ -26,12 +26,25 @@ bash vision/run.sh
 
 ## 串口（可选）
 
+只检查USB串口收发时，短接适配器自己的TXD与RXD，运行独立测试，不启动相机：
+
+```bash
+/home/jiaxintang/yolo-project/.venv/bin/python vision/serial_loopback.py /dev/ttyACM0
+```
+
+端口换成实际设备路径。测试固定115200/8N1，发送3组有限数据，逐字节比对并校验CRC，
+结束后自动释放端口。它只验证适配器回环，不要求STM32，也不切换识别模式。
+需要看原始字节时加 `--hex`；默认仅显示结果，失败时显示本次收发内容便于对照。
+协议及独立回环只依赖标准库/pyserial，不加载OpenCV或YOLO。
+
 协议和串口工具可复制HEX帧见 [上下位机通信协议v0.2](通信协议_v0.2.md)。
 沿用UART_YC的A5/A6、LEN、CMD、CRC16和5A帧尾，但业务字段已更新，不兼容旧v0.1结构体。
 
 ```bash
 # 端口换成实际设备；不加此参数仍完全按原键盘版运行
 bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备
+# 仅联调排错时开启HEX抓包，平时不用加
+bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-debug
 ```
 
 固定115200/8N1，无流控。后台10ms轮询，主控发模式请求，上位机ACK并切换，
@@ -48,10 +61,12 @@ bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备
 
 - `config.json`：相机路径、640×480/30 FPS、权重路径、置信度、输入尺寸、计算设备、扫码确认次数。
 - `main.py`：按键、模式主循环、窗口及必要错误提示。
-- `recognition.py`：模型推理、名称映射、二维码格式校验和多帧确认。
+- `recognition.py`：模型推理、名称映射、二维码解码和多帧确认。
+- `task_code.py`：公用任务码格式校验，视觉/协议共用，不依赖第三方库。
 - `camera.py`：相机采集和断开重试。
 - `uart_protocol.py`：帧/CRC/流式解析/业务编码；`serial_link.py`：后台收发、请求与新鲜度控制。
 - `protocol_tool.py`：仅生成HEX指令，不打开串口。
+- `serial_loopback.py`：独立硬件回环；`serial_debug.py`：手动开启的HEX抓包与错误限频。
 
 权重路径相对于配置文件。默认使用项目根目录 `best_color.pt` 和 `best_object.pt`；
 首次进入相应模式才加载模型，之后缓存，不每帧重新加载。

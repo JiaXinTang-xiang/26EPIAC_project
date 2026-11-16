@@ -1,10 +1,11 @@
 """识别算法及结构化结果：不打开相机、不访问串口，也不控制机构。"""
 
 from dataclasses import asdict, dataclass
-import re
 
 import cv2
 import numpy as np
+
+from task_code import parse_task_code
 
 
 # 显式按名称转换；模型补类/重排后不依赖 class_id + 1。
@@ -92,29 +93,6 @@ class YoloDetector:
             boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(),
             boxes.cls.cpu().numpy(), result.names, mode, frame.shape,
         )
-
-
-def parse_task_code(text):
-    """严格校验 CCC+PPP+CCC+PPP；失败抛 ValueError，不拼接多帧内容。
-
-    两批各三色不重复、颜色集合相同；位置组为 1/2/3 排列。
-    返回四个独立列表，不把位置组混作颜色，也不在此规划抓放顺序。
-    """
-    if not re.fullmatch(r"[1-6]{3}\+[1-3]{3}\+[1-6]{3}\+[1-3]{3}", text):
-        raise ValueError("需要 CCC+PPP+CCC+PPP；颜色 1~6，靶号 1~3")
-    first_colors, first_positions, second_colors, second_positions = (
-        [int(char) for char in group] for group in text.split("+")
-    )
-    if len(set(first_colors)) != 3 or len(set(second_colors)) != 3:
-        raise ValueError("每批三种颜色不能重复")
-    if set(first_colors) != set(second_colors):
-        raise ValueError("两批颜色集合必须相同")
-    if set(first_positions) != {1, 2, 3} or set(second_positions) != {1, 2, 3}:
-        raise ValueError("每组靶号必须是 1/2/3 的排列")
-    return {
-        "first_colors": first_colors, "first_positions": first_positions,
-        "second_colors": second_colors, "second_positions": second_positions,
-    }
 
 
 class QrConfirmation:
