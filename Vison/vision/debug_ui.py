@@ -1,4 +1,4 @@
-"""PySide6 视觉调试台，复用相机、畸变矫正和识别，不启用串口。"""
+"""PySide6 视觉调试台，使用可选的机械臂串口做台架 XY 跟随。"""
 
 import argparse
 import os
@@ -9,7 +9,7 @@ from time import monotonic
 from PySide6.QtCore import QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel,
     QMainWindow, QPushButton, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -20,6 +20,12 @@ from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
 from Vison.vision.main import annotate_frame, empty_result, expire_result, load_config, process_frame
 from Vison.vision.recognition import QrDetector, YoloDetector
+from Vison.vision.serial_debug import HexTrace
+from Vison.vision.serial_link import SerialLink, VisionSession
+from Vison.vision.uart_protocol import (
+    BENCH_ALIGNED, BENCH_ARMED, BENCH_FOLLOW, BENCH_PREPARING, BENCH_READY,
+    DEBUG_PREPARE, DEBUG_START, DEBUG_STOP, OK, track_sample,
+)
 
 
 PAGES = (
@@ -39,6 +45,10 @@ TASK_FIELDS = (
     ("second_colors", "第二批 · 颜色"), ("second_positions", "第二批 · 加工位"),
 )
 COLORS = {1: "红", 2: "黄", 3: "蓝", 4: "绿", 5: "黑", 6: "浅蓝"}
+BENCH_STATES = ("等待 KEY2", "已授权", "前往观察位", "观察位就绪",
+                "跟随中", "所选轴已对准", "已停止 · 可重新按 KEY2", "机械臂故障")
+BENCH_REASONS = ("", "机械臂未就绪", "等红块重新入镜", "已到跟随边界",
+                 "运动或位置反馈异常", "视觉更新超时")
 
 
 class VisionWorker(QThread):
@@ -206,7 +216,7 @@ class CameraView(QWidget):
 
 
 class DebugWindow(QMainWindow):
-    def __init__(self, config, raw=False):
+    def __init__(self, config, raw=False, serial_port=None, serial_debug=False):
         super().__init__()
         self.setWindowTitle("26EPIAC · 视觉调试台")
         self.resize(1120, 720)
@@ -214,6 +224,12 @@ class DebugWindow(QMainWindow):
         self.observing, self.closing = True, False
         self.last_render = None
         self.worker = VisionWorker(config, self)
+        self.serial_session = VisionSession(poll_arm=True) if serial_port else None
+        trace = HexTrace() if serial_debug else None
+        self.serial_link = SerialLink(serial_port, self.serial_session, trace=trace) if serial_port else None
+        self.arm_status = None
+        self.bench_token = None
+        self.bench_command_until = 0.0
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -281,6 +297,8 @@ class DebugWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.start_observation()
+        if self.serial_link is not None:
+            self.serial_link.start()
         self.worker.start()
         self.timer.start(33)
 
@@ -336,6 +354,35 @@ class DebugWindow(QMainWindow):
         box.addWidget(self.target_table, 1)
         box.addWidget(self.reference_label)
         box.addWidget(clear, 0, Qt.AlignmentFlag.AlignLeft)
+        self.clear_reference = clear
+        self.bench_panel = QWidget()
+        arm = QVBoxLayout(self.bench_panel)
+        arm.setContentsMargins(0, 8, 0, 0)
+        self.bench_state = self.label("等待 STM32 状态", "status")
+        self.bench_state.setWordWrap(True)
+        self.bench_values = self.label("", "muted")
+        self.bench_values.setWordWrap(True)
+        arm.addWidget(self.bench_state)
+        arm.addWidget(self.bench_values)
+        row = QHBoxLayout()
+        self.bench_axes = QComboBox()
+        self.bench_axes.addItems(("XY 双轴", "只测伸缩", "只测云台"))
+        self.bench_prepare = QPushButton("到观察位")
+        row.addWidget(self.bench_axes)
+        row.addWidget(self.bench_prepare)
+        arm.addLayout(row)
+        row = QHBoxLayout()
+        self.bench_start = QPushButton("开始跟随")
+        self.bench_stop = QPushButton("停止")
+        row.addWidget(self.bench_start)
+        row.addWidget(self.bench_stop)
+        arm.addLayout(row)
+        self.bench_prepare.clicked.connect(lambda: self.command_bench(DEBUG_PREPARE))
+        self.bench_start.clicked.connect(lambda: self.command_bench(DEBUG_START, self.bench_axes.currentIndex()))
+        self.bench_stop.clicked.connect(lambda: self.stop_bench(force=True))
+        for widget in (self.bench_prepare, self.bench_start, self.bench_stop):
+            widget.setEnabled(False)
+        box.addWidget(self.bench_panel)
         self.show_reference(None)
         return panel
 
@@ -345,6 +392,7 @@ class DebugWindow(QMainWindow):
         self.start_observation()
 
     def start_observation(self, *_):
+        self.stop_bench()
         mode, _, device, title = PAGES[self.tabs.currentIndex()]
         self.mode = mode
         self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked())
@@ -354,19 +402,86 @@ class DebugWindow(QMainWindow):
         self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
         self.results_title.setText(title)
         self.result_pages.setCurrentIndex(0 if mode == "qr" else 1)
+        self.bench_panel.setVisible(mode == "material" and self.serial_link is not None)
         self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
 
     def show_reference(self, point):
         self.reference_label.setText(
             "点击画面设置像素参考点" if point is None else f"参考点   u={point[0]}  v={point[1]} px",
         )
+        if self.serial_session is not None:
+            self.serial_session.set_reference(point)
+
+    def command_bench(self, command, option=0):
+        if self.arm_status is None or self.serial_session is None:
+            return
+        self.bench_token = self.arm_status.token
+        self.bench_command_until = monotonic() + 0.5
+        self.serial_session.bench_command(command, self.bench_token, option)
+
+    def stop_bench(self, force=False):
+        if self.serial_session is None:
+            return
+        token = self.bench_token
+        if token is None and force and self.arm_status is not None:
+            token = self.arm_status.token
+        if token:
+            self.serial_session.bench_command(DEBUG_STOP, token)
+            self.preview.clear_reference()
+        self.bench_token = None
+
+    def refresh_bench(self, now, current):
+        if self.serial_session is None:
+            return
+        snapshot, request = self.serial_session.status_snapshot()
+        was_connected = self.arm_status is not None
+        self.arm_status = snapshot[1] if snapshot and now - snapshot[0] < 0.8 else None
+        if was_connected and self.arm_status is None:
+            self.bench_token = None
+            self.preview.clear_reference()
+        status = self.arm_status
+        state = status.state if status is not None else -1
+        tracking = state in (BENCH_FOLLOW, BENCH_ALIGNED)
+        self.preview.allow_reference = self.mode != "qr" and not tracking
+        self.clear_reference.setEnabled(not tracking)
+        enabled = self.observing and not self.raw.isChecked() and self.mode == "material"
+        sample = track_sample(current or {}, self.preview.reference, now, 0.2)
+        available = enabled and now >= self.bench_command_until
+        self.bench_prepare.setEnabled(available and state == BENCH_ARMED)
+        self.bench_start.setEnabled(available and state == BENCH_READY and sample[0] == OK)
+        self.bench_stop.setEnabled(BENCH_ARMED <= state <= BENCH_ALIGNED)
+        self.bench_axes.setEnabled(not tracking and state != BENCH_PREPARING)
+        if status is None:
+            self.bench_state.setText("等待 STM32 状态")
+            self.bench_values.clear()
+        else:
+            message = BENCH_STATES[state] if 0 <= state < len(BENCH_STATES) else "未知状态"
+            reason = BENCH_REASONS[status.reason] if status.reason < len(BENCH_REASONS) else ""
+            if status.command_error:
+                reason = "指令未接受"
+            self.bench_state.setText(f"{message} · {reason}" if reason else message)
+            pose = (f"云台 {status.yaw_cdeg / 100:+.2f}°   伸出 {status.out_cmm / 100:.2f} mm\n"
+                    f"下降 {status.down_cmm / 100:.2f} mm") if status.flags & 1 else "等待电机位置反馈"
+            if sample[0] == OK:
+                pose += f"\n红块偏差 Δu {sample[3]:+d}   Δv {sample[4]:+d} px"
+            elif state == BENCH_READY:
+                pose += "\n用红块对准夹爪后，点击框中心设准心。"
+            if tracking and status.track_status == OK:
+                pose += f"\n32 收到帧 {status.frame_id}   ({status.du:+d}, {status.dv:+d}) px"
+            self.bench_values.setText(pose)
+        if request.mode == "track":
+            result = dict(current, mode="track") if enabled and current else empty_result("track", "waiting")
+            self.serial_session.publish(request.generation, result)
 
     def refresh(self):
         snapshot = self.worker.snapshot()
+        now = monotonic()
         if snapshot is None or snapshot[0] != self.generation:
+            self.refresh_bench(now, None)
             return
         _, image, result, fps = snapshot
-        current = expire_result(result.copy(), monotonic(), self.config["capture"]["max_frame_age_s"])
+        current = expire_result(result.copy(), now, self.config["capture"]["max_frame_age_s"])
+        self.refresh_bench(now, current)
         key = current["frame_id"], current["status"], current["detail"]
         if key != self.last_render:
             self.last_render = key
@@ -413,16 +528,19 @@ class DebugWindow(QMainWindow):
                 self.target_table.setItem(row, col, cell)
 
     def closeEvent(self, event):
-        if not self.worker.isRunning():
-            event.accept()
-            return
-        event.ignore()
         if not self.closing:
             self.closing = True
+            self.stop_bench(force=True)
             self.timer.stop()
             self.centralWidget().setEnabled(False)
             self.status_label.setText("正在释放相机")
             self.worker.requestInterruption()
+        if self.worker.isRunning():
+            event.ignore()
+            return
+        if self.serial_link is not None:
+            self.serial_link.close()
+        event.accept()
 
     def worker_finished(self):
         if self.closing:
@@ -455,7 +573,11 @@ def main():
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--raw", action="store_true", help="从原图模式启动")
     parser.add_argument("--device", help="覆盖推理设备，例如 cpu 或 0")
+    parser.add_argument("--serial-port", help="机械臂 STM32 的 Type-C 串口，例如 /dev/serial/by-id/…")
+    parser.add_argument("--serial-debug", action="store_true", help="输出串口十六进制收发记录")
     args = parser.parse_args()
+    if args.serial_debug and not args.serial_port:
+        parser.error("--serial-debug 需要 --serial-port")
     try:
         config = load_config(args.config)
     except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
@@ -475,7 +597,7 @@ def main():
     if "Noto Sans CJK SC" in QFontDatabase.families():
         app.setFont(QFont("Noto Sans CJK SC", 10))
     app.setStyleSheet(STYLES)
-    window = DebugWindow(config, raw=args.raw)
+    window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port, serial_debug=args.serial_debug)
     window.show()
     return app.exec()
 

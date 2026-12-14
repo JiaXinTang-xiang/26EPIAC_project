@@ -168,5 +168,33 @@
 #endif
 #define ARM_PICK_PLACE_KEY2_ANGLE_DEG (GIMBAL_INITIAL_ANGLE_DEG - 135.0f)
 
+/* 台架水平XY。升降只到观察高度，跟随期间保持。云台起点是按KEY2时所在角度。 */
+#define ARM_BENCH_OUT_MM ARM_PICK_PLACE_OBSERVE_OUT_MM
+#define ARM_BENCH_DOWN_MM ARM_PICK_PLACE_OBSERVE_DOWN_MM
+#define ARM_BENCH_LIFT_RPM 500U
+#define ARM_BENCH_EXTEND_RPM 75U
+#define ARM_BENCH_YAW_DEG_S 12.0f
+#define ARM_BENCH_OUT_RANGE_MM 15.0f
+#define ARM_BENCH_YAW_RANGE_DEG 10.0f
+#define ARM_BENCH_OUT_STEP_MM 2.0f
+#define ARM_BENCH_YAW_STEP_DEG 0.6f
+
+/* 矫正图du向右、dv向下。两行分别投影到云台角和伸缩方向。
+ * 这是随相机安装调整的台架初值，先单轴确认方向。正输出为顺时针、向外。 */
+#define ARM_BENCH_YAW_U 1.0f
+#define ARM_BENCH_YAW_V 0.0f
+#define ARM_BENCH_OUT_U 0.0f
+#define ARM_BENCH_OUT_V 1.0f
+#define ARM_BENCH_YAW_KP 0.030f    /* 度 / px */
+#define ARM_BENCH_YAW_KI 0.0f
+#define ARM_BENCH_YAW_KD 0.0f
+#define ARM_BENCH_OUT_KP 0.065f    /* mm / px */
+#define ARM_BENCH_OUT_KI 0.0f
+#define ARM_BENCH_OUT_KD 0.0f
+#define ARM_BENCH_DEADBAND_PX 4.0f
+#define ARM_BENCH_SAMPLE_MAX_AGE_MS 200U
+#define ARM_BENCH_STREAM_TIMEOUT_MS 650U
+#define ARM_BENCH_STEP_TIMEOUT_MS 1200U
+
 
 #endif /* ARM_CONFIG_H */

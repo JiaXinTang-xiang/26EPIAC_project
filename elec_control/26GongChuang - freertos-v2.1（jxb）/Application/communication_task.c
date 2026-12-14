@@ -1,5 +1,6 @@
 #include "communication_task.h"
 #include "arm_chassis_link.h"
+#include "arm_bench.h"
 #include "arm_config.h"
 #include "arm_motion.h"
 #include "arm_pick_place.h"
@@ -21,14 +22,24 @@ static const float station_prepare_deg[] = {
 #define PANEL_NOTICE_MS 3000U
 #define HOST_REPLY_TIMEOUT_MS 8U
 #define QR_CODE_LENGTH 15U
+#define HOST_RX_SIZE 1024U
+#define HOST_BINARY_IDLE_MS 1500U
 
 typedef enum {
     JOB_IDLE, JOB_STARTING, JOB_ROUTE, JOB_PREPARING, JOB_POSITIONED,
     JOB_RETURNING, JOB_RELEASE, JOB_STOPPING, JOB_FAULT
 } ArmJob;
 
-static LinkRx chassis_rx, screen_rx, host_rx;
+static LinkRx chassis_rx, screen_rx;
+static struct {
+    uint8_t bytes[HOST_RX_SIZE];
+    volatile uint16_t head, tail;
+} host_rx;
 static LinkDecoder chassis_decoder;
+static VisionParser host_parser;
+static uint8_t host_binary, formal_seen, vision_job, echo_pending, debug_error;
+static uint16_t bench_token, echo_token;
+static uint32_t host_binary_ms, formal_ms, echo_ms;
 /* 仅通信任务写入，供Watch查看。 */
 static ArmJob job;
 static uint32_t job_id, last_peer_ms;
@@ -75,13 +86,33 @@ void ArmLink_ScreenRx(uint8_t *buffer, uint16_t size)
 
 void ArmLink_HostRx(uint8_t *buffer, uint16_t size)
 {
-    uint16_t used = (host_rx.head + LINK_RX_SIZE - host_rx.tail) % LINK_RX_SIZE;
+    uint16_t used = (host_rx.head + HOST_RX_SIZE - host_rx.tail) % HOST_RX_SIZE;
 
     /* 收到UART错误或可用空间不足时丢弃这一批，避免把丢字节前后的命令拼在一起。 */
-    if (buffer == NULL || size >= LINK_RX_SIZE - used)
+    if (buffer == NULL || size >= HOST_RX_SIZE - used)
         host_rx_lost = 1U;
     if (!host_rx_lost)
-        Link_Push(&host_rx, buffer, size);
+    {
+        uint16_t head = host_rx.head;
+        while (size-- != 0U)
+        {
+            host_rx.bytes[head] = *buffer++;
+            head = (head + 1U) % HOST_RX_SIZE;
+        }
+        __DMB();
+        host_rx.head = head;
+    }
+}
+
+static uint8_t ArmLink_HostByte(uint8_t *byte)
+{
+    uint16_t tail = host_rx.tail;
+    if (tail == host_rx.head) return 0U;
+    __DMB();
+    *byte = host_rx.bytes[tail];
+    __DMB();
+    host_rx.tail = (tail + 1U) % HOST_RX_SIZE;
+    return 1U;
 }
 
 /* 启动之后原动作任务独占轴控制。这里只检查回零交接和运输姿态。 */
@@ -121,8 +152,8 @@ static uint8_t ArmLink_PeerFresh(uint32_t now)
 
 static uint8_t ArmLink_CanStart(uint32_t now)
 {
-    return !ARM_PICK_PLACE_KEY2_MODE && job == JOB_IDLE && peer == LINK_IDLE && ArmLink_PeerFresh(now) &&
-           ArmLink_CanTravel();
+    return !ARM_PICK_PLACE_KEY2_MODE && !ArmBench_Active() &&
+           job == JOB_IDLE && peer == LINK_IDLE && ArmLink_PeerFresh(now) && ArmLink_CanTravel();
 }
 
 #if ARM_PICK_PLACE_KEY2_MODE
@@ -343,6 +374,13 @@ static uint8_t ArmLink_QrValid(const char *code)
     return 1U;
 }
 
+static uint8_t ArmLink_StoreQr(const char *code)
+{
+    memcpy(qr_task, code, sizeof(qr_task));
+    qr_panel_sent = ArmLink_PanelUpdate() == HAL_OK;
+    return qr_panel_sent;
+}
+
 /* 实车扫码绑定本轮任务号。待机时用任务号0联调显示。 */
 static void ArmLink_HostQr(const char *arguments)
 {
@@ -359,9 +397,7 @@ static void ArmLink_HostQr(const char *arguments)
             (job == JOB_ROUTE && requested_job == job_id && peer == LINK_QR_WAIT &&
              ArmLink_PeerFresh(HAL_GetTick()) && !stop_pending && ArmLink_CanTravel()))
         {
-            memcpy(qr_task, code, sizeof(qr_task));
-            qr_panel_sent = ArmLink_PanelUpdate() == HAL_OK;
-            error = qr_panel_sent ? NULL : "PANEL_TX";
+            error = ArmLink_StoreQr(code) ? NULL : "PANEL_TX";
         }
         else if (job == JOB_ROUTE && requested_job == job_id && qr_panel_sent &&
                  strcmp(qr_task, code) == 0 && !stop_pending)
@@ -488,10 +524,142 @@ static void ArmLink_HostPickPlace(uint8_t observe, const char *arguments)
         (void)HAL_UART_Transmit(&huart6, (uint8_t *)line, (uint16_t)length, HOST_REPLY_TIMEOUT_MS);
 }
 
-/* 一轮最多回复一条，留出时间处理底盘心跳和屏幕操作。 */
+static uint8_t ArmLink_SendVision(uint8_t cmd, const uint8_t *data, uint8_t len)
+{
+    uint8_t frame[VISION_MAX_FRAME];
+    uint16_t size = Vision_Pack(frame, VISION_SOF_MCU, cmd, data, len);
+    /* 115200 8N1 下最大261字节约23ms，发送在任务中进行。 */
+    return HAL_UART_Transmit(&huart6, frame, size, 4U + ((uint32_t)size * 10000U + 115199U) / 115200U)
+           == HAL_OK;
+}
+
+static void ArmLink_SendVisionStatus(uint32_t now)
+{
+    const ArmBenchStatus *bench = ArmBench_GetStatus();
+    uint8_t payload[VISION_STATUS_LEN] = {0};
+    Vision_PutU16(payload, bench_token);
+    payload[2] = bench->state;
+    payload[3] = bench->reason;
+    Vision_PutU16(payload + 4, Vision_RequestId());
+    Vision_PutU32(payload + 6, job == JOB_IDLE ? 0U : job_id);
+    payload[10] = job == JOB_IDLE || (job == JOB_ROUTE && peer == LINK_QR_WAIT) ? 0U : station;
+    const VisionObservation *observation = Vision_GetObservation(now);
+    payload[11] = observation == NULL || observation->status != VISION_OK ? VISION_IDLE : observation->task;
+    Vision_PutU32(payload + 12, bench->vision.frame_id);
+    payload[16] = bench->vision.status;
+    payload[17] = bench->aligned_frames;
+    if (bench->pose_valid)
+    {
+        Vision_PutU16(payload + 18, (uint16_t)(int16_t)lroundf(bench->yaw_deg * 100.0f));
+        Vision_PutU16(payload + 20, (uint16_t)lroundf(bench->out_mm * 100.0f));
+        Vision_PutU16(payload + 22, (uint16_t)lroundf(bench->down_mm * 100.0f));
+    }
+    Vision_PutU16(payload + 24, (uint16_t)bench->vision.du);
+    Vision_PutU16(payload + 26, (uint16_t)bench->vision.dv);
+    payload[28] = bench->pose_valid | (ArmLink_PeerFresh(now) << 1) | (vision_job << 2);
+    payload[29] = debug_error;
+    (void)ArmLink_SendVision(VISION_ARM_STATUS, payload, sizeof(payload));
+}
+
+static void ArmLink_EchoReport(uint8_t result)
+{
+    uint8_t payload[3] = {0U, 0U, result};
+    Vision_PutU16(payload, echo_token);
+    echo_pending = 0U;
+    (void)ArmLink_SendVision(VISION_ECHO_REPORT, payload, sizeof(payload));
+}
+
+static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now)
+{
+    if (host_rx_lost) return;
+    if (cmd == VISION_MCU_ECHO && job == JOB_IDLE && !ArmBench_Active())
+    {
+        (void)ArmLink_SendVision(cmd, data, len);
+        return;
+    }
+    if (cmd == VISION_ECHO && echo_pending && len == 6U && Vision_GetU16(data) == echo_token)
+    {
+        static const uint8_t marker[] = {0xA5, 0xA6, 0x5A, 0x00};
+        ArmLink_EchoReport(memcmp(data + 2, marker, sizeof(marker)) == 0 ? 0U : 2U);
+        return;
+    }
+    if (cmd == VISION_DEBUG && len == 4U)
+    {
+        const uint16_t token = Vision_GetU16(data);
+        if (data[2] == VISION_DEBUG_STATUS)
+        {
+            if (data[3] == 1U && !ArmBench_Active())
+            {
+                formal_seen = 1U;
+                formal_ms = now;
+            }
+        }
+        else if (data[2] == VISION_DEBUG_ECHO && job == JOB_IDLE && !ArmBench_Active())
+        {
+            uint8_t payload[6] = {0U, 0U, 0xA5, 0xA6, 0x5A, 0x00};
+            Vision_PutU16(payload, token);
+            echo_token = token;
+            echo_ms = now;
+            echo_pending = ArmLink_SendVision(VISION_ECHO, payload, sizeof(payload));
+            if (!echo_pending) ArmLink_EchoReport(1U);
+            return;
+        }
+        else
+        {
+            debug_error = 0U;
+            if (token == 0U || token != bench_token || job != JOB_IDLE)
+                debug_error = ARM_BENCH_NOT_READY;
+            else if (data[2] == VISION_DEBUG_PREPARE && data[3] == 0U)
+                debug_error = ArmBench_Prepare() ? 0U : ARM_BENCH_NOT_READY;
+            else if (data[2] == VISION_DEBUG_START)
+                debug_error = ArmBench_Start(data[3], now) ? 0U : ARM_BENCH_NOT_READY;
+            else if (data[2] == VISION_DEBUG_STOP && data[3] == 0U)
+                ArmBench_Stop(ARM_BENCH_NO_REASON);
+            else debug_error = ARM_BENCH_NOT_READY;
+        }
+        ArmLink_SendVisionStatus(now);
+        return;
+    }
+    VisionTrackSample sample;
+    if (Vision_Receive(cmd, data, len, now, &sample))
+        ArmBench_Sample(&sample, now);
+}
+
+static void ArmLink_VisionPoll(uint32_t now)
+{
+    if (echo_pending && now - echo_ms >= 700U) ArmLink_EchoReport(1U);
+    ArmBench_Poll(now);
+    uint8_t task = VISION_IDLE;
+    if (ArmBench_Tracking()) task = VISION_TASK_TRACK;
+    else if (vision_job && ArmLink_PeerFresh(now) && !stop_pending)
+    {
+        if (job == JOB_ROUTE && peer == LINK_QR_WAIT && !qr_panel_sent && ArmLink_CanTravel())
+            task = VISION_TASK_QR;
+        else if (ArmLink_PickPlaceParked(now) && !Arm_IsBusy() && ArmLink_GimbalHolding())
+        {
+            ArmPickPlaceState action = ArmPickPlace_GetState();
+            if (action == ARM_PICK_PLACE_IDLE || action == ARM_PICK_PLACE_OBSERVED ||
+                action == ARM_PICK_PLACE_DONE)
+                task = (station == 1U || station == 4U || station == 6U)
+                    ? VISION_TASK_MATERIAL : VISION_TASK_RING;
+        }
+    }
+    Vision_SetMode(task, now);
+    const VisionObservation *observation = Vision_GetObservation(now);
+    if (task == VISION_TASK_QR && observation != NULL && observation->status == VISION_OK &&
+        ArmLink_QrValid(observation->qr))
+    {
+        (void)ArmLink_StoreQr(observation->qr);
+        Vision_Invalidate();
+    }
+    Vision_Poll(now, ArmLink_SendVision);
+}
+
+/* USART6的二进制和旧文本工具分时使用。收到A5后按帧消费所有字节。 */
 static void ArmLink_HostPoll(void)
 {
     uint8_t byte;
+    const uint32_t now = HAL_GetTick();
     if (host_rx_lost)
     {
         taskENTER_CRITICAL();
@@ -500,11 +668,30 @@ static void ArmLink_HostPoll(void)
         taskEXIT_CRITICAL();
         host_size = 0U;
         host_discard = 1U;
+        host_parser.size = 0U;
+        Vision_Invalidate();
+        VisionTrackSample lost = {0U, 0U, 0, 0, VISION_CAMERA_ERROR};
+        ArmBench_Sample(&lost, now);
     }
 
-    for (uint16_t count = 0U; count < LINK_RX_SIZE && !host_rx_lost; ++count)
+    Vision_ParseTimeout(&host_parser, now, ArmLink_VisionFrame);
+    if (host_binary && now - host_binary_ms >= HOST_BINARY_IDLE_MS)
     {
-        if (!Link_Pop(&host_rx, &byte)) return;
+        host_binary = 0U;
+        host_parser.size = 0U;
+        host_discard = 0U;
+    }
+    for (uint16_t count = 0U; count < 512U && !host_rx_lost; ++count)
+    {
+        if (!ArmLink_HostByte(&byte)) return;
+        if (host_binary || byte == VISION_SOF_HOST)
+        {
+            host_binary = 1U;
+            host_binary_ms = now;
+            host_size = host_discard = 0U;
+            Vision_ParseByte(&host_parser, byte, now, ArmLink_VisionFrame);
+            continue;
+        }
         if (byte == '\r' || byte == '\n')
         {
             uint8_t valid_line = !host_discard && host_size != 0U;
@@ -588,6 +775,7 @@ static void ArmLink_ActionReply(const char *text)
 static void ArmLink_CompleteJob(void)
 {
     job = JOB_IDLE;
+    vision_job = 0U;
     peer = LINK_NOT_READY;
     station = 0U;
     pick_place_run = 0U;
@@ -626,6 +814,7 @@ static void ArmLink_HandleScreen(void)
         }
         job_id = HAL_GetTick();
         if (job_id == 0U) job_id = 1U;
+        vision_job = formal_seen && job_id - formal_ms <= HOST_BINARY_IDLE_MS;
         host_finished_station = 0U;
         pick_place_run = 0U;
         qr_task[0] = '\0'; // 本轮发车后等待新码，上一轮任务码只保留到这里。
@@ -823,6 +1012,19 @@ void Communication_task(void *pvParameters)
 #if ARM_PICK_PLACE_KEY2_MODE
         if (Key2_PollPress(HAL_GetTick()) && ArmLink_Key2Ready())
             key2_parameter_error = ArmPickPlace_StartKey2Cycle() == HAL_ERROR;
+#else
+        if (Key2_PollPress(HAL_GetTick()) && job == JOB_IDLE)
+        {
+            if (ArmBench_Active())
+                ArmBench_Stop(ARM_BENCH_NO_REASON);
+            else if (!tray_startup_pending && HAL_GetTick() - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS &&
+                     (!ArmLink_PeerFresh(HAL_GetTick()) || peer == LINK_IDLE ||
+                      peer == LINK_NOT_READY || peer == LINK_STOPPED) && ArmBench_Arm())
+            {
+                if (++bench_token == 0U) ++bench_token;
+                debug_error = 0U;
+            }
+        }
 #endif
         ArmPickPlace_Poll(ARM_PICK_PLACE_KEY2_MODE || ArmLink_PickPlaceParked(HAL_GetTick()));
         if (job == JOB_POSITIONED && pick_place_run != 0U &&
@@ -862,7 +1064,7 @@ void Communication_task(void *pvParameters)
             {
                 type = LINK_NOT_READY;
                 /* 上电转盘也可能带动车身。发就绪前等转盘命令发出并走完原舵机预留时间。 */
-                if (!ARM_PICK_PLACE_KEY2_MODE && !tray_startup_pending &&
+                if (!ARM_PICK_PLACE_KEY2_MODE && !ArmBench_Active() && !tray_startup_pending &&
                     last_tx - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS && ArmLink_CanTravel())
                     type = LINK_IDLE;
             }
@@ -884,6 +1086,7 @@ void Communication_task(void *pvParameters)
                 (void)ArmLink_PanelUpdate();
         }
         ArmLink_HostPoll();
+        ArmLink_VisionPoll(HAL_GetTick());
         vTaskDelay(pdMS_TO_TICKS(10U));
     }
 }

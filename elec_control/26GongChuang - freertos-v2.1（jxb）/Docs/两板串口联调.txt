@@ -28,6 +28,9 @@ STOP 请求底盘停车。确认停稳后可用 USART2 串口终端发送 FINISH
 
 USART6 工位抓放指令，行尾用 CR 或 LF
 
+USART6 也接收 Jetson 的 UART_YC 二进制帧，帧格式和台架操作见 Vison/通信协议.md、Vison/视觉运行与联调.md。
+两种主机程序分开使用，退出二进制程序后等待1.5秒再进入文本联调。
+
 OBSERVE <任务号> <工位号> <抓放序号> [观测伸出mm 观测下降mm]
 PICKPLACE <任务号> <工位号> <抓放序号> [抓取下降mm 放置角度deg 放置伸出mm 放置下降mm]
 
@@ -38,6 +41,8 @@ OBSERVE 接收后进入 OBSERVING。实际到位后状态为 OBSERVED，此时�
 省略方括号中的参数时整组使用 Application/arm_config.h 的抓放预设。距离预设中的 -1 表示待标定。速度和夹爪等待时间也在同一文件中调整。
 
 机械臂 KEY2 一键抓放
+
+默认 ARM_PICK_PLACE_KEY2_MODE 为 0，待机时按机械臂 KEY2 授权 Qt 台架跟随，再按一次结束本次授权。按键后在界面选择到观察位、XY跟随或单轴跟随。
 
 Application/arm_config.h 中 ARM_PICK_PLACE_KEY2_MODE 为 1 时，底盘保持停止，转盘上电停在舵机 0 度。两轴回零、云台定位到 +45 度并停稳后，按一次机械臂板 KEY2 连续抓放三件。运动中的按键不会排队。USART6 的 STATUS 中，KEY2_BUSY 表示运行中，KEY2_DONE 表示三件放完且回到上电初始位，KEY2_RANGE 表示需要校正预设参数。
 
