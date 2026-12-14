@@ -1,0 +1,74 @@
+"""HSV 场景标定、同色多件与物料后端切换的回归。"""
+
+from pathlib import Path
+import tempfile
+import unittest
+
+import cv2
+import numpy as np
+
+from Vison.vision.camera import CameraFrame
+from Vison.vision.main import process_frame
+from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile, HsvRange, estimate_range, sample_patch
+from Vison.vision.uart_protocol import CMD_MATERIAL, SOF_HOST, FrameParser, encode_result
+
+
+class HsvTests(unittest.TestCase):
+    def test_seeded_take_color_rejects_background_and_keeps_light_variations(self):
+        hsv = np.full((120, 160, 3), (27, 170, 180), dtype=np.uint8)
+        hsv[30:90, 45:110] = (178, 185, 156)
+        hsv[50:75, 80:96] = (2, 219, 237)
+        hsv[52:56, 62:65] = (27, 190, 187)
+        hsv[40:46, 82:88] = (0, 8, 240)
+        bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        pixels = sample_patch(bgr, (16, 20, 124, 98), color_id=1)
+        self.assertGreater(len(pixels), 2500)
+        self.assertTrue(all(h <= 3 or h >= 176 for h in pixels[:, 0]))
+        bounds, _ = estimate_range([pixels], 1)
+        self.assertFalse(bounds.overlaps(HsvRange(23, 34, 100, 240, 90, 230)))
+        colors = np.uint8([[[178, 180, 102], [2, 220, 254], [27, 190, 187]]])
+        self.assertEqual(bounds.mask(colors).tolist(), [[255, 255, 0]])
+
+    def test_mismatched_later_sample_is_rejected(self):
+        red = np.tile([176, 185, 145], (600, 1))
+        yellow = np.tile([28, 190, 180], (25, 1))
+        with self.assertRaisesRegex(ValueError, "色相差异"):
+            estimate_range([red, yellow], 1)
+
+    def test_red_wrap_preserves_multiple_objects_and_wire_records(self):
+        hsv = np.full((240, 320, 3), (0, 0, 200), dtype=np.uint8)
+        cv2.circle(hsv, (80, 90), 20, (178, 215, 160), -1)
+        cv2.circle(hsv, (160, 90), 20, (2, 225, 175), -1)
+        cv2.circle(hsv, (250, 90), 20, (63, 230, 180), -1)
+        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        samples = [sample_patch(frame, (u - 8, 82, u + 8, 98)) for u in (80, 160)]
+        bounds, middle = estimate_range(samples, 1)
+        self.assertGreater(bounds.h_min, bounds.h_max)
+        self.assertIn(middle[0], (0, 179))
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: bounds}, (40, 40, 220, 140))
+        packet = CameraFrame(frame, 10, 4., profile.coordinate_space)
+        result = process_frame(packet, "material", None, None, HsvMaterialDetector(profile))
+        self.assertEqual([item["center"] for item in result["detections"]], [(80., 90.), (160., 90.)])
+        self.assertEqual(result["point_method"], "hsv_contour_centroid")
+        command, data = FrameParser(SOF_HOST).feed(encode_result("material", 1, result, 4.1, .5))[0]
+        self.assertEqual(command, CMD_MATERIAL)
+        self.assertEqual(data, bytes((1, 0, 0, 2, 1, 80, 0, 90, 0, 1, 160, 0, 90, 0)))
+
+    def test_overlap_rejects_ambiguous_color_and_profile_can_be_reloaded(self):
+        profile = HsvProfile(160, 160, "raw_image_px", {
+            3: HsvRange(105, 125, 150, 255, 120, 255),
+            6: HsvRange(108, 120, 150, 255, 120, 255),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            profile.save(path)
+            self.assertEqual(HsvProfile.load(path), profile)
+        hsv = np.full((160, 160, 3), (0, 0, 180), dtype=np.uint8)
+        cv2.circle(hsv, (75, 72), 23, (115, 210, 190), -1)
+        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        blobs, mask, conflicts = HsvMaterialDetector(profile).detect(frame, "raw_image_px", preview_color=3)
+        self.assertFalse(blobs)
+        self.assertEqual(conflicts, 2)
+        self.assertEqual(mask[72, 75], 255)
+        with self.assertRaises(ValueError):
+            HsvMaterialDetector(profile).detect(frame, "undistorted_image_px")

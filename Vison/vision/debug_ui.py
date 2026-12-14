@@ -18,7 +18,9 @@ import cv2
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
-from Vison.vision.main import annotate_frame, empty_result, expire_result, load_config, process_frame
+from Vison.vision.main import (
+    annotate_frame, empty_result, expire_result, load_config, load_hsv_detector, process_frame,
+)
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_debug import HexTrace
 from Vison.vision.serial_link import SerialLink, VisionSession
@@ -36,7 +38,7 @@ PAGES = (
 STATUS = {
     "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",
     "confirming": "正在确认任务码", "not_found": "未检测到目标",
-    "ambiguous": "检测到冲突二维码", "invalid": "任务码无效",
+    "ambiguous": "检测结果冲突", "invalid": "任务码无效",
     "camera_error": "相机不可用", "stale": "画面已过期",
     "detected_coarse": "检测有效 · 框中心", "error": "视觉处理失败",
 }
@@ -54,9 +56,10 @@ BENCH_REASONS = ("", "机械臂未就绪", "等红块重新入镜", "已到跟�
 class VisionWorker(QThread):
     """只处理最新采集帧，用单个结果缓存向界面交接。"""
 
-    def __init__(self, config, parent=None):
+    def __init__(self, config, parent=None, hsv=None):
         super().__init__(parent)
         self.config = config
+        self.hsv = hsv
         self.lock = Lock()
         self.request = (0, None, False, monotonic())
         self.latest = None
@@ -121,9 +124,9 @@ class VisionWorker(QThread):
                             packet = corrections[name].apply(packet)
                         if mode == "qr" and qr is None:
                             qr = QrDetector(self.config["qr"])
-                        if mode != "qr" and yolo is None:
+                        if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
-                        result = process_frame(packet, mode, yolo, qr)
+                        result = process_frame(packet, mode, yolo, qr, self.hsv)
                         now = monotonic()
                         result["processing_ms"] = round((now - began) * 1000, 1)
                         _, current_error = camera.snapshot()
@@ -216,14 +219,14 @@ class CameraView(QWidget):
 
 
 class DebugWindow(QMainWindow):
-    def __init__(self, config, raw=False, serial_port=None, serial_debug=False):
+    def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None):
         super().__init__()
         self.setWindowTitle("26EPIAC · 视觉调试台")
         self.resize(1120, 720)
         self.config = config
         self.observing, self.closing = True, False
         self.last_render = None
-        self.worker = VisionWorker(config, self)
+        self.worker = VisionWorker(config, self, hsv)
         self.serial_session = VisionSession(poll_arm=True) if serial_port else None
         trace = HexTrace() if serial_debug else None
         self.serial_link = SerialLink(serial_port, self.serial_session, trace=trace) if serial_port else None
@@ -241,6 +244,9 @@ class DebugWindow(QMainWindow):
         header.addStretch()
         self.raw = QCheckBox("显示原图")
         self.raw.setChecked(raw)
+        if hsv is not None:
+            self.raw.setEnabled(False)
+            self.raw.setToolTip("HSV 配置使用启动时指定的坐标类型")
         self.toggle = QPushButton("暂停识别")
         header.addWidget(self.raw)
         header.addSpacing(12)
@@ -511,16 +517,21 @@ class DebugWindow(QMainWindow):
                 ) or "—")
             return
         detections = result["detections"]
-        if self.mode == "material":
+        hsv = result.get("point_method") == "hsv_contour_centroid"
+        if hsv:
+            detections = sorted(detections, key=lambda item: item["competition_id"])
+        elif self.mode == "material":
             # 调试表按权重类别顺序展示，不改变识别结果里的目标顺序。
             detections = sorted(detections, key=lambda item: item["class_id"])
-        self.count.setText(f"{len(detections)} 个目标   ·   框中心像素")
+        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 轮廓质心' if hsv else '框中心'}像素")
+        self.target_table.horizontalHeaderItem(3).setText("面积 (px²)" if hsv else "置信度")
         self.target_table.setRowCount(len(detections))
         for row, item in enumerate(detections):
             identity = item["competition_id"]
             u, v = item["center"]
             label = COLORS.get(identity, item["name"]) if self.mode == "material" else item["name"]
-            values = (label, str(identity or "—"), f"{u:.1f}, {v:.1f}", f"{item['confidence']:.2f}")
+            measure = f"{item['area']:.0f}" if hsv else f"{item['confidence']:.2f}"
+            values = (label, str(identity or "—"), f"{u:.1f}, {v:.1f}", measure)
             for col, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -573,13 +584,16 @@ def main():
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--raw", action="store_true", help="从原图模式启动")
     parser.add_argument("--device", help="覆盖推理设备，例如 cpu 或 0")
+    parser.add_argument("--material-hsv", type=Path, help="物料和红块跟随使用指定 HSV 阈值 JSON")
     parser.add_argument("--serial-port", help="机械臂 STM32 的 Type-C 串口，例如 /dev/serial/by-id/…")
     parser.add_argument("--serial-debug", action="store_true", help="输出串口十六进制收发记录")
     args = parser.parse_args()
     if args.serial_debug and not args.serial_port:
         parser.error("--serial-debug 需要 --serial-port")
     try:
-        config = load_config(args.config)
+        config = load_config(args.config, material_hsv=args.material_hsv is not None)
+        space = "raw_image_px" if args.raw else "undistorted_image_px"
+        hsv = load_hsv_detector(args.material_hsv, config["capture"], space) if args.material_hsv else None
     except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
         parser.exit(1, f"无法读取视觉配置：{exc}\n")
     if args.device is not None:
@@ -597,7 +611,8 @@ def main():
     if "Noto Sans CJK SC" in QFontDatabase.families():
         app.setFont(QFont("Noto Sans CJK SC", 10))
     app.setStyleSheet(STYLES)
-    window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port, serial_debug=args.serial_debug)
+    window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port,
+                         serial_debug=args.serial_debug, hsv=hsv)
     window.show()
     return app.exec()
 

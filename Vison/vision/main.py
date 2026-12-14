@@ -12,6 +12,7 @@ import numpy as np
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
@@ -25,7 +26,7 @@ MODE_NAMES = {None: "待机", "qr": "二维码识别（Generic）", "material": 
 WINDOW = "Vision - 1 QR | 2 Material | 3 Ring | Esc Exit"
 
 
-def load_config(path):
+def load_config(path, *, material_hsv=False):
     """读取并校验统一配置；权重路径相对于配置文件，而非终端工作目录。"""
     path = Path(path).resolve()
     config = json.loads(path.read_text(encoding="utf-8"))
@@ -40,7 +41,9 @@ def load_config(path):
             raise ValueError("相机必须指定设备路径")
     if config["cameras"]["work"] == config["cameras"]["qr"]:
         raise ValueError("作业和扫码相机不能使用同一路径")
-    for model in config["models"].values():
+    for mode, model in config["models"].items():
+        if material_hsv and mode == "material":
+            continue
         model["weights"] = (path.parent / model["weights"]).resolve()
         if not model["weights"].is_file():
             raise ValueError(f"权重不存在: {model['weights']}")
@@ -61,6 +64,17 @@ def load_config(path):
     if not 0 < qr["max_gap_s"] < float("inf"):
         raise ValueError("max_gap_s 必须为有限正数")
     return config
+
+
+def load_hsv_detector(path, capture, coordinate_space):
+    profile = HsvProfile.load(path)
+    if not profile.colors:
+        raise ValueError("HSV 阈值配置没有已标定颜色")
+    if (profile.width, profile.height, profile.coordinate_space) != (
+        capture["width"], capture["height"], coordinate_space,
+    ):
+        raise ValueError("HSV 阈值配置的分辨率或原图／矫正图类型与当前入口不符")
+    return HsvMaterialDetector(profile)
 
 
 def empty_result(mode, status, detail="", coordinate_space="raw_image_px"):
@@ -90,7 +104,7 @@ def expire_result(result, now, max_age_s):
     return result
 
 
-def process_frame(packet, mode, yolo, qr):
+def process_frame(packet, mode, yolo, qr, hsv=None):
     """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
     started = time.monotonic()
     result = empty_result(mode, "not_found", coordinate_space=packet.coordinate_space)
@@ -100,6 +114,14 @@ def process_frame(packet, mode, yolo, qr):
         result.update(qr_result)
         # 格式合法但未达到多帧确认，也不能当作已确认任务使用。
         result["valid"] = qr_result["confirmed"]
+    elif hsv is not None and mode in ("material", "track"):
+        detections, _, conflicts = hsv.detect(packet.image, packet.coordinate_space, packet.valid_mask)
+        result.update(
+            detections=[item.to_dict() for item in detections],
+            status="detected_coarse" if detections else "ambiguous" if conflicts else "not_found",
+            valid=bool(detections), point_method="hsv_contour_centroid",
+            detail=f"排除 {conflicts} 个颜色冲突候选" if conflicts else "",
+        )
     else:
         detections = yolo.detect(packet.image, "material" if mode == "track" else mode)
         if packet.valid_mask is not None:
@@ -142,7 +164,8 @@ def annotate_frame(image, result):
         color = (0, 220, 255) if item["competition_id"] is None else (80, 240, 80)
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.drawMarker(frame, (u, v), color, cv2.MARKER_CROSS, 14, 2)
-        label = f"{item['name']} {item['confidence']:.2f} ({u},{v})"
+        score = f" {item['confidence']:.2f}" if "confidence" in item else ""
+        label = f"{item['name']}{score} ({u},{v})"
         cv2.putText(frame, label, (x1, max(17, y1 - 7)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
     for polygon in result.get("polygons", []):
@@ -164,7 +187,8 @@ def draw_view(image, result, fps, size):
         f"Processing FPS: {fps:.1f}",
         f"Age: {result.get('data_age_ms')} ms  Infer: {result.get('processing_ms')} ms",
         f"{'UNDISTORTED' if result['coordinate_space'] == 'undistorted_image_px' else 'RAW'} pixels: u right, v down",
-        "BBOX CENTER = COARSE, NOT calibrated grasp",
+        "HSV CONTOUR CENTROID" if result.get("point_method") == "hsv_contour_centroid"
+        else "BBOX CENTER = COARSE, NOT calibrated grasp",
         "Coarse pixels only / No motion control",
     ]
     if result["mode"] == "qr":
@@ -195,6 +219,7 @@ def parse_args():
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--mode", choices=("qr", "material", "ring"), help="启动时直接进入指定模式")
     parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
+    parser.add_argument("--material-hsv", type=Path, help="物料和红块跟随使用指定 HSV 阈值 JSON")
     parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
     parser.add_argument("--serial-debug", action="store_true", help="手动开启串口HEX抓包；默认不输出收发数据")
     parser.add_argument("--arm-link", action="store_true", help="主动向机械臂 STM32 查询状态，启用整车视觉链路")
@@ -224,11 +249,13 @@ def parse_args():
 
 def run(args):
     """双路采集、单路识别；模式切换清历史，关闭窗口也可正常退出。"""
-    config = load_config(args.config)
+    hsv_path = getattr(args, "material_hsv", None)
+    config = load_config(args.config, material_hsv=hsv_path is not None)
     if args.device is not None:
         config["inference"]["device"] = args.device
     capture = config["capture"]
     coordinate_space = "raw_image_px" if args.raw else "undistorted_image_px"
+    hsv = load_hsv_detector(hsv_path, capture, coordinate_space) if hsv_path is not None else None
     corrections = {} if args.raw else {
         name: ImageCorrection(config["correction"][name], capture["width"], capture["height"], device)
         for name, device in config["cameras"].items()
@@ -307,7 +334,7 @@ def run(args):
                     preparation_started = time.monotonic()
                     if corrections:
                         packet = corrections["qr" if mode == "qr" else "work"].apply(packet)
-                    result = process_frame(packet, mode, yolo, qr)
+                    result = process_frame(packet, mode, yolo, qr, hsv)
                     result["processing_ms"] = round((time.monotonic() - preparation_started) * 1000, 1)
                     view_image = packet.image
                     processed += 1
