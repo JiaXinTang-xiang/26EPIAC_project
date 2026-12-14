@@ -629,7 +629,7 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
             if (token == 0U || token != bench_token || job != JOB_IDLE)
                 debug_error = ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_PREPARE && data[3] == 0U)
-                debug_error = ArmBench_Prepare() ? 0U : ARM_BENCH_NOT_READY;
+                debug_error = ArmBench_Prepare(now) ? 0U : ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_START)
                 debug_error = ArmBench_Start(data[3], now) ? 0U : ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_RELEASE && data[3] == 0U)

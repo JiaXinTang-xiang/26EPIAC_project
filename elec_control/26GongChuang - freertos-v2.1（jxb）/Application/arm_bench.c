@@ -16,6 +16,7 @@ static float z_target_mm;
 static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
 static int16_t still_du, still_dv;
 static uint8_t z_grab, still_started;
+static enum { BENCH_PREP_STOW, BENCH_PREP_TURN, BENCH_PREP_AXES } prepare_step;
 
 static float Bench_Clamp(float value, float low, float high)
 {
@@ -88,17 +89,89 @@ uint8_t ArmBench_Arm(void)
     return 1U;
 }
 
-uint8_t ArmBench_Prepare(void)
+static uint8_t Bench_AtObserveAngle(void)
+{
+    return fabsf(remainderf(status.yaw_deg - ARM_BENCH_OBSERVE_ANGLE_DEG, 360.0f)) <=
+           GIMBAL_ARRIVAL_TOLERANCE_DEG;
+}
+
+static uint8_t Bench_AxesStowed(void)
+{
+    return status.down_mm <= 1.0f && status.out_mm <= 1.0f;
+}
+
+static uint8_t Bench_MoveObserveAxes(void)
+{
+    if (Arm_MoveBothToMm(ARM_BENCH_DOWN_MM, ARM_BENCH_OUT_MM,
+                        ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM) != HAL_OK)
+        return 0U;
+    prepare_step = BENCH_PREP_AXES;
+    return 1U;
+}
+
+static uint8_t Bench_TurnToObserve(void)
+{
+    if (!Gimbal_MoveTo(ARM_BENCH_OBSERVE_ANGLE_DEG, ARM_BENCH_OBSERVE_SPEED_DEG_S))
+        return 0U;
+    prepare_step = BENCH_PREP_TURN;
+    return 1U;
+}
+
+uint8_t ArmBench_Prepare(uint32_t now)
 {
     int32_t height;
-    if (status.state != ARM_BENCH_ARMED || !Bench_Settled() ||
+    Bench_ReadPose();
+    if (status.state != ARM_BENCH_ARMED || !Bench_Settled() || !status.pose_valid ||
+        !Arm_PositionValid(ARM_BENCH_OUT_MM, ARM_BENCH_DOWN_MM) ||
+        !(fabsf(ARM_BENCH_OBSERVE_ANGLE_DEG) <= GIMBAL_MAX_TARGET_DEG) ||
         Arm_MmToCounts(1U, ARM_BENCH_DOWN_MM, &height) != HAL_OK ||
         height <= ARM_CLEARANCE_RELEASE_COUNTS + ARM_MOTION_ARRIVAL_COUNTS)
         return 0U;
-    if (Arm_MoveBothToMm(ARM_BENCH_DOWN_MM, ARM_BENCH_OUT_MM,
-                         ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM) != HAL_OK) return 0U;
+    if (Bench_AtObserveAngle())
+    {
+        if (!Bench_MoveObserveAxes()) return 0U;
+    }
+    else if (Bench_AxesStowed())
+    {
+        if (!Bench_TurnToObserve()) return 0U;
+    }
+    else
+    {
+        /* 离开观察方向前先收起两轴，与原抓放的换方向顺序一致。 */
+        if (Arm_MoveBothToMm(0.0f, 0.0f, ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM) != HAL_OK)
+            return 0U;
+        prepare_step = BENCH_PREP_STOW;
+    }
+    host_ms = now;
     status.state = ARM_BENCH_PREPARING;
     return 1U;
+}
+
+static void Bench_PollPrepare(void)
+{
+    if (!Bench_Settled()) return;
+    switch (prepare_step)
+    {
+    case BENCH_PREP_STOW:
+        if (!Bench_AxesStowed() || !Bench_TurnToObserve())
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        break;
+    case BENCH_PREP_TURN:
+        if (!Bench_AtObserveAngle() || !Bench_MoveObserveAxes())
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        break;
+    case BENCH_PREP_AXES:
+        if (!Bench_AtObserveAngle() || fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 0.1f ||
+            fabsf(status.out_mm - ARM_BENCH_OUT_MM) > 1.0f)
+        {
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+            break;
+        }
+        anchor_yaw = status.yaw_deg;
+        anchor_out = status.out_mm;
+        status.state = ARM_BENCH_READY;
+        break;
+    }
 }
 
 uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
@@ -174,7 +247,8 @@ uint8_t ArmBench_Release(uint32_t now)
 
 void ArmBench_Heartbeat(uint32_t now)
 {
-    if (Bench_MovingZ() && now - host_ms > ARM_BENCH_STREAM_TIMEOUT_MS)
+    if ((status.state == ARM_BENCH_PREPARING || Bench_MovingZ()) &&
+        now - host_ms > ARM_BENCH_STREAM_TIMEOUT_MS)
         ArmBench_Stop(ARM_BENCH_TIMEOUT);
     else
         host_ms = now;
@@ -192,7 +266,8 @@ void ArmBench_Stop(uint8_t reason)
     if (gimbal_moving) Gimbal_RequestMotionStop();
     status.state = axes_busy || gimbal_moving || reason == ARM_BENCH_MOTION_FAULT ||
                    arm_motion_state == ARM_MOTION_ERROR ||
-                   g_gimbal_motion.error != GIMBAL_MOTION_OK || Bench_MovingZ()
+                   g_gimbal_motion.error != GIMBAL_MOTION_OK || Bench_MovingZ() ||
+                   status.state == ARM_BENCH_PREPARING
         ? ARM_BENCH_FAULT : ARM_BENCH_STOPPED;
     status.reason = reason;
     status.pick_pending = status.z_error = 0U;
@@ -274,11 +349,15 @@ void ArmBench_Poll(uint32_t now)
         ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
         return;
     }
-    if (status.state == ARM_BENCH_PREPARING && Bench_Settled() && status.pose_valid)
+    if (status.state == ARM_BENCH_PREPARING)
     {
-        anchor_yaw = status.yaw_deg;
-        anchor_out = status.out_mm;
-        status.state = ARM_BENCH_READY;
+        if (now - host_ms > ARM_BENCH_STREAM_TIMEOUT_MS)
+            ArmBench_Stop(ARM_BENCH_TIMEOUT);
+        else if (!status.pose_valid)
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        else
+            Bench_PollPrepare();
+        return;
     }
     if (Bench_MovingZ())
     {
