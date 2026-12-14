@@ -721,6 +721,16 @@
               <FilePath>..\Application\arm_pick_place.c</FilePath>
             </File>
             <File>
+              <FileName>vision_link.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Application\vision_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>arm_bench.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Application\arm_bench.c</FilePath>
+            </File>
+            <File>
               <FileName>gimbal_control.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Application\gimbal_control.c</FilePath>

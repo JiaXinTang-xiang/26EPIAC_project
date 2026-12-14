@@ -6,15 +6,16 @@ import threading
 import time
 
 from Vison.vision.uart_protocol import (
-    CMD_ACK, CMD_ECHO, CMD_MODE, CMD_QUERY, MODE_TASKS, TASK_MODES,
-    FrameParser, ModeRequest, encode_result, pack_frame,
+    ARM_STATUS, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
+    CMD_QUERY, CMD_TRACK, DEBUG_STATUS, DEBUG_STOP, MODE_TASKS, TASK_MODES,
+    TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
 )
 
 
 class VisionSession:
     """独立于硬件的通信会话，锁保护模式/结果，不缓存待发送视频帧。"""
 
-    def __init__(self, send_hz=10, max_age_s=0.5):
+    def __init__(self, send_hz=10, max_age_s=0.5, poll_arm=False, formal=False):
         self.interval = 1 / send_hz
         self.max_age_s = max_age_s
         self.lock = threading.RLock()
@@ -22,10 +23,34 @@ class VisionSession:
         self.pending = None
         self.latest = None
         self.controls = deque(maxlen=64)
+        self.stop_frame = None
         self.next_send = 0.0
         self.qr_sent = False
         self.query_pending = False
         self.poll_next = 0.0
+        self.poll_arm = poll_arm
+        self.formal = formal
+        self.arm_status = None
+        self.arm_poll_next = 0.0
+        self.reference = None
+
+    def set_reference(self, point):
+        with self.lock:
+            self.reference = point
+
+    def status_snapshot(self):
+        with self.lock:
+            return self.arm_status, self.request
+
+    def bench_command(self, command, token, option=0):
+        with self.lock:
+            frame = pack_frame(CMD_DEBUG, struct.pack("<HBB", token, command, option))
+            if command == DEBUG_STOP:
+                self.reference = None
+                self.controls.clear()
+                self.stop_frame = frame
+            else:
+                self.controls.append(frame)
 
     def _switch(self, mode, request_id, source):
         """锁内开始新一代请求，立即撤销旧帧、旧查询和旧二维码发送锁存。"""
@@ -52,8 +77,9 @@ class VisionSession:
             if command == CMD_MODE and len(payload) == 4:
                 task, target, request_id = struct.unpack("<BBH", payload)
                 code = 1 if task not in TASK_MODES else 2 if target != 0 else 3 if request_id == 0 else 0
-                if code == 0:
-                    # 每条有效模式帧都是一次新观察；重复发送也会清空历史。
+                if code == 0 and (self.request.mode, self.request.request_id, self.request.source) != (
+                    TASK_MODES[task], request_id, "serial",
+                ):
                     self._switch(TASK_MODES[task], request_id, "serial")
                 self.controls.append(pack_frame(CMD_ACK, struct.pack("<HBB", request_id, task, code)))
             elif command == CMD_QUERY and len(payload) == 2:
@@ -62,6 +88,8 @@ class VisionSession:
                     self.query_pending = True
             elif command == CMD_ECHO:
                 self.controls.append(pack_frame(CMD_ECHO, payload))
+            elif command == CMD_ARM_STATUS and len(payload) == ARM_STATUS.size:
+                self.arm_status = now, ArmStatus(*ARM_STATUS.unpack(payload))
 
     def take_request(self):
         """主循环取得最新模式请求；快速连发时只观察最终模式，ACK仍逐条回传。"""
@@ -79,6 +107,10 @@ class VisionSession:
         """断开时停止通信会话，主循环退回待机；重连不自动重放之前的动作请求。"""
         with self.lock:
             self.controls.clear()
+            self.stop_frame = None
+            self.arm_status = None
+            self.arm_poll_next = 0.0
+            self.reference = None
             if self.request.source != "disconnect" or self.request.mode is not None:
                 self._switch(None, 0, "disconnect")
 
@@ -86,6 +118,9 @@ class VisionSession:
         """锁内选包；控制应答优先，定位最多10Hz，确认二维码自动只发一次。"""
         if self.controls:
             return self.controls.popleft()
+        if self.poll_arm and now >= self.arm_poll_next:
+            self.arm_poll_next = now + 0.2
+            return pack_frame(CMD_DEBUG, struct.pack("<HBB", 0, DEBUG_STATUS, int(self.formal)))
         request = self.request
         if request.mode is None:
             return None
@@ -93,7 +128,11 @@ class VisionSession:
         if now < self.next_send or (not poll and request.mode == "qr" and self.qr_sent):
             return None
         result = self.latest or {"mode": request.mode, "status": "waiting", "valid": False}
-        packet = encode_result(request.mode, request.request_id, result, now, self.max_age_s)
+        if request.mode == "track":
+            sample = track_sample(result, self.reference, now, min(self.max_age_s, 0.2))
+            packet = pack_frame(CMD_TRACK, TRACK_SAMPLE.pack(request.request_id, *sample))
+        else:
+            packet = encode_result(request.mode, request.request_id, result, now, self.max_age_s)
         if poll:
             self.query_pending = False
             self.poll_next = now + self.interval
@@ -102,14 +141,16 @@ class VisionSession:
             self.qr_sent = True
         return packet
 
-    def transmit(self, writer, now):
+    def transmit(self, writer, now, *, stop_only=False):
         """串口线程唯一发送入口；持锁进行有界短写，确保换请求后不会发旧坐标。
 
         writer 必须有写超时，成功返回完整长度。写失败由链路关闭连接并清空会话，
         不在新连接上接着发送旧半包。
         """
         with self.lock:
-            packet = self._next_packet(now)
+            packet, self.stop_frame = self.stop_frame, None
+            if packet is None and not stop_only:
+                packet = self._next_packet(now)
             if packet is None:
                 return False
             if writer(packet) != len(packet):
@@ -166,6 +207,7 @@ class SerialLink:
                         self.session.handle(command, payload, now)
                     self.session.transmit(write_packet, now)
                     self.stop_event.wait(0.01)
+                self.session.transmit(write_packet, time.monotonic(), stop_only=True)
             except (self.serial_module.SerialException, OSError) as exc:
                 detail = str(exc)
                 if detail != last_error:

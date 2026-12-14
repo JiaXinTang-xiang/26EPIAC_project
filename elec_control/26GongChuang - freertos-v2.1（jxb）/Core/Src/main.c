@@ -128,7 +128,7 @@ int main(void)
   UART_Init(&huart5, ArmLink_ChassisRx, 128U);
   UART_Init(&huart2, ArmLink_ScreenRx, 64U);
   /* 板载Type-C经CH340接USART6，接收上位机查询。 */
-  UART_Init(&huart6, ArmLink_HostRx, 64U);
+  UART_Init(&huart6, ArmLink_HostRx, 512U);
   __HAL_DMA_DISABLE_IT(huart5.hdmarx, DMA_IT_HT);
   __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
   

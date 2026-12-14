@@ -66,7 +66,7 @@ class CorrectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.correction(width=320)
         with self.assertRaises(ValueError):
-            self.correction(device="wrong-camera")
+            self.correction("qr", device=self.config["cameras"]["work"])
         with self.assertRaises(ValueError):
             self.correction().apply(CameraFrame(np.zeros((240, 320, 3), np.uint8), 1, 1))
         # 使用OpenCV生成临时测试夹具，不修改项目标定文件。

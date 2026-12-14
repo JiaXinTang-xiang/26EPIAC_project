@@ -14,10 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
 from Vison.vision.uart_protocol import (
-    SOF_HOST, SOF_MCU, CMD_MODE, CMD_QUERY, CMD_ACK, CMD_ECHO,
-    CMD_MATERIAL, CMD_RING, CMD_QR, FrameParser,
-    OK, NOT_FOUND, STALE, WAITING, INVALID, OVERFLOW,
-    crc16, encode_result, pack_frame,
+    ARM_STATUS, TRACK_SAMPLE, SOF_HOST, SOF_MCU, CMD_MODE, CMD_QUERY, CMD_ACK, CMD_ECHO,
+    CMD_ARM_STATUS, CMD_DEBUG, CMD_MATERIAL, CMD_RING, CMD_QR, CMD_TRACK, DEBUG_START,
+    DEBUG_STOP, FrameParser, AMBIGUOUS, OK, NOT_FOUND, STALE, WAITING, INVALID, OVERFLOW,
+    crc16, encode_result, pack_frame, track_sample,
 )
 
 
@@ -156,8 +156,64 @@ class ProtocolTests(unittest.TestCase):
         _, payload = unpack(encode_result("qr", 256, data, 11, .5))
         self.assertEqual(payload[2:], bytes([STALE]) + bytes(12))
 
+    def test_track_only_accepts_one_fresh_red_in_corrected_frame(self):
+        data = found("track")
+        data.update(frame_id=42, coordinate_space="undistorted_image_px")
+        self.assertEqual(track_sample(data, (330, 230), 10, .2), (OK, 42, 0, -10, 11))
+        self.assertEqual(track_sample(data, (330, 230), 10.3, .2)[0], STALE)
+        self.assertEqual(track_sample(data, None, 10, .2)[0], INVALID)
+        data["detections"].append(data["detections"][0])
+        self.assertEqual(track_sample(data, (330, 230), 10, .2), (AMBIGUOUS, 0, 0, 0, 0))
+        data["coordinate_space"] = "raw_image_px"
+        self.assertEqual(track_sample(data, (330, 230), 10, .2)[0], INVALID)
+
 
 class SessionTests(unittest.TestCase):
+    def test_track_mode_retry_preserves_frame_and_stop_invalidates_reference(self):
+        session = VisionSession()
+        session.set_reference((330, 230))
+        session.handle(CMD_MODE, request(11, 9), 10)
+        generation = session.take_request().generation
+        data = found("track")
+        data.update(frame_id=7, coordinate_space="undistorted_image_px")
+        session.publish(generation, data)
+        session.handle(CMD_MODE, request(11, 9), 10)
+        self.assertIsNone(session.take_request())
+        self.assertEqual(transmit(session, 10)[0], CMD_ACK)
+        self.assertEqual(transmit(session, 10)[0], CMD_ACK)
+        command, payload = transmit(session, 10)
+        self.assertEqual(command, CMD_TRACK)
+        self.assertEqual(TRACK_SAMPLE.unpack(payload), (9, OK, 7, 0, -10, 11))
+        session.bench_command(DEBUG_START, 3, 1)
+        session.bench_command(DEBUG_STOP, 3)
+        self.assertEqual(transmit(session, 10.01), (CMD_DEBUG, struct.pack("<HBB", 3, DEBUG_STOP, 0)))
+        self.assertEqual(TRACK_SAMPLE.unpack(transmit(session, 10.11)[1]), (9, INVALID, 0, 0, 0, 0))
+
+    def test_formal_status_heartbeat_is_separate_from_mode_and_disconnect(self):
+        session = VisionSession(poll_arm=True, formal=True)
+        self.assertEqual(transmit(session, 10), (CMD_DEBUG, b"\x00\x00\x00\x01"))
+        self.assertIsNone(transmit(session, 10.01))
+        data = ARM_STATUS.pack(4, 3, 0, 17, 100, 2, 3, 20, 0, 2, -9000, 3200, 2000, -12, 8, 7, 0)
+        session.handle(CMD_ARM_STATUS, data, 10.1)
+        now, status = session.status_snapshot()[0]
+        self.assertEqual((now, status.request_id, status.down_cmm, status.du), (10.1, 17, 2000, -12))
+        session.disconnected()
+        self.assertIsNone(session.status_snapshot()[0])
+
+    def test_serial_shutdown_flushes_stop_without_other_writes(self):
+        session = VisionSession(poll_arm=True)
+        sent = []
+
+        def writer(frame):
+            sent.append(unpack(frame))
+            return len(frame)
+
+        session.bench_command(DEBUG_STOP, 3)
+        session.bench_command(DEBUG_START, 3, 1)
+        self.assertTrue(session.transmit(writer, 10, stop_only=True))
+        self.assertFalse(session.transmit(writer, 10, stop_only=True))
+        self.assertEqual(sent, [(CMD_DEBUG, struct.pack("<HBB", 3, DEBUG_STOP, 0))])
+
     def test_ack_wait_result_rate_and_request_generation(self):
         session = VisionSession()
         session.handle(CMD_MODE, request(), 10)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""键盘三模式视觉入口：1 HJ 扫码，2 Generic 物料，3 Generic 编号靶。"""
+"""键盘三模式视觉入口：1 Generic 扫码，2 HJ 物料，3 HJ 编号靶。"""
 
 import argparse
 import json
@@ -18,10 +18,10 @@ from Vison.vision.serial_debug import HexTrace
 
 
 MODES = {"1": "qr", "2": "material", "3": "ring"}
-MODE_LABELS = {None: "WAITING", "qr": "1 QR / HJ", "material": "2 MATERIAL / Generic",
-               "ring": "3 RING / Generic"}
-MODE_NAMES = {None: "待机", "qr": "二维码识别（HJ）", "material": "原料区物料识别（Generic）",
-              "ring": "空靶定位（Generic）"}
+MODE_LABELS = {None: "WAITING", "qr": "1 QR / Generic", "material": "2 MATERIAL / HJ",
+               "ring": "3 RING / HJ", "track": "XY TRACK / HJ"}
+MODE_NAMES = {None: "待机", "qr": "二维码识别（Generic）", "material": "原料区物料识别（HJ）",
+              "ring": "空靶定位（HJ）", "track": "红色物料 XY 跟随（HJ）"}
 WINDOW = "Vision - 1 QR | 2 Material | 3 Ring | Esc Exit"
 
 
@@ -101,7 +101,7 @@ def process_frame(packet, mode, yolo, qr):
         # 格式合法但未达到多帧确认，也不能当作已确认任务使用。
         result["valid"] = qr_result["confirmed"]
     else:
-        detections = yolo.detect(packet.image, mode)
+        detections = yolo.detect(packet.image, "material" if mode == "track" else mode)
         if packet.valid_mask is not None:
             # 保守丢弃触及重映射无效边缘的框，不把黑边作为物料/靶定位。
             detections = [item for item in detections if valid_detection(item, packet.valid_mask)]
@@ -197,6 +197,7 @@ def parse_args():
     parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
     parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
     parser.add_argument("--serial-debug", action="store_true", help="手动开启串口HEX抓包；默认不输出收发数据")
+    parser.add_argument("--arm-link", action="store_true", help="主动向机械臂 STM32 查询状态，启用整车视觉链路")
     parser.add_argument("--raw", action="store_true", help="显式关闭两台相机畸变矫正，仅用于原图对照/旧协议")
     parser.add_argument("--serial-coordinate-space", choices=("raw_image_px", "undistorted_image_px"),
                         help="启用串口时确认接收端坐标约定；矫正图必须显式选择undistorted_image_px")
@@ -206,6 +207,8 @@ def parse_args():
     args = parser.parse_args()
     if args.serial_debug and not args.serial_port:
         parser.error("--serial-debug 需要同时指定 --serial-port")
+    if args.arm_link and (not args.serial_port or args.raw):
+        parser.error("--arm-link 需要 --serial-port 并使用畸变矫正坐标")
     space = "raw_image_px" if args.raw else "undistorted_image_px"
     if args.serial_coordinate_space and args.serial_coordinate_space != space:
         parser.error("串口坐标约定与 --raw/畸变矫正状态不一致")
@@ -236,7 +239,9 @@ def run(args):
     }
     yolo = YoloDetector(config["models"], config["inference"])
     qr = QrDetector(config["qr"])
-    session = VisionSession(send_hz=10, max_age_s=capture["max_frame_age_s"])
+    arm_link = getattr(args, "arm_link", False)
+    session = VisionSession(send_hz=10, max_age_s=capture["max_frame_age_s"],
+                            poll_arm=arm_link, formal=arm_link)
     trace = HexTrace() if args.serial_debug else None
     link = SerialLink(args.serial_port, session, trace=trace) if args.serial_port else None
     generation = session.keyboard_mode(args.mode).generation if args.mode is not None else 0
@@ -245,6 +250,7 @@ def run(args):
     view_image = None
     last_sequence = None
     last_problem, last_processed = None, None
+    arm_online = False
     fps, processed = 0.0, 0
     started = time.monotonic()
     mode_started = started
@@ -266,6 +272,12 @@ def run(args):
             link.start()
         while True:
             now = time.monotonic()
+            if arm_link:
+                snapshot, _ = session.status_snapshot()
+                online = snapshot is not None and now - snapshot[0] < 0.8
+                if online != arm_online:
+                    print("机械臂 STM32 已应答。" if online else "机械臂 STM32 状态超时。", flush=True)
+                    arm_online = online
             if args.duration and now - started >= args.duration:
                 break
             request = session.take_request()

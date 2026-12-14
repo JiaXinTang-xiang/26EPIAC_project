@@ -10,10 +10,36 @@ from Vison.vision.task_code import parse_task_code
 
 SOF_HOST, SOF_MCU, TAIL = 0xA5, 0xA6, 0x5A
 CMD_MODE, CMD_ACK, CMD_QUERY = 0x01, 0x02, 0x03
+CMD_DEBUG, CMD_TRACK, CMD_ARM_STATUS, CMD_ECHO_REPORT, CMD_MCU_ECHO = 0x04, 0x14, 0x22, 0x23, 0x7E
 CMD_QR, CMD_MATERIAL, CMD_RING, CMD_ECHO = 0x10, 0x12, 0x13, 0x7F
-TASK_MODES = {0x00: None, 0x09: "qr", 0x02: "material", 0x03: "ring"}
+TASK_MODES = {0x00: None, 0x09: "qr", 0x02: "material", 0x03: "ring", 0x0B: "track"}
 MODE_TASKS = {value: key for key, value in TASK_MODES.items()}
 RESULT_COMMANDS = {"qr": CMD_QR, "material": CMD_MATERIAL, "ring": CMD_RING}
+TRACK_SAMPLE = struct.Struct("<HBIHhh")
+ARM_STATUS = struct.Struct("<HBBHIBBIBBhHHhhBB")
+DEBUG_STATUS, DEBUG_PREPARE, DEBUG_START, DEBUG_STOP, DEBUG_ECHO = range(5)
+BENCH_OFF, BENCH_ARMED, BENCH_PREPARING, BENCH_READY, BENCH_FOLLOW, BENCH_ALIGNED, BENCH_STOPPED, BENCH_FAULT = range(8)
+
+
+@dataclass(frozen=True)
+class ArmStatus:
+    token: int
+    state: int
+    reason: int
+    request_id: int
+    job: int
+    station: int
+    observed_task: int
+    frame_id: int
+    track_status: int
+    aligned_frames: int
+    yaw_cdeg: int
+    out_cmm: int
+    down_cmm: int
+    du: int
+    dv: int
+    flags: int
+    command_error: int
 
 # 业务状态；OK 仅代表新鲜检测/已确认二维码，不表示停稳或允许抓取。
 OK, NOT_FOUND, WAITING, CAMERA_ERROR, STALE, INVALID, AMBIGUOUS, OVERFLOW = range(8)
@@ -90,7 +116,7 @@ class FrameParser:
             size = self.buffer[1] + 6
             command = self.buffer[2]
             # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
-            expected = {CMD_MODE: 4, CMD_QUERY: 2}
+            expected = {CMD_MODE: 4, CMD_QUERY: 2, CMD_ARM_STATUS: ARM_STATUS.size, CMD_ECHO_REPORT: 3}
             if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
                 if self.on_error is not None:
                     self.on_error("载荷长度错误", bytes(self.buffer[:3]))
@@ -121,6 +147,30 @@ class ModeRequest:
     mode: str | None
     request_id: int
     source: str
+
+
+def track_sample(result, reference, now, max_age_s):
+    """返回单个红色目标的矫正图偏差；失效时坐标为零且状态非 OK。"""
+    if result.get("status") != "detected_coarse":
+        return STATUS_CODES.get(result.get("status"), WAITING), 0, 0, 0, 0
+    if (not result.get("valid") or reference is None
+            or result.get("coordinate_space") != "undistorted_image_px"):
+        return INVALID, 0, 0, 0, 0
+    timestamp = result.get("read_time_monotonic_s")
+    frame_id = result.get("frame_id")
+    if timestamp is None or not 0 <= now - timestamp <= max_age_s or frame_id is None:
+        return STALE, 0, 0, 0, 0
+    red = [item for item in result.get("detections", []) if item["competition_id"] == 1]
+    if len(red) != 1:
+        return (AMBIGUOUS if red else NOT_FOUND), 0, 0, 0, 0
+    u, v = red[0]["center"]
+    if not all(math.isfinite(value) for value in (u, v, *reference)):
+        return INVALID, 0, 0, 0, 0
+    du, dv = round(u - reference[0]), round(v - reference[1])
+    if not -32768 <= du <= 32767 or not -32768 <= dv <= 32767:
+        return INVALID, 0, 0, 0, 0
+    age_ms = min(65535, math.ceil((now - timestamp) * 1000))
+    return OK, frame_id & 0xFFFFFFFF, age_ms, du, dv
 
 
 def encode_result(mode, request_id, result, now, max_age_s):

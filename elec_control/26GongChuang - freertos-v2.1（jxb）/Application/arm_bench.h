@@ -1,0 +1,32 @@
+#ifndef ARM_BENCH_H
+#define ARM_BENCH_H
+
+#include "vision_link.h"
+
+enum {
+    ARM_BENCH_OFF, ARM_BENCH_ARMED, ARM_BENCH_PREPARING, ARM_BENCH_READY,
+    ARM_BENCH_FOLLOW, ARM_BENCH_ALIGNED, ARM_BENCH_STOPPED, ARM_BENCH_FAULT
+};
+enum {
+    ARM_BENCH_NO_REASON, ARM_BENCH_NOT_READY, ARM_BENCH_LOST,
+    ARM_BENCH_LIMIT, ARM_BENCH_MOTION_FAULT, ARM_BENCH_TIMEOUT
+};
+enum { ARM_BENCH_XY, ARM_BENCH_EXTEND_ONLY, ARM_BENCH_YAW_ONLY };
+
+typedef struct {
+    VisionTrackSample vision;
+    float yaw_deg, out_mm, down_mm;
+    uint8_t state, reason, aligned_frames, pose_valid;
+} ArmBenchStatus;
+
+uint8_t ArmBench_Active(void);
+uint8_t ArmBench_Tracking(void);
+uint8_t ArmBench_Arm(void);
+uint8_t ArmBench_Prepare(void);
+uint8_t ArmBench_Start(uint8_t axes, uint32_t now);
+void ArmBench_Stop(uint8_t reason);
+void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now);
+void ArmBench_Poll(uint32_t now);
+const ArmBenchStatus *ArmBench_GetStatus(void);
+
+#endif

@@ -9,12 +9,12 @@ from task2027 import parse_task
 
 
 def open_camera(device=None):
-    """优先用 HJ 的固定路径。只接了一台相机时可直接使用该设备。"""
+    """优先用 Generic RGB Camera。只接了一台相机时可直接使用该设备。"""
     if device is None:
         cameras = sorted(Path("/dev/v4l/by-id").glob("*-video-index0"))
-        hj_cameras = [camera for camera in cameras if "hj" in camera.name.lower()]
-        if len(hj_cameras) == 1:
-            device = str(hj_cameras[0])
+        generic_cameras = [camera for camera in cameras if camera.name.startswith("usb-Generic_RGB_Camera_")]
+        if len(generic_cameras) == 1:
+            device = str(generic_cameras[0])
         elif len(cameras) == 1:
             device = str(cameras[0])
         else:
