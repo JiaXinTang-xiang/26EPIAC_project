@@ -159,9 +159,14 @@ class CameraView(QWidget):
         self.setMinimumSize(410, 308)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.image = QImage()
-        self.reference = None
+        self.default_reference = None
+        self.manual_reference = None
         self.allow_reference = False
         self.hint = ""
+
+    @property
+    def reference(self):
+        return self.manual_reference or self.default_reference
 
     def set_frame(self, image, result, hint):
         if image is None:
@@ -205,15 +210,15 @@ class CameraView(QWidget):
         point = event.position()
         if not area.contains(point):
             return
-        self.reference = (
+        self.manual_reference = (
             min(self.image.width() - 1, int((point.x() - area.left()) * self.image.width() / area.width())),
             min(self.image.height() - 1, int((point.y() - area.top()) * self.image.height() / area.height())),
         )
-        self.reference_changed.emit(self.reference)
+        self.reference_changed.emit(self.manual_reference)
         self.update()
 
     def clear_reference(self):
-        self.reference = None
+        self.manual_reference = None
         self.reference_changed.emit(None)
         self.update()
 
@@ -404,6 +409,11 @@ class DebugWindow(QMainWindow):
         self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked())
         self.last_render = None
         self.preview.allow_reference = mode != "qr"
+        capture = self.config["capture"]
+        self.preview.default_reference = (
+            (capture["width"] // 2, capture["height"] // 2) if mode == "material" else None
+        )
+        self.clear_reference.setText("恢复画面中心" if mode == "material" else "清除参考点")
         self.preview.clear_reference()
         self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
         self.results_title.setText(title)
@@ -412,17 +422,24 @@ class DebugWindow(QMainWindow):
         self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
 
     def show_reference(self, point):
-        self.reference_label.setText(
-            "点击画面设置像素参考点" if point is None else f"参考点   u={point[0]}  v={point[1]} px",
-        )
-        if self.serial_session is not None:
-            self.serial_session.set_reference(point)
+        reference = self.preview.reference
+        if reference is None:
+            self.reference_label.setText("点击画面设置像素参考点")
+        else:
+            if self.preview.default_reference is None:
+                label = "参考点"
+            else:
+                label = "手动准心" if point is not None else "默认准心 · 画面中心"
+            u, v = reference
+            self.reference_label.setText(f"{label}   u={u}  v={v} px")
 
     def command_bench(self, command, option=0):
         if self.arm_status is None or self.serial_session is None:
             return
         self.bench_token = self.arm_status.token
         self.bench_command_until = monotonic() + 0.5
+        if command == DEBUG_START:
+            self.serial_session.set_reference(self.preview.reference)
         self.serial_session.bench_command(command, self.bench_token, option)
 
     def stop_bench(self, force=False):
@@ -448,11 +465,12 @@ class DebugWindow(QMainWindow):
         status = self.arm_status
         state = status.state if status is not None else -1
         tracking = state in (BENCH_FOLLOW, BENCH_ALIGNED)
-        self.preview.allow_reference = self.mode != "qr" and not tracking
-        self.clear_reference.setEnabled(not tracking)
         enabled = self.observing and not self.raw.isChecked() and self.mode == "material"
         sample = track_sample(current or {}, self.preview.reference, now, 0.2)
         available = enabled and now >= self.bench_command_until
+        reference_locked = tracking or (enabled and not available)
+        self.preview.allow_reference = self.mode != "qr" and not reference_locked
+        self.clear_reference.setEnabled(not reference_locked)
         self.bench_prepare.setEnabled(available and state == BENCH_ARMED)
         self.bench_start.setEnabled(available and state == BENCH_READY and sample[0] == OK)
         self.bench_stop.setEnabled(BENCH_ARMED <= state <= BENCH_ALIGNED)
@@ -471,12 +489,13 @@ class DebugWindow(QMainWindow):
             if sample[0] == OK:
                 pose += f"\n红块偏差 Δu {sample[3]:+d}   Δv {sample[4]:+d} px"
             elif state == BENCH_READY:
-                pose += "\n用红块对准夹爪后，点击框中心设准心。"
+                pose += "\n将一块红料移入画面后可开始跟随。"
             if tracking and status.track_status == OK:
                 pose += f"\n32 收到帧 {status.frame_id}   ({status.du:+d}, {status.dv:+d}) px"
             self.bench_values.setText(pose)
         if request.mode == "track":
-            result = dict(current, mode="track") if enabled and current else empty_result("track", "waiting")
+            active = enabled and tracking and self.bench_token == status.token
+            result = dict(current, mode="track") if active and current else empty_result("track", "waiting")
             self.serial_session.publish(request.generation, result)
 
     def refresh(self):
