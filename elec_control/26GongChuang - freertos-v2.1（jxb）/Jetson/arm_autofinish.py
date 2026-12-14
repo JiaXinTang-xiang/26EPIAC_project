@@ -175,7 +175,7 @@ def run_one_route(port, camera_device):
 def main():
     parser = argparse.ArgumentParser(description="到站扫码、工位模拟作业及自动放行")
     parser.add_argument("port", nargs="?", default="/dev/ttyCH341USB0", help="机械臂 USB 串口设备")
-    parser.add_argument("--camera", help="扫码相机固定路径，默认优先使用 HJ。")
+    parser.add_argument("--camera", help="扫码相机固定路径，默认优先使用 Generic RGB Camera。")
     args = parser.parse_args()
     try:
         import serial

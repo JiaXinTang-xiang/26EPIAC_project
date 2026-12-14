@@ -29,9 +29,9 @@ from Vison.vision.uart_protocol import (
 
 
 PAGES = (
-    ("qr", "扫码测试", "HJ", "二维码任务"),
-    ("material", "抓取调试", "Generic", "物料检测"),
-    ("ring", "放置调试", "Generic", "编号靶检测"),
+    ("qr", "扫码测试", "Generic", "二维码任务"),
+    ("material", "抓取调试", "HJ", "物料检测"),
+    ("ring", "放置调试", "HJ", "编号靶检测"),
 )
 STATUS = {
     "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",

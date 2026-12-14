@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""键盘三模式视觉入口：1 HJ 扫码，2 Generic 物料，3 Generic 编号靶。"""
+"""键盘三模式视觉入口：1 Generic 扫码，2 HJ 物料，3 HJ 编号靶。"""
 
 import argparse
 import json
@@ -18,10 +18,10 @@ from Vison.vision.serial_debug import HexTrace
 
 
 MODES = {"1": "qr", "2": "material", "3": "ring"}
-MODE_LABELS = {None: "WAITING", "qr": "1 QR / HJ", "material": "2 MATERIAL / Generic",
-               "ring": "3 RING / Generic", "track": "XY TRACK / Generic"}
-MODE_NAMES = {None: "待机", "qr": "二维码识别（HJ）", "material": "原料区物料识别（Generic）",
-              "ring": "空靶定位（Generic）", "track": "红色物料 XY 跟随（Generic）"}
+MODE_LABELS = {None: "WAITING", "qr": "1 QR / Generic", "material": "2 MATERIAL / HJ",
+               "ring": "3 RING / HJ", "track": "XY TRACK / HJ"}
+MODE_NAMES = {None: "待机", "qr": "二维码识别（Generic）", "material": "原料区物料识别（HJ）",
+              "ring": "空靶定位（HJ）", "track": "红色物料 XY 跟随（HJ）"}
 WINDOW = "Vision - 1 QR | 2 Material | 3 Ring | Esc Exit"
 
 
