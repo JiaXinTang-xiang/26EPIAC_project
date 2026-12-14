@@ -5,7 +5,7 @@ import struct
 import threading
 import time
 
-from 视觉.vision.uart_protocol import (
+from Vison.vision.uart_protocol import (
     CMD_ACK, CMD_ECHO, CMD_MODE, CMD_QUERY, MODE_TASKS, TASK_MODES,
     FrameParser, ModeRequest, encode_result, pack_frame,
 )

@@ -14,8 +14,8 @@
     "qr": "../camera_calibration/params/camera_params_HJ.yaml"
   },
   "models": {
-    "material": {"weights": "../best_color.pt", "confidence": 0.4},
-    "ring": {"weights": "../best_object.pt", "confidence": 0.4}
+    "material": {"weights": "../best_object.pt", "confidence": 0.4},
+    "ring": {"weights": "../best_ring.pt", "confidence": 0.4}
   },
   "inference": {"image_size": 640, "iou": 0.45, "device": "auto"},
   "qr": {"confirmation_frames": 3, "max_gap_s": 0.5}

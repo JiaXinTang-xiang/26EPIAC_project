@@ -4,7 +4,7 @@
 import argparse
 import struct
 
-from 视觉.vision.uart_protocol import CMD_MODE, CMD_QUERY, CMD_ECHO, MODE_TASKS, SOF_MCU, pack_frame
+from Vison.vision.uart_protocol import CMD_MODE, CMD_QUERY, CMD_ECHO, MODE_TASKS, SOF_MCU, pack_frame
 
 
 def main():

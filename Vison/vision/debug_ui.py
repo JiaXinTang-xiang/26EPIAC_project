@@ -1,0 +1,484 @@
+"""PySide6 视觉调试台，复用相机、畸变矫正和识别，不启用串口。"""
+
+import argparse
+import os
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+
+from PySide6.QtCore import QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel,
+    QMainWindow, QPushButton, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+import cv2
+
+from Vison.vision.camera import CameraStream
+from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.main import annotate_frame, empty_result, expire_result, load_config, process_frame
+from Vison.vision.recognition import QrDetector, YoloDetector
+
+
+PAGES = (
+    ("qr", "扫码测试", "HJ", "二维码任务"),
+    ("material", "抓取调试", "Generic", "物料检测"),
+    ("ring", "放置调试", "Generic", "编号靶检测"),
+)
+STATUS = {
+    "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",
+    "confirming": "正在确认任务码", "not_found": "未检测到目标",
+    "ambiguous": "检测到冲突二维码", "invalid": "任务码无效",
+    "camera_error": "相机不可用", "stale": "画面已过期",
+    "detected_coarse": "检测有效 · 框中心", "error": "视觉处理失败",
+}
+TASK_FIELDS = (
+    ("first_colors", "第一批 · 颜色"), ("first_positions", "第一批 · 放置位"),
+    ("second_colors", "第二批 · 颜色"), ("second_positions", "第二批 · 加工位"),
+)
+COLORS = {1: "红", 2: "黄", 3: "蓝", 4: "绿", 5: "黑", 6: "浅蓝"}
+
+
+class VisionWorker(QThread):
+    """只处理最新采集帧，用单个结果缓存向界面交接。"""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.lock = Lock()
+        self.request = (0, None, False, monotonic())
+        self.latest = None
+
+    def select(self, mode, raw):
+        with self.lock:
+            generation = self.request[0] + 1
+            self.request = (generation, mode, raw, monotonic())
+            self.latest = None
+            return generation
+
+    def snapshot(self):
+        with self.lock:
+            return self.latest
+
+    def publish(self, generation, image, result, fps=0):
+        with self.lock:
+            if generation == self.request[0]:
+                self.latest = generation, image, result, fps
+
+    def run(self):
+        capture = self.config["capture"]
+        size = capture["width"], capture["height"]
+        cameras, corrections = {}, {}
+        yolo, qr = None, None
+        active = -1
+        try:
+            while not self.isInterruptionRequested():
+                with self.lock:
+                    generation, mode, raw, started = self.request
+                if generation != active:
+                    active = generation
+                    sequence, processed_at = None, None
+                    failed = False
+                    if qr is not None:
+                        qr.reset()
+                if mode is None or failed:
+                    self.msleep(20)
+                    continue
+                name = "qr" if mode == "qr" else "work"
+                space = "raw_image_px" if raw else "undistorted_image_px"
+                try:
+                    if name not in cameras:
+                        camera = CameraStream(self.config["cameras"][name], *size, capture["fps"])
+                        cameras[name] = camera
+                        camera.start()
+                    camera = cameras[name]
+                    packet, error = camera.snapshot()
+                    if packet is None or monotonic() - packet.timestamp > capture["max_frame_age_s"]:
+                        if qr is not None:
+                            qr.reset()
+                        status = "camera_error" if packet is None else "stale"
+                        self.publish(generation, None, empty_result(mode, status, error, space))
+                    elif packet.sequence != sequence and packet.timestamp >= started:
+                        sequence = packet.sequence
+                        began = monotonic()
+                        if not raw:
+                            if name not in corrections:
+                                corrections[name] = ImageCorrection(
+                                    self.config["correction"][name], *size, camera.device,
+                                )
+                            packet = corrections[name].apply(packet)
+                        if mode == "qr" and qr is None:
+                            qr = QrDetector(self.config["qr"])
+                        if mode != "qr" and yolo is None:
+                            yolo = YoloDetector(self.config["models"], self.config["inference"])
+                        result = process_frame(packet, mode, yolo, qr)
+                        now = monotonic()
+                        result["processing_ms"] = round((now - began) * 1000, 1)
+                        _, current_error = camera.snapshot()
+                        if current_error:
+                            if qr is not None:
+                                qr.reset()
+                            self.publish(generation, None,
+                                         empty_result(mode, "camera_error", current_error, space))
+                        else:
+                            fps = 1 / max(now - processed_at, 1e-6) if processed_at else 0
+                            self.publish(generation, packet.image, result, fps)
+                            processed_at = now
+                except (OSError, ValueError, KeyError, ImportError, RuntimeError, cv2.error) as exc:
+                    self.publish(generation, None, empty_result(mode, "error", str(exc), space))
+                    # 切页、切换原图或重新开始时允许重试。
+                    failed = True
+                self.msleep(15)
+        finally:
+            for camera in cameras.values():
+                camera.close()
+
+
+class CameraView(QWidget):
+    """等比绘制画面，点选位置始终还原为原尺寸图像像素。"""
+
+    reference_changed = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(410, 308)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.image = QImage()
+        self.reference = None
+        self.allow_reference = False
+        self.hint = ""
+
+    def set_frame(self, image, result, hint):
+        if image is None:
+            self.image = QImage()
+        else:
+            frame = annotate_frame(image, result)
+            height, width = frame.shape[:2]
+            self.image = QImage(frame.data, width, height, frame.strides[0],
+                                QImage.Format.Format_BGR888).copy()
+        self.hint = hint
+        self.update()
+
+    def image_rect(self):
+        factor = min(self.width() / self.image.width(), self.height() / self.image.height())
+        width, height = self.image.width() * factor, self.image.height() * factor
+        return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#0b1018"))
+        if self.image.isNull():
+            painter.setPen(QColor("#8293a9"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.hint)
+            return
+        area = self.image_rect()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(area, self.image)
+        if self.reference is not None:
+            u, v = self.reference
+            point = QPointF(area.left() + (u + 0.5) * area.width() / self.image.width(),
+                            area.top() + (v + 0.5) * area.height() / self.image.height())
+            painter.setPen(QPen(QColor("#60ddff"), 2))
+            painter.drawEllipse(point, 8, 8)
+            painter.drawLine(point + QPointF(-12, 0), point + QPointF(12, 0))
+            painter.drawLine(point + QPointF(0, -12), point + QPointF(0, 12))
+
+    def mousePressEvent(self, event):
+        if not self.allow_reference or self.image.isNull():
+            return
+        area = self.image_rect()
+        point = event.position()
+        if not area.contains(point):
+            return
+        self.reference = (
+            min(self.image.width() - 1, int((point.x() - area.left()) * self.image.width() / area.width())),
+            min(self.image.height() - 1, int((point.y() - area.top()) * self.image.height() / area.height())),
+        )
+        self.reference_changed.emit(self.reference)
+        self.update()
+
+    def clear_reference(self):
+        self.reference = None
+        self.reference_changed.emit(None)
+        self.update()
+
+
+class DebugWindow(QMainWindow):
+    def __init__(self, config, raw=False):
+        super().__init__()
+        self.setWindowTitle("26EPIAC · 视觉调试台")
+        self.resize(1120, 720)
+        self.config = config
+        self.observing, self.closing = True, False
+        self.last_render = None
+        self.worker = VisionWorker(config, self)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(26, 20, 26, 20)
+        layout.setSpacing(15)
+
+        header = QHBoxLayout()
+        header.addWidget(self.label("视觉调试台", "title"))
+        header.addStretch()
+        self.raw = QCheckBox("显示原图")
+        self.raw.setChecked(raw)
+        self.toggle = QPushButton("暂停识别")
+        header.addWidget(self.raw)
+        header.addSpacing(12)
+        header.addWidget(self.toggle)
+        layout.addLayout(header)
+
+        self.tabs = QTabBar()
+        self.tabs.setExpanding(False)
+        for _, title, _, _ in PAGES:
+            self.tabs.addTab(title)
+        layout.addWidget(self.tabs)
+
+        workspace = QHBoxLayout()
+        workspace.setSpacing(16)
+        preview_card = QFrame(objectName="card")
+        preview_layout = QVBoxLayout(preview_card)
+        preview_layout.setContentsMargins(13, 11, 13, 11)
+        preview_head = QHBoxLayout()
+        self.camera_title = self.label("", "section")
+        self.frame_stats = self.label("", "muted")
+        preview_head.addWidget(self.camera_title)
+        preview_head.addStretch()
+        preview_head.addWidget(self.frame_stats)
+        self.preview = CameraView()
+        preview_layout.addLayout(preview_head)
+        preview_layout.addWidget(self.preview, 1)
+        workspace.addWidget(preview_card, 2)
+
+        results_card = QFrame(objectName="card")
+        results_card.setMinimumWidth(315)
+        results_card.setMaximumWidth(390)
+        results = QVBoxLayout(results_card)
+        results.setContentsMargins(16, 14, 16, 14)
+        results.setSpacing(11)
+        self.results_title = self.label("", "section")
+        self.status_label = self.label("", "status")
+        self.detail = self.label("", "muted")
+        self.detail.setWordWrap(True)
+        results.addWidget(self.results_title)
+        results.addWidget(self.status_label)
+        results.addWidget(self.detail)
+        self.result_pages = QStackedWidget()
+        self.result_pages.addWidget(self.qr_panel())
+        self.result_pages.addWidget(self.detection_panel())
+        results.addWidget(self.result_pages, 1)
+        workspace.addWidget(results_card, 1)
+        layout.addLayout(workspace, 1)
+
+        self.tabs.currentChanged.connect(self.start_observation)
+        self.raw.toggled.connect(self.start_observation)
+        self.toggle.clicked.connect(self.toggle_observation)
+        self.preview.reference_changed.connect(self.show_reference)
+        self.worker.finished.connect(self.worker_finished)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.start_observation()
+        self.worker.start()
+        self.timer.start(33)
+
+    @staticmethod
+    def label(text, name=""):
+        widget = QLabel(text, objectName=name)
+        widget.setTextFormat(Qt.TextFormat.PlainText)
+        return widget
+
+    def qr_panel(self):
+        panel = QWidget()
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.code = self.label("—", "code")
+        self.code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.confirmation = self.label("", "muted")
+        box.addWidget(self.code)
+        box.addWidget(self.confirmation)
+        fields = QFormLayout()
+        fields.setVerticalSpacing(14)
+        self.task_values = {}
+        for key, heading in TASK_FIELDS:
+            value = self.label("—")
+            self.task_values[key] = value
+            fields.addRow(heading, value)
+        box.addSpacing(14)
+        box.addLayout(fields)
+        box.addStretch()
+        return panel
+
+    def detection_panel(self):
+        panel = QWidget()
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.count = self.label("", "muted")
+        self.target_table = QTableWidget(0, 4)
+        self.target_table.setHorizontalHeaderLabels(("类别", "编号", "中心 (px)", "置信度"))
+        columns = self.target_table.horizontalHeader()
+        columns.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        columns.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.target_table.setColumnWidth(0, 69)
+        self.target_table.setColumnWidth(1, 50)
+        self.target_table.setColumnWidth(3, 65)
+        self.target_table.verticalHeader().hide()
+        self.target_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.target_table.setAlternatingRowColors(True)
+        self.target_table.setShowGrid(False)
+        self.reference_label = self.label("", "muted")
+        self.reference_label.setWordWrap(True)
+        clear = QPushButton("清除参考点")
+        clear.clicked.connect(self.preview.clear_reference)
+        box.addWidget(self.count)
+        box.addWidget(self.target_table, 1)
+        box.addWidget(self.reference_label)
+        box.addWidget(clear, 0, Qt.AlignmentFlag.AlignLeft)
+        self.show_reference(None)
+        return panel
+
+    def toggle_observation(self):
+        self.observing = not self.observing
+        self.toggle.setText("暂停识别" if self.observing else "开始识别")
+        self.start_observation()
+
+    def start_observation(self, *_):
+        mode, _, device, title = PAGES[self.tabs.currentIndex()]
+        self.mode = mode
+        self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked())
+        self.last_render = None
+        self.preview.allow_reference = mode != "qr"
+        self.preview.clear_reference()
+        self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
+        self.results_title.setText(title)
+        self.result_pages.setCurrentIndex(0 if mode == "qr" else 1)
+        self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
+
+    def show_reference(self, point):
+        self.reference_label.setText(
+            "点击画面设置像素参考点" if point is None else f"参考点   u={point[0]}  v={point[1]} px",
+        )
+
+    def refresh(self):
+        snapshot = self.worker.snapshot()
+        if snapshot is None or snapshot[0] != self.generation:
+            return
+        _, image, result, fps = snapshot
+        current = expire_result(result.copy(), monotonic(), self.config["capture"]["max_frame_age_s"])
+        key = current["frame_id"], current["status"], current["detail"]
+        if key != self.last_render:
+            self.last_render = key
+            self.render_result(image if current["status"] != "stale" else None, current, fps)
+
+    def render_result(self, image, result, fps):
+        status = STATUS[result["status"]]
+        self.status_label.setText(status)
+        self.detail.setText(result.get("detail", ""))
+        self.detail.setVisible(bool(result.get("detail")))
+        self.preview.set_frame(image, result, status)
+        if image is None:
+            self.frame_stats.setText("—")
+        else:
+            timing = f"{result['processing_ms']:.0f} ms"
+            self.frame_stats.setText(f"{fps:.1f} FPS   ·   {timing}" if fps else timing)
+        if self.mode == "qr":
+            text = result.get("text") if result.get("task") else None
+            self.code.setText(text or "—")
+            required = self.config["qr"]["confirmation_frames"]
+            self.confirmation.setText(f"连续确认   {result.get('confirmation_count', 0)} / {required} 帧")
+            task = result.get("task") or {}
+            for key, value in self.task_values.items():
+                numbers = task.get(key, [])
+                value.setText(" → ".join(
+                    COLORS[number] if key.endswith("colors") else str(number) for number in numbers
+                ) or "—")
+            return
+        detections = result["detections"]
+        if self.mode == "material":
+            # 调试表按权重类别顺序展示，不改变识别结果里的目标顺序。
+            detections = sorted(detections, key=lambda item: item["class_id"])
+        self.count.setText(f"{len(detections)} 个目标   ·   框中心像素")
+        self.target_table.setRowCount(len(detections))
+        for row, item in enumerate(detections):
+            identity = item["competition_id"]
+            u, v = item["center"]
+            label = COLORS.get(identity, item["name"]) if self.mode == "material" else item["name"]
+            values = (label, str(identity or "—"), f"{u:.1f}, {v:.1f}", f"{item['confidence']:.2f}")
+            for col, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                cell.setToolTip(value)
+                self.target_table.setItem(row, col, cell)
+
+    def closeEvent(self, event):
+        if not self.worker.isRunning():
+            event.accept()
+            return
+        event.ignore()
+        if not self.closing:
+            self.closing = True
+            self.timer.stop()
+            self.centralWidget().setEnabled(False)
+            self.status_label.setText("正在释放相机")
+            self.worker.requestInterruption()
+
+    def worker_finished(self):
+        if self.closing:
+            self.close()
+
+
+STYLES = """
+QWidget { background: #121923; color: #e7edf5; }
+QLabel, QCheckBox { background: transparent; }
+QLabel#title { font-size: 29px; font-weight: bold; }
+QLabel#section { font-size: 17px; font-weight: bold; }
+QLabel#muted { color: #a4b4c9; }
+QLabel#code { font-size: 23px; font-weight: bold; padding: 13px 7px; color: #8cddfb; }
+QLabel#status { color: #8cddfb; padding: 8px; background: #203446; border-radius: 5px; }
+QFrame#card { background: #192331; border: 1px solid #2b3a4d; border-radius: 9px; }
+QFrame#card QStackedWidget, QFrame#card QStackedWidget > QWidget { background: transparent; }
+QTabBar::tab { background: #1a2534; color: #b2c2d6; padding: 11px 24px; margin-right: 5px; }
+QTabBar::tab:selected { color: #b9ecff; background: #233f54; border-bottom: 2px solid #64d8ff; }
+QTabBar::tab:hover, QPushButton:hover { background: #2a4358; }
+QPushButton { border: 1px solid #466079; border-radius: 5px; padding: 7px 14px; background: #233346; }
+QTableWidget { background: #141d29; alternate-background-color: #202d3d; border: 1px solid #2d3a4c; }
+QHeaderView::section { background: #233346; color: #d0deee; border: 0; padding: 7px 1px; }
+QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #6d889f; border-radius: 3px; background: #172230; }
+QCheckBox::indicator:checked { background: #64d8ff; border: 1px solid #b9ecff; }
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
+    parser.add_argument("--raw", action="store_true", help="从原图模式启动")
+    parser.add_argument("--device", help="覆盖推理设备，例如 cpu 或 0")
+    args = parser.parse_args()
+    try:
+        config = load_config(args.config)
+    except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
+        parser.exit(1, f"无法读取视觉配置：{exc}\n")
+    if args.device is not None:
+        config["inference"]["device"] = args.device
+
+    # pip OpenCV 可能设置自己的 Qt 平台插件目录，PySide6 使用自身的 Qt6 插件。
+    plugin_path = os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", "")
+    if "cv2" in Path(plugin_path).parts:
+        plugins = QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
+        os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(Path(plugins) / "platforms")
+    font_path = os.environ.get("QT_QPA_FONTDIR", "")
+    if "cv2" in Path(font_path).parts:
+        os.environ.pop("QT_QPA_FONTDIR")
+    app = QApplication([])
+    if "Noto Sans CJK SC" in QFontDatabase.families():
+        app.setFont(QFont("Noto Sans CJK SC", 10))
+    app.setStyleSheet(STYLES)
+    window = DebugWindow(config, raw=args.raw)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

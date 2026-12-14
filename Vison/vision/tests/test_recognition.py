@@ -10,9 +10,9 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from 视觉.vision.camera import CameraFrame
-from 视觉.vision.main import empty_result, expire_result, load_config, process_frame, report_camera_problem
-from 视觉.vision.recognition import make_detections, parse_task_code, QrConfirmation, QrDetector
+from Vison.vision.camera import CameraFrame
+from Vison.vision.main import empty_result, expire_result, load_config, process_frame, report_camera_problem
+from Vison.vision.recognition import make_detections, parse_task_code, QrConfirmation, QrDetector
 
 
 CODE = "156+123+516+231"

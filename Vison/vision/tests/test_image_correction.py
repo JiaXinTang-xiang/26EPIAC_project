@@ -10,10 +10,10 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from 视觉.vision.camera import CameraFrame
-from 视觉.vision.image_correction import ImageCorrection
-from 视觉.vision.main import draw_view, expire_result, load_config, process_frame
-from 视觉.vision.recognition import make_detections
+from Vison.vision.camera import CameraFrame
+from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.main import draw_view, expire_result, load_config, process_frame
+from Vison.vision.recognition import make_detections
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,8 +118,8 @@ class CorrectionTests(unittest.TestCase):
         cases = [(["--serial-port", "unused"], 2),
                  (["--raw", "--serial-coordinate-space", "undistorted_image_px"], 2)]
         for flags, code in cases:
-            result = subprocess.run([sys.executable, str(ROOT / "main.py"), *flags],
-                                    capture_output=True, text=True, timeout=15)
+            result = subprocess.run([sys.executable, "-m", "Vison.vision.main", *flags],
+                                    cwd=ROOT.parents[1], capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, code)
             self.assertIn("error:", result.stderr)
 

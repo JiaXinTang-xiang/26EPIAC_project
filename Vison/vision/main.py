@@ -10,11 +10,11 @@ import time
 import cv2
 import numpy as np
 
-from 视觉.vision.camera import CameraStream
-from 视觉.vision.image_correction import ImageCorrection
-from 视觉.vision.recognition import QrDetector, YoloDetector
-from 视觉.vision.serial_link import SerialLink, VisionSession
-from 视觉.vision.serial_debug import HexTrace
+from Vison.vision.camera import CameraStream
+from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.recognition import QrDetector, YoloDetector
+from Vison.vision.serial_link import SerialLink, VisionSession
+from Vison.vision.serial_debug import HexTrace
 
 
 MODES = {"1": "qr", "2": "material", "3": "ring"}
@@ -133,13 +133,9 @@ def report_camera_problem(result, previous_problem):
     return problem
 
 
-def draw_view(image, result, fps, size):
-    """识别使用的图像等尺寸显示，右侧单独显示状态。"""
-    width, height = size
-    if image is None:
-        frame = np.zeros((height, width, 3), dtype=np.uint8)
-    else:
-        frame = image.copy()
+def annotate_frame(image, result):
+    """在识别图的像素坐标上标出二维码与检测结果，保留原帧。"""
+    frame = image.copy()
     for item in result.get("detections", []):
         x1, y1, x2, y2 = (int(round(value)) for value in item["bbox"])
         u, v = (int(round(value)) for value in item["center"])
@@ -151,6 +147,15 @@ def draw_view(image, result, fps, size):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
     for polygon in result.get("polygons", []):
         cv2.polylines(frame, [np.asarray(polygon, dtype=np.int32)], True, (0, 220, 255), 2)
+    return frame
+
+
+def draw_view(image, result, fps, size):
+    """识别使用的图像等尺寸显示，右侧单独显示状态。"""
+    width, height = size
+    if image is None:
+        image = np.zeros((height, width, 3), dtype=np.uint8)
+    frame = annotate_frame(image, result)
     panel = np.zeros((height, 460, 3), dtype=np.uint8)
     lines = [
         MODE_LABELS[result["mode"]],

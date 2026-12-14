@@ -11,9 +11,9 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from 视觉.vision.serial_link import SerialLink, VisionSession
-from 视觉.vision.serial_debug import HexTrace
-from 视觉.vision.uart_protocol import (
+from Vison.vision.serial_link import SerialLink, VisionSession
+from Vison.vision.serial_debug import HexTrace
+from Vison.vision.uart_protocol import (
     SOF_HOST, SOF_MCU, CMD_MODE, CMD_QUERY, CMD_ACK, CMD_ECHO,
     CMD_MATERIAL, CMD_RING, CMD_QR, FrameParser,
     OK, NOT_FOUND, STALE, WAITING, INVALID, OVERFLOW,

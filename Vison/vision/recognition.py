@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 import cv2
 import numpy as np
 
-from 视觉.vision.task_code import parse_task_code
+from Vison.vision.task_code import parse_task_code
 
 
 # 显式按名称转换；模型补类/重排后不依赖 class_id + 1。

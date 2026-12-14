@@ -6,8 +6,8 @@ import time
 
 import serial
 
-from 视觉.vision.uart_protocol import CMD_ECHO, SOF_HOST, FrameParser, pack_frame
-from 视觉.vision.serial_debug import HexTrace
+from Vison.vision.uart_protocol import CMD_ECHO, SOF_HOST, FrameParser, pack_frame
+from Vison.vision.serial_debug import HexTrace
 
 
 def main():

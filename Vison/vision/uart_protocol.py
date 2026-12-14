@@ -5,7 +5,7 @@ import math
 import struct
 import time
 
-from 视觉.vision.task_code import parse_task_code
+from Vison.vision.task_code import parse_task_code
 
 
 SOF_HOST, SOF_MCU, TAIL = 0xA5, 0xA6, 0x5A

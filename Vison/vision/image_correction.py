@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from 视觉.vision.camera import CameraFrame
+from Vison.vision.camera import CameraFrame
 
 
 class ImageCorrection:
