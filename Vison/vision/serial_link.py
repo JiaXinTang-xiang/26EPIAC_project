@@ -6,8 +6,8 @@ import threading
 import time
 
 from Vison.vision.uart_protocol import (
-    ARM_STATUS, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
-    CMD_QUERY, CMD_TRACK, DEBUG_STATUS, DEBUG_STOP, MODE_TASKS, TASK_MODES,
+    ARM_STATUS, BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
+    CMD_QUERY, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP, DEBUG_TRY_Z, MODE_TASKS, TASK_MODES,
     TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
 )
 
@@ -42,9 +42,12 @@ class VisionSession:
         with self.lock:
             return self.arm_status, self.request
 
-    def bench_command(self, command, token, option=0):
+    def bench_command(self, command, token, option=0, *, down_cmm=None):
         with self.lock:
-            frame = pack_frame(CMD_DEBUG, struct.pack("<HBB", token, command, option))
+            payload = struct.pack("<HBB", token, command, option)
+            if command in (DEBUG_TRY_Z, DEBUG_PICK):
+                payload += struct.pack("<H", BENCH_DEFAULT_DEPTH if down_cmm is None else down_cmm)
+            frame = pack_frame(CMD_DEBUG, payload)
             if command == DEBUG_STOP:
                 self.reference = None
                 self.controls.clear()

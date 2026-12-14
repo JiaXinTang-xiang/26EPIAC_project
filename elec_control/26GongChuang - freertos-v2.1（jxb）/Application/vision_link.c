@@ -41,7 +41,8 @@ static uint8_t Vision_LengthValid(uint8_t cmd, uint8_t len)
 {
     switch (cmd)
     {
-    case VISION_ACK: case VISION_DEBUG: return len == 4U;
+    case VISION_ACK: return len == 4U;
+    case VISION_DEBUG: return len == 4U || len == 6U;
     case VISION_QR: return len == 15U;
     case VISION_MATERIAL: case VISION_RING: return len >= 4U && (len - 4U) % 5U == 0U;
     case VISION_TRACK: return len == VISION_TRACK_LEN;

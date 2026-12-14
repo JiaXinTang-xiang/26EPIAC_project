@@ -94,6 +94,8 @@ void Arm_MotionTask(void *pvParameters);
 /* 下列接口仅供普通任务调用。毫米均为相对回零点的绝对坐标，向下/向外为正。
  * 1号毫米范围由丝杆导程和计数限位确定，2号在0～158毫米内按实测表分段插值。 */
 HAL_StatusTypeDef Arm_MmToCounts(uint8_t addr, float distance_mm, int32_t *counts);
+/* 检查指定伸出量能否下降到目标位置，无需额外伸出避让。 */
+uint8_t Arm_PositionValid(float out_mm, float down_mm);
 
 /* 仅ARM_HOME_DONE且新反馈交接完成后允许接收，一次一条，忙时HAL_BUSY。
  * home已DONE但motion仍WAIT_HOME时返回HAL_BUSY，交接上限1000ms。
@@ -101,6 +103,8 @@ HAL_StatusTypeDef Arm_MmToCounts(uint8_t addr, float distance_mm, int32_t *count
  * 两段避让共用忙状态；每段保留600ms无进展、99s运动超时。
  * 等待IsBusy为0后，检查state为DONE且error为NONE确认成功。 */
 HAL_StatusTypeDef Arm_LiftToMm(float down_mm, uint16_t speed_rpm);
+/* 保持伸缩，运动任务以最新反馈复查防撞，拒绝需要避让的下降。 */
+HAL_StatusTypeDef Arm_LiftOnlyToMm(float down_mm, uint16_t speed_rpm);
 HAL_StatusTypeDef Arm_ExtendToMm(float out_mm, uint16_t speed_rpm);
 /* 两轴共用一条请求。普通高度同时运动，下降进入低位时先伸出，低位缩回前先抬升。 */
 HAL_StatusTypeDef Arm_MoveBothToMm(float down_mm, float out_mm,
