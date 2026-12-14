@@ -1,0 +1,14 @@
+{
+  "time": "2026-12-06T18:47:35.326114",
+  "old_reference": "D:\\桌面\\工创\\v2.1（jxb）\\26GongChuang - freertos-v2.1",
+  "identical_functions": {
+    "Servo_SetAngleAndStart": true,
+    "MX_TIM4_Init": true,
+    "SystemClock_Config": true
+  },
+  "confirmed_difference": "原工程舵机启动后等待1000ms；此前移植版取消了这段等待。现恢复同值单项对照。",
+  "pwm_readonly_check": "前次12次保持阶段采样：PSC83 ARR19999 CCR1=500 CCR4=1389，通道1/4使能，未观察到寄存器变化。没有测到定位过程实际波形与供电。",
+  "new_parameter": "SERVO_STARTUP_SETTLE_MS=1000U",
+  "other_behavior": "1号后2号顺序回零，3号独立回零后顺时针45度；速度和舵机目标未改。",
+  "hardware_result": "待用户烧录验证，不能宣称已修好"
+}

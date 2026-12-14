@@ -1,0 +1,15 @@
+# Keil编译中间文件与用户界面状态；保留源文件、工程配置及HEX固件。
+*.o
+*.obj
+*.d
+*.crf
+*.axf
+*.map
+*.lst
+*.htm
+*.lnp
+*.dep
+*.iex
+*.uvguix.*
+*.bak
+*.tmp

@@ -1,0 +1,24 @@
+{
+  "time": "2026-12-06T20:43:04.138980",
+  "current_sequence": [
+    "Claw_Open_80",
+    "Tray_MoveTo_0",
+    "initialize_communications",
+    "Arm_TasksStart"
+  ],
+  "extra_servo_startup_wait_ms": 0,
+  "reason": "用户更换故障转盘舵机后确认正常，要求取消排查间隔",
+  "protected_files_unchanged": {
+    "Application/arm_homing.inc": "6ce1aab54dadd07c13e9203f5a9e4487a8e2ad2ead21da0d3fd686efcf7a71e7",
+    "Application/arm_motion.c": "ab2957857e2d0b01c6e005136e9bcd75d869bfc3fd28c2c2a8bac9cd6de05db2",
+    "Application/arm_motion.h": "c8ce091a533cd096546c9a4110da8291613f7f0c2515a814555c5399501c299e",
+    "Application/app_tasks.c": "a3b37f02fc08fe3e1d947c8c986d4ea1a196d82f4e123af77eeaa819c1c7e4ca",
+    "Application/gimbal_control.c": "9308cf274f33e2dbff43c6ae5e308f8deb7b6c11d5479480188c30968fbff0bc",
+    "Application/gimbal_motion.inc": "89e94918f49cb72336bdc1fbd417f197c3785fe738ad596923b2e1e4cfe882f1",
+    "Application/gimbal_zero_calibration.inc": "73b6357620cbf21a8848b0dc1c2d66175c7b7950fbe8325f5bb374427a042584",
+    "Application/servo_control.c": "27a3a41255a9031cc5852cb99e6d169ae27fba6574557f0dc3e570ad3ce44027",
+    "Device/Hardware/Servo.c": "b542002a94149d3238652c525d3fe436ffac0ee2a16cd0de16a4978174ee2f5b",
+    "Device/Motor/StepMotor/stepmotor.c": "58c4a6dc655d8371013e9332862db2d38ddcf6978bb467106a9d1b806646aeed"
+  },
+  "hardware_result": "待烧录新无间隔版本确认"
+}

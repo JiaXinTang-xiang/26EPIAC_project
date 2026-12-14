@@ -1,0 +1,640 @@
+{
+  "backup": "D:\\桌面\\工创\\备份\\机械臂主板_命名规范前_20261206_172910",
+  "replacements": {
+    "Appliaction": "Application",
+    "Damiao_CAN1_Test": "RobotArm_Mainboard",
+    "2026GongChuang": "RobotArm_Mainboard",
+    "Damiao_TestRx_t": "Gimbal_CanRx_t",
+    "Damiao_TestTaskState_t": "Gimbal_CanTaskState_t",
+    "Damiao_TestState_t": "Gimbal_CanState_t",
+    "Damiao_TestTask": "Gimbal_ControlTask",
+    "Damiao_TestReceive": "Gimbal_CanReceive",
+    "Damiao_GimbalMoveTo": "Gimbal_MoveTo",
+    "Damiao_MotionRequest": "Gimbal_RelativeMoveRequest",
+    "g_damiao_test": "g_gimbal_can",
+    "DAMIAO_COMM_TEST_ENABLE": "GIMBAL_CONTROL_ENABLE",
+    "DAMIAO_TEST_H": "GIMBAL_CONTROL_H",
+    "DAMIAO_TEST_": "GIMBAL_CAN_",
+    "DAMIAO_": "GIMBAL_",
+    "Damiao_": "Gimbal_",
+    "g_damiao_": "g_gimbal_",
+    "Runmap": "Arm",
+    "RUNMAP": "ARM",
+    "runmap_": "arm_",
+    "Stepcontrol_task": "StepperFeedback_Task",
+    "Stepcontrol_RxHandle": "StepperFeedback_Receive",
+    "freertos_start": "Arm_TasksStart",
+    "__BASIC_TASK_H": "APP_TASKS_H",
+    "STEPCONTROL_TASK_H": "STEPPER_FEEDBACK_TASK_H",
+    "_RUNMAP_TASK_H": "ARM_MOTION_H",
+    "CLAW_CONTROL_H": "SERVO_CONTROL_H",
+    "Basic_task.c": "app_tasks.c",
+    "Basic_task.h": "app_tasks.h",
+    "Basic_task.inc": "app_tasks.inc",
+    "Runmap_task.c": "arm_motion.c",
+    "Runmap_task.h": "arm_motion.h",
+    "Runmap_task.inc": "arm_motion.inc",
+    "Homing_trial.c": "arm_homing.c",
+    "Homing_trial.h": "arm_homing.h",
+    "Homing_trial.inc": "arm_homing.inc",
+    "Stepcontrol_task.c": "stepper_feedback_task.c",
+    "Stepcontrol_task.h": "stepper_feedback_task.h",
+    "Stepcontrol_task.inc": "stepper_feedback_task.inc",
+    "Claw_control.c": "servo_control.c",
+    "Claw_control.h": "servo_control.h",
+    "Claw_control.inc": "servo_control.inc",
+    "Damiao_test.c": "gimbal_control.c",
+    "Damiao_test.h": "gimbal_control.h",
+    "Damiao_test.inc": "gimbal_control.inc",
+    "Damiao_motion.c": "gimbal_motion.c",
+    "Damiao_motion.h": "gimbal_motion.h",
+    "Damiao_motion.inc": "gimbal_motion.inc",
+    "Damiao_zero.c": "gimbal_zero_calibration.c",
+    "Damiao_zero.h": "gimbal_zero_calibration.h",
+    "Damiao_zero.inc": "gimbal_zero_calibration.inc",
+    "Communication_task.c": "communication_task.c",
+    "Communication_task.h": "communication_task.h",
+    "Communication_task.inc": "communication_task.inc",
+    "IMU_task.c": "imu_task.c",
+    "IMU_task.h": "imu_task.h",
+    "IMU_task.inc": "imu_task.inc",
+    "PID_control.c": "pid_control.c",
+    "PID_control.h": "pid_control.h",
+    "PID_control.inc": "pid_control.inc"
+  },
+  "file_bases": {
+    "Basic_task": "app_tasks",
+    "Runmap_task": "arm_motion",
+    "Homing_trial": "arm_homing",
+    "Stepcontrol_task": "stepper_feedback_task",
+    "Claw_control": "servo_control",
+    "Damiao_test": "gimbal_control",
+    "Damiao_motion": "gimbal_motion",
+    "Damiao_zero": "gimbal_zero_calibration",
+    "Communication_task": "communication_task",
+    "IMU_task": "imu_task",
+    "PID_control": "pid_control"
+  },
+  "source_checks": [
+    {
+      "before": "Appliaction\\Basic_task.c",
+      "after": "Application\\app_tasks.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Basic_task.h",
+      "after": "Application\\app_tasks.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Claw_control.c",
+      "after": "Application\\servo_control.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Claw_control.h",
+      "after": "Application\\servo_control.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Communication_task.c",
+      "after": "Application\\communication_task.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Communication_task.h",
+      "after": "Application\\communication_task.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Damiao_motion.inc",
+      "after": "Application\\gimbal_motion.inc",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Damiao_test.c",
+      "after": "Application\\gimbal_control.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Damiao_test.h",
+      "after": "Application\\gimbal_control.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Damiao_zero.inc",
+      "after": "Application\\gimbal_zero_calibration.inc",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Homing_trial.inc",
+      "after": "Application\\arm_homing.inc",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\IMU_task.c",
+      "after": "Application\\imu_task.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\IMU_task.h",
+      "after": "Application\\imu_task.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\PID_control.c",
+      "after": "Application\\pid_control.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\PID_control.h",
+      "after": "Application\\pid_control.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Runmap_task.c",
+      "after": "Application\\arm_motion.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Runmap_task.h",
+      "after": "Application\\arm_motion.h",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Stepcontrol_task.c",
+      "after": "Application\\stepper_feedback_task.c",
+      "naming_only": true
+    },
+    {
+      "before": "Appliaction\\Stepcontrol_task.h",
+      "after": "Application\\stepper_feedback_task.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\adc.h",
+      "after": "Core\\Inc\\adc.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\can.h",
+      "after": "Core\\Inc\\can.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\dma.h",
+      "after": "Core\\Inc\\dma.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\FreeRTOSConfig.h",
+      "after": "Core\\Inc\\FreeRTOSConfig.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\gpio.h",
+      "after": "Core\\Inc\\gpio.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\i2c.h",
+      "after": "Core\\Inc\\i2c.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\main.h",
+      "after": "Core\\Inc\\main.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\spi.h",
+      "after": "Core\\Inc\\spi.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\stm32f4xx_hal_conf.h",
+      "after": "Core\\Inc\\stm32f4xx_hal_conf.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\stm32f4xx_it.h",
+      "after": "Core\\Inc\\stm32f4xx_it.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\tim.h",
+      "after": "Core\\Inc\\tim.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Inc\\usart.h",
+      "after": "Core\\Inc\\usart.h",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\adc.c",
+      "after": "Core\\Src\\adc.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\can.c",
+      "after": "Core\\Src\\can.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\dma.c",
+      "after": "Core\\Src\\dma.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\gpio.c",
+      "after": "Core\\Src\\gpio.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\i2c.c",
+      "after": "Core\\Src\\i2c.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\main.c",
+      "after": "Core\\Src\\main.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\spi.c",
+      "after": "Core\\Src\\spi.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\stm32f4xx_hal_msp.c",
+      "after": "Core\\Src\\stm32f4xx_hal_msp.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\stm32f4xx_hal_timebase_tim.c",
+      "after": "Core\\Src\\stm32f4xx_hal_timebase_tim.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\stm32f4xx_it.c",
+      "after": "Core\\Src\\stm32f4xx_it.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\system_stm32f4xx.c",
+      "after": "Core\\Src\\system_stm32f4xx.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\tim.c",
+      "after": "Core\\Src\\tim.c",
+      "naming_only": true
+    },
+    {
+      "before": "Core\\Src\\usart.c",
+      "after": "Core\\Src\\usart.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\can_driver.c",
+      "after": "Device\\Hardware\\can_driver.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\can_driver.h",
+      "after": "Device\\Hardware\\can_driver.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\IMU_TurnControl.c",
+      "after": "Device\\Hardware\\IMU_TurnControl.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\IMU_TurnControl.h",
+      "after": "Device\\Hardware\\IMU_TurnControl.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\JY62.c",
+      "after": "Device\\Hardware\\JY62.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\JY62.h",
+      "after": "Device\\Hardware\\JY62.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\oled.c",
+      "after": "Device\\Hardware\\oled.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\oled.h",
+      "after": "Device\\Hardware\\oled.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\oledfont.h",
+      "after": "Device\\Hardware\\oledfont.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\RC_SBUS.c",
+      "after": "Device\\Hardware\\RC_SBUS.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\RC_SBUS.h",
+      "after": "Device\\Hardware\\RC_SBUS.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\Relay.c",
+      "after": "Device\\Hardware\\Relay.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\Relay.h",
+      "after": "Device\\Hardware\\Relay.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\Servo.c",
+      "after": "Device\\Hardware\\Servo.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\Servo.h",
+      "after": "Device\\Hardware\\Servo.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\TB6612.c",
+      "after": "Device\\Hardware\\TB6612.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Hardware\\TB6612.h",
+      "after": "Device\\Hardware\\TB6612.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\BMI088driver.c",
+      "after": "Device\\IMU\\BMI088\\BMI088driver.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\BMI088driver.h",
+      "after": "Device\\IMU\\BMI088\\BMI088driver.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\BMI088Middleware.c",
+      "after": "Device\\IMU\\BMI088\\BMI088Middleware.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\BMI088Middleware.h",
+      "after": "Device\\IMU\\BMI088\\BMI088Middleware.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\BMI088reg.h",
+      "after": "Device\\IMU\\BMI088\\BMI088reg.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\Mahony\\MahonyAHRS.c",
+      "after": "Device\\IMU\\BMI088\\Mahony\\MahonyAHRS.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\BMI088\\Mahony\\MahonyAHRS.h",
+      "after": "Device\\IMU\\BMI088\\Mahony\\MahonyAHRS.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\IMU_45686.c",
+      "after": "Device\\IMU\\ICM45686\\IMU_45686.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\IMU_45686.h",
+      "after": "Device\\IMU\\ICM45686\\IMU_45686.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu.h",
+      "after": "Device\\IMU\\ICM45686\\inv_imu.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_defs.h",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_defs.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_driver.c",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_driver.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_driver.h",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_driver.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_regmap_le.h",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_regmap_le.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_transport.c",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_transport.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_transport.h",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_transport.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\inv_imu_version.h",
+      "after": "Device\\IMU\\ICM45686\\inv_imu_version.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\IMU\\ICM45686\\read_aux_data_mode.c",
+      "after": "Device\\IMU\\ICM45686\\read_aux_data_mode.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Motor\\Motor_DJI\\dvc_motor_dji.c",
+      "after": "Device\\Motor\\Motor_DJI\\dvc_motor_dji.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Motor\\Motor_DJI\\dvc_motor_dji.h",
+      "after": "Device\\Motor\\Motor_DJI\\dvc_motor_dji.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Motor\\Motor_QD4310\\QD4310.c",
+      "after": "Device\\Motor\\Motor_QD4310\\QD4310.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Motor\\Motor_QD4310\\QD4310.h",
+      "after": "Device\\Motor\\Motor_QD4310\\QD4310.h",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Motor\\StepMotor\\stepmotor.c",
+      "after": "Device\\Motor\\StepMotor\\stepmotor.c",
+      "naming_only": true
+    },
+    {
+      "before": "Device\\Motor\\StepMotor\\stepmotor.h",
+      "after": "Device\\Motor\\StepMotor\\stepmotor.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp.h",
+      "after": "boards\\bsp.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp_buzzer.c",
+      "after": "boards\\bsp_buzzer.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp_buzzer.h",
+      "after": "boards\\bsp_buzzer.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp_key.c",
+      "after": "boards\\bsp_key.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp_key.h",
+      "after": "boards\\bsp_key.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp_led.c",
+      "after": "boards\\bsp_led.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\bsp_led.h",
+      "after": "boards\\bsp_led.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\drv_can.c",
+      "after": "boards\\drv_can.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\drv_can.h",
+      "after": "boards\\drv_can.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\drv_uart.c",
+      "after": "boards\\drv_uart.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\drv_uart.h",
+      "after": "boards\\drv_uart.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\oledfont.h",
+      "after": "boards\\oledfont.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_debug.c",
+      "after": "boards\\tool_debug.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_debug.h",
+      "after": "boards\\tool_debug.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_debug_utf8.h",
+      "after": "boards\\tool_debug_utf8.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_delay.c",
+      "after": "boards\\tool_delay.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_delay.h",
+      "after": "boards\\tool_delay.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_math.c",
+      "after": "boards\\tool_math.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_math.h",
+      "after": "boards\\tool_math.h",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_serialplot.c",
+      "after": "boards\\tool_serialplot.c",
+      "naming_only": true
+    },
+    {
+      "before": "boards\\tool_serialplot.h",
+      "after": "boards\\tool_serialplot.h",
+      "naming_only": true
+    },
+    {
+      "before": "Algorithm\\alg_pid.c",
+      "after": "Algorithm\\alg_pid.c",
+      "naming_only": true
+    },
+    {
+      "before": "Algorithm\\alg_pid.h",
+      "after": "Algorithm\\alg_pid.h",
+      "naming_only": true
+    },
+    {
+      "before": "Algorithm\\pid.c",
+      "after": "Algorithm\\pid.c",
+      "naming_only": true
+    },
+    {
+      "before": "Algorithm\\pid.h",
+      "after": "Algorithm\\pid.h",
+      "naming_only": true
+    }
+  ],
+  "verified_source_files": 110,
+  "keil_target": "RobotArm_Mainboard",
+  "build_errors": 0,
+  "build_warnings": 0,
+  "host_regression_cases": 17,
+  "host_regression_failures": 0,
+  "project_file_paths_checked": 73,
+  "verification_time": "2026-12-06T17:34:45.066903",
+  "verified_axf_sha256": "190ee1985387689837117704deb4264eddecade00ac9b49b1f9080707258f3bd",
+  "subsequent_changes": "参数集中到Application/arm_config.h，使用等值宏替换；Arm_task规范为Arm_MotionTask，GIMBAL_CAN_CAN_ID规范为GIMBAL_CAN_ID，Gimbal_TestLink_t规范为Gimbal_CanLink_t。原命名阶段的逐文件校验记录不代表参数集中后的字节内容不变。"
+}
