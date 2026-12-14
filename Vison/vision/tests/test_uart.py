@@ -15,8 +15,8 @@ from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
 from Vison.vision.uart_protocol import (
     ARM_STATUS, TRACK_SAMPLE, SOF_HOST, SOF_MCU, CMD_MODE, CMD_QUERY, CMD_ACK, CMD_ECHO,
-    CMD_ARM_STATUS, CMD_DEBUG, CMD_MATERIAL, CMD_RING, CMD_QR, CMD_TRACK, DEBUG_START,
-    DEBUG_STOP, FrameParser, AMBIGUOUS, OK, NOT_FOUND, STALE, WAITING, INVALID, OVERFLOW,
+    CMD_ARM_STATUS, CMD_DEBUG, CMD_MATERIAL, CMD_RING, CMD_QR, CMD_TRACK, DEBUG_PICK, DEBUG_START,
+    DEBUG_STOP, DEBUG_TRY_Z, FrameParser, AMBIGUOUS, OK, NOT_FOUND, STALE, WAITING, INVALID, OVERFLOW,
     crc16, encode_result, pack_frame, track_sample,
 )
 
@@ -169,6 +169,17 @@ class ProtocolTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_bench_z_depth_and_stop_priority(self):
+        session = VisionSession()
+        session.bench_command(DEBUG_TRY_Z, 7)
+        session.bench_command(DEBUG_PICK, 7, down_cmm=7045)
+        self.assertEqual(transmit(session, 10), (CMD_DEBUG, b"\x07\x00\x05\x00\xff\xff"))
+        self.assertEqual(transmit(session, 10), (CMD_DEBUG, struct.pack("<HBBH", 7, 6, 0, 7045)))
+        session.bench_command(DEBUG_PICK, 7, down_cmm=7100)
+        session.bench_command(DEBUG_STOP, 7)
+        self.assertEqual(transmit(session, 10), (CMD_DEBUG, b"\x07\x00\x03\x00"))
+        self.assertIsNone(transmit(session, 10))
+
     def test_track_mode_retry_preserves_frame_and_stop_invalidates_reference(self):
         session = VisionSession()
         session.set_reference((330, 230))

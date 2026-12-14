@@ -556,8 +556,11 @@ static void ArmLink_SendVisionStatus(uint32_t now)
     }
     Vision_PutU16(payload + 24, (uint16_t)bench->vision.du);
     Vision_PutU16(payload + 26, (uint16_t)bench->vision.dv);
-    payload[28] = bench->pose_valid | (ArmLink_PeerFresh(now) << 1) | (vision_job << 2);
-    payload[29] = debug_error;
+    payload[28] = bench->pose_valid | (ArmLink_PeerFresh(now) << 1) | (vision_job << 2) |
+                  VISION_STATUS_HAS_BENCH_Z;
+    if (bench->pick_pending) payload[28] |= VISION_STATUS_PICK_PENDING;
+    if (Claw_GetState() == CLAW_STATE_OPEN) payload[28] |= VISION_STATUS_CLAW_OPEN;
+    payload[29] = debug_error ? debug_error : bench->z_error;
     (void)ArmLink_SendVision(VISION_ARM_STATUS, payload, sizeof(payload));
 }
 
@@ -583,11 +586,27 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
         ArmLink_EchoReport(memcmp(data + 2, marker, sizeof(marker)) == 0 ? 0U : 2U);
         return;
     }
+    if (cmd == VISION_DEBUG && len == 6U)
+    {
+        const uint16_t token = Vision_GetU16(data);
+        debug_error = ARM_BENCH_NOT_READY;
+        if (token != 0U && token == bench_token && job == JOB_IDLE && data[3] == 0U &&
+            (data[2] == VISION_DEBUG_TRY_Z || data[2] == VISION_DEBUG_PICK))
+        {
+            const uint16_t down_cmm = Vision_GetU16(data + 4);
+            const float down_mm = down_cmm == VISION_BENCH_DEFAULT_DEPTH
+                ? ARM_PICK_PLACE_PICK_DOWN_MM : down_cmm / 100.0f;
+            debug_error = ArmBench_RequestZ(down_mm, data[2] == VISION_DEBUG_PICK, now);
+        }
+        ArmLink_SendVisionStatus(now);
+        return;
+    }
     if (cmd == VISION_DEBUG && len == 4U)
     {
         const uint16_t token = Vision_GetU16(data);
         if (data[2] == VISION_DEBUG_STATUS)
         {
+            ArmBench_Heartbeat(now);
             if (data[3] == 1U && !ArmBench_Active())
             {
                 formal_seen = 1U;
@@ -613,6 +632,8 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
                 debug_error = ArmBench_Prepare() ? 0U : ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_START)
                 debug_error = ArmBench_Start(data[3], now) ? 0U : ARM_BENCH_NOT_READY;
+            else if (data[2] == VISION_DEBUG_RELEASE && data[3] == 0U)
+                debug_error = ArmBench_Release(now);
             else if (data[2] == VISION_DEBUG_STOP && data[3] == 0U)
                 ArmBench_Stop(ARM_BENCH_NO_REASON);
             else debug_error = ARM_BENCH_NOT_READY;
@@ -670,8 +691,13 @@ static void ArmLink_HostPoll(void)
         host_discard = 1U;
         host_parser.size = 0U;
         Vision_Invalidate();
-        VisionTrackSample lost = {0U, 0U, 0, 0, VISION_CAMERA_ERROR};
-        ArmBench_Sample(&lost, now);
+        if (ArmBench_Tracking())
+        {
+            VisionTrackSample lost = {0U, 0U, 0, 0, VISION_CAMERA_ERROR};
+            ArmBench_Sample(&lost, now);
+        }
+        else
+            ArmBench_Stop(ARM_BENCH_TIMEOUT);
     }
 
     Vision_ParseTimeout(&host_parser, now, ArmLink_VisionFrame);

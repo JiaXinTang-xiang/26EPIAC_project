@@ -48,23 +48,13 @@ enum { KEY2_BATCH_PIECES = 3 };
 static uint8_t key2_pieces_remaining;
 static float key2_start_gimbal_position_rad;
 
-/* 低位抓放按指定伸出量作业，预先拒绝会触发底层自动避让的坐标。 */
-static uint8_t ArmPickPlace_PositionValid(float out_mm, float down_mm)
-{
-    int32_t lift, extend;
-    return Arm_MmToCounts(1U, down_mm, &lift) == HAL_OK &&
-           Arm_MmToCounts(2U, out_mm, &extend) == HAL_OK &&
-           (lift > ARM_CLEARANCE_ENTER_COUNTS + ARM_MOTION_ARRIVAL_COUNTS ||
-            extend <= ARM_CLEARANCE_TARGET_COUNTS);
-}
-
 /* 单板一键抓放和底盘联动使用相同的抓取、放置坐标检查。 */
 static uint8_t ArmPickPlace_TargetsValid(float out_mm, float down_mm,
                                          const PickPlaceTargets *targets)
 {
     return targets->pick_down_mm >= down_mm &&
-           ArmPickPlace_PositionValid(out_mm, targets->pick_down_mm) &&
-           ArmPickPlace_PositionValid(targets->place_out_mm, targets->place_down_mm) &&
+           Arm_PositionValid(out_mm, targets->pick_down_mm) &&
+           Arm_PositionValid(targets->place_out_mm, targets->place_down_mm) &&
            targets->place_angle_deg >= -GIMBAL_MAX_TARGET_DEG &&
            targets->place_angle_deg <= GIMBAL_MAX_TARGET_DEG;
 }
@@ -73,7 +63,7 @@ HAL_StatusTypeDef ArmPickPlace_Observe(float out_mm, float down_mm, float angle_
 {
     if (step != STEP_IDLE && step != STEP_DONE)
         return HAL_BUSY;
-    if (!ArmPickPlace_PositionValid(out_mm, down_mm) ||
+    if (!Arm_PositionValid(out_mm, down_mm) ||
         !(angle_deg >= -GIMBAL_MAX_TARGET_DEG && angle_deg <= GIMBAL_MAX_TARGET_DEG))
         return HAL_ERROR;
 

@@ -3,6 +3,8 @@
 #include "arm_motion.h"
 #include "gimbal_control.h"
 #include "alg_pid.h"
+#include "servo_control.h"
+#include <stdlib.h>
 #include <math.h>
 
 static ArmBenchStatus status = {.vision = {.status = VISION_WAITING}};
@@ -10,6 +12,10 @@ static Struct_PID yaw_pid, out_pid;
 static float anchor_yaw, anchor_out;
 static uint32_t last_receive, settled_ms, last_pid_ms, step_ms, last_frame_id;
 static uint8_t selected_axes, step_active, seen_frame, pid_started;
+static float z_target_mm;
+static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
+static int16_t still_du, still_dv;
+static uint8_t z_grab, still_started;
 
 static float Bench_Clamp(float value, float low, float high)
 {
@@ -51,11 +57,19 @@ static void Bench_ResetPid(void)
              ARM_BENCH_OUT_STEP_MM, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f, PID_D_First_DISABLE);
     pid_started = 0U;
     status.aligned_frames = 0U;
+    still_started = 0U;
+}
+
+static uint8_t Bench_MovingZ(void)
+{
+    return status.state == ARM_BENCH_DESCENDING || status.state == ARM_BENCH_AT_DEPTH ||
+           status.state == ARM_BENCH_RAISING || status.state == ARM_BENCH_RELEASING;
 }
 
 uint8_t ArmBench_Active(void)
 {
-    return status.state >= ARM_BENCH_ARMED && status.state <= ARM_BENCH_ALIGNED;
+    return (status.state >= ARM_BENCH_ARMED && status.state <= ARM_BENCH_ALIGNED) ||
+           Bench_MovingZ() || status.state == ARM_BENCH_PICK_DONE;
 }
 
 uint8_t ArmBench_Tracking(void)
@@ -69,6 +83,7 @@ uint8_t ArmBench_Arm(void)
     if (ArmBench_Active() || !Bench_Settled() || !status.pose_valid) return 0U;
     status.state = ARM_BENCH_ARMED;
     status.reason = ARM_BENCH_NO_REASON;
+    status.z_error = status.pick_pending = 0U;
     status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
     return 1U;
 }
@@ -96,25 +111,158 @@ uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
     seen_frame = step_active = 0U;
     status.state = ARM_BENCH_FOLLOW;
     status.reason = ARM_BENCH_NO_REASON;
+    status.z_error = 0U;
     Bench_ResetPid();
     return 1U;
+}
+
+static uint8_t Bench_StartDescent(float down_mm, uint8_t grab, uint32_t now)
+{
+    if (fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 1.0f) return ARM_BENCH_NOT_READY;
+    if (down_mm <= status.down_mm) return ARM_BENCH_Z_RANGE;
+    if (!Arm_PositionValid(status.out_mm, down_mm)) return ARM_BENCH_Z_CLEARANCE;
+    if (Claw_GetState() != CLAW_STATE_OPEN) return ARM_BENCH_CLAW_CLOSED;
+    if (Arm_LiftOnlyToMm(down_mm, ARM_BENCH_LIFT_RPM) != HAL_OK)
+        return ARM_BENCH_NOT_READY;
+    z_target_mm = down_mm;
+    z_grab = grab;
+    z_step_ms = host_ms = now;
+    status.state = ARM_BENCH_DESCENDING;
+    status.reason = ARM_BENCH_NO_REASON;
+    status.pick_pending = 0U;
+    return ARM_BENCH_NO_REASON;
+}
+
+uint8_t ArmBench_RequestZ(float down_mm, uint8_t grab, uint32_t now)
+{
+    Bench_ReadPose();
+    if (!status.pose_valid || status.pick_pending ||
+        (grab ? !ArmBench_Tracking() || selected_axes != ARM_BENCH_XY
+              : status.state != ARM_BENCH_READY || !Bench_Settled()))
+        return ARM_BENCH_NOT_READY;
+    int32_t counts;
+    if (!(down_mm > ARM_BENCH_DOWN_MM) || Arm_MmToCounts(1U, down_mm, &counts) != HAL_OK)
+        return ARM_BENCH_Z_RANGE;
+    if (Claw_GetState() != CLAW_STATE_OPEN) return ARM_BENCH_CLAW_CLOSED;
+    status.z_error = 0U;
+    if (!grab) return Bench_StartDescent(down_mm, 0U, now);
+
+    if (now - last_receive + (uint32_t)status.vision.age_ms > ARM_BENCH_SAMPLE_MAX_AGE_MS ||
+        status.vision.status != VISION_OK)
+        return ARM_BENCH_LOST;
+    z_target_mm = down_mm;
+    pick_request_ms = now;
+    status.pick_pending = 1U;
+    status.aligned_frames = still_started = 0U;
+    status.state = ARM_BENCH_FOLLOW;
+    return ARM_BENCH_NO_REASON;
+}
+
+uint8_t ArmBench_Release(uint32_t now)
+{
+    Bench_ReadPose();
+    if ((status.state != ARM_BENCH_PICK_DONE && status.state != ARM_BENCH_READY) ||
+        !Bench_Settled() || !status.pose_valid ||
+        fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 1.0f)
+        return ARM_BENCH_NOT_READY;
+    if (Claw_Open() != HAL_OK) return ARM_BENCH_MOTION_FAULT;
+    z_step_ms = host_ms = now;
+    status.state = ARM_BENCH_RELEASING;
+    status.reason = status.z_error = 0U;
+    return ARM_BENCH_NO_REASON;
+}
+
+void ArmBench_Heartbeat(uint32_t now)
+{
+    if (Bench_MovingZ() && now - host_ms > ARM_BENCH_STREAM_TIMEOUT_MS)
+        ArmBench_Stop(ARM_BENCH_TIMEOUT);
+    else
+        host_ms = now;
 }
 
 void ArmBench_Stop(uint8_t reason)
 {
     if (!ArmBench_Active()) return;
-    uint8_t axes_busy = Arm_IsBusy();
-    uint8_t moving = !Bench_Settled();
-    if (axes_busy) Arm_RequestMotionStop();
-    if (moving && (status.state == ARM_BENCH_PREPARING || ArmBench_Tracking()))
-    {
-        Gimbal_RequestMotionStop();
+    const uint8_t axes_busy = Arm_IsBusy();
+    const uint8_t gimbal_moving = g_gimbal_motion.phase != GIMBAL_MOTION_KEEP_POSITION ||
+                                  g_gimbal_motion_request != 0U;
+    if (reason == ARM_BENCH_NO_REASON && (axes_busy || gimbal_moving || Bench_MovingZ()))
         reason = ARM_BENCH_MOTION_FAULT;
-    }
-    status.state = reason == ARM_BENCH_MOTION_FAULT ? ARM_BENCH_FAULT : ARM_BENCH_STOPPED;
+    if (axes_busy) Arm_RequestMotionStop();
+    if (gimbal_moving) Gimbal_RequestMotionStop();
+    status.state = axes_busy || gimbal_moving || reason == ARM_BENCH_MOTION_FAULT ||
+                   arm_motion_state == ARM_MOTION_ERROR ||
+                   g_gimbal_motion.error != GIMBAL_MOTION_OK || Bench_MovingZ()
+        ? ARM_BENCH_FAULT : ARM_BENCH_STOPPED;
     status.reason = reason;
+    status.pick_pending = status.z_error = 0U;
     status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
     Bench_ResetPid();
+}
+
+static void Bench_PollZ(uint32_t now)
+{
+    if (now - host_ms > ARM_BENCH_STREAM_TIMEOUT_MS)
+    {
+        ArmBench_Stop(ARM_BENCH_TIMEOUT);
+        return;
+    }
+    if (!status.pose_valid || g_gimbal_motion.phase != GIMBAL_MOTION_KEEP_POSITION ||
+        g_gimbal_motion_request != 0U || now - z_step_ms > ARM_BENCH_Z_TIMEOUT_MS)
+    {
+        ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        return;
+    }
+    if (!Bench_Settled()) return;
+
+    switch (status.state)
+    {
+    case ARM_BENCH_DESCENDING:
+        if (fabsf(status.down_mm - z_target_mm) > 0.1f ||
+            (z_grab && Claw_Close() != HAL_OK))
+        {
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+            return;
+        }
+        status.state = ARM_BENCH_AT_DEPTH;
+        z_step_ms = now;
+        break;
+    case ARM_BENCH_AT_DEPTH:
+        if (now - z_step_ms < ARM_PICK_PLACE_CLAW_WAIT_MS) return;
+        if (Arm_LiftOnlyToMm(ARM_BENCH_DOWN_MM, ARM_BENCH_LIFT_RPM) != HAL_OK)
+        {
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+            return;
+        }
+        status.state = ARM_BENCH_RAISING;
+        z_step_ms = now;
+        break;
+    case ARM_BENCH_RAISING:
+        if (fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 0.1f)
+        {
+            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+            return;
+        }
+        status.state = z_grab ? ARM_BENCH_PICK_DONE : ARM_BENCH_READY;
+        status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
+        Bench_ResetPid();
+        break;
+    case ARM_BENCH_RELEASING:
+        if (now - z_step_ms >= ARM_PICK_PLACE_CLAW_WAIT_MS)
+            status.state = ARM_BENCH_READY;
+        break;
+    default:
+        break;
+    }
+}
+
+static void Bench_ExpirePick(uint32_t now)
+{
+    if (status.pick_pending && now - pick_request_ms >= ARM_BENCH_PICK_WAIT_MS)
+    {
+        status.pick_pending = still_started = 0U;
+        status.z_error = ARM_BENCH_PICK_TIMEOUT;
+    }
 }
 
 void ArmBench_Poll(uint32_t now)
@@ -132,7 +280,13 @@ void ArmBench_Poll(uint32_t now)
         anchor_out = status.out_mm;
         status.state = ARM_BENCH_READY;
     }
+    if (Bench_MovingZ())
+    {
+        Bench_PollZ(now);
+        return;
+    }
     if (!ArmBench_Tracking()) return;
+    Bench_ExpirePick(now);
     if (now - last_receive > ARM_BENCH_SAMPLE_MAX_AGE_MS)
     {
         status.vision.status = VISION_STALE;
@@ -171,6 +325,29 @@ static float Bench_PidStep(Struct_PID *pid, float error, float dt)
     return PID_Get_Out(pid);
 }
 
+static void Bench_CheckPendingPick(const VisionTrackSample *sample, uint32_t now)
+{
+    Bench_ExpirePick(now);
+    if (!status.pick_pending || now - pick_request_ms < sample->age_ms) return;
+    const uint32_t capture_ms = now - sample->age_ms;
+    if (!still_started || abs(sample->du - still_du) > ARM_BENCH_STILL_PX ||
+        abs(sample->dv - still_dv) > ARM_BENCH_STILL_PX)
+    {
+        still_started = 1U;
+        still_ms = capture_ms;
+        still_du = sample->du;
+        still_dv = sample->dv;
+        return;
+    }
+    const uint32_t elapsed = capture_ms - still_ms;
+    if (status.state == ARM_BENCH_ALIGNED && elapsed >= ARM_BENCH_STILL_MS &&
+        elapsed < 0x80000000UL)
+    {
+        status.z_error = Bench_StartDescent(z_target_mm, 1U, now);
+        status.pick_pending = 0U;
+    }
+}
+
 void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now)
 {
     if (!ArmBench_Tracking()) return;
@@ -199,7 +376,11 @@ void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now)
     if (step_active || !Bench_Settled() || now - settled_ms <= (uint32_t)sample->age_ms + 30U) return;
 
     Bench_ReadPose();
-    if (!status.pose_valid) return;
+    if (!status.pose_valid)
+    {
+        Bench_ResetPid();
+        return;
+    }
     if (fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 1.0f)
     {
         ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
@@ -216,10 +397,12 @@ void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now)
         if (status.aligned_frames >= 3U) status.state = ARM_BENCH_ALIGNED;
         yaw_pid.Integral_Error = out_pid.Integral_Error = 0.0f;
         pid_started = 0U;
+        Bench_CheckPendingPick(sample, now);
         return;
     }
     status.state = ARM_BENCH_FOLLOW;
     status.aligned_frames = 0U;
+    still_started = 0U;
     const float dt = pid_started ? Bench_Clamp((now - last_pid_ms) * 0.001f, 0.05f, 0.5f) : 0.1f;
     float yaw_step = Bench_PidStep(&yaw_pid, yaw_error, dt);
     float out_step = Bench_PidStep(&out_pid, out_error, dt);

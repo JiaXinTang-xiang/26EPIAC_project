@@ -14,6 +14,7 @@ typedef struct {
     uint16_t speed;
     int32_t extend_target;
     uint16_t extend_speed;
+    uint8_t hold_extend;
 } ArmMoveRequest;
 
 typedef struct {
@@ -89,6 +90,15 @@ HAL_StatusTypeDef Arm_MmToCounts(uint8_t addr, float distance_mm, int32_t *count
     return HAL_ERROR;
 }
 
+uint8_t Arm_PositionValid(float out_mm, float down_mm)
+{
+    int32_t lift, extend;
+    return Arm_MmToCounts(1U, down_mm, &lift) == HAL_OK &&
+           Arm_MmToCounts(2U, out_mm, &extend) == HAL_OK &&
+           (lift > ARM_CLEARANCE_ENTER_COUNTS + ARM_MOTION_ARRIVAL_COUNTS ||
+            extend <= ARM_CLEARANCE_TARGET_COUNTS);
+}
+
 static HAL_StatusTypeDef Arm_QueueMove(const ArmMoveRequest *request)
 {
     HAL_StatusTypeDef result = HAL_OK;
@@ -111,9 +121,10 @@ static HAL_StatusTypeDef Arm_QueueMove(const ArmMoveRequest *request)
     return result;
 }
 
-static HAL_StatusTypeDef Arm_RequestMoveMm(uint8_t addr, float distance_mm, uint16_t speed_rpm)
+static HAL_StatusTypeDef Arm_RequestMoveMm(uint8_t addr, float distance_mm, uint16_t speed_rpm,
+                                          uint8_t hold_extend)
 {
-    ArmMoveRequest request = {addr, 0, speed_rpm, 0, 0U};
+    ArmMoveRequest request = {addr, 0, speed_rpm, 0, 0U, hold_extend};
     if (speed_rpm == 0 || Arm_MmToCounts(addr, distance_mm, &request.target) != HAL_OK)
         return HAL_ERROR;
     return Arm_QueueMove(&request);
@@ -121,18 +132,23 @@ static HAL_StatusTypeDef Arm_RequestMoveMm(uint8_t addr, float distance_mm, uint
 
 HAL_StatusTypeDef Arm_LiftToMm(float down_mm, uint16_t speed_rpm)
 {
-    return Arm_RequestMoveMm(1, down_mm, speed_rpm);
+    return Arm_RequestMoveMm(1, down_mm, speed_rpm, 0U);
+}
+
+HAL_StatusTypeDef Arm_LiftOnlyToMm(float down_mm, uint16_t speed_rpm)
+{
+    return Arm_RequestMoveMm(1, down_mm, speed_rpm, 1U);
 }
 
 HAL_StatusTypeDef Arm_ExtendToMm(float out_mm, uint16_t speed_rpm)
 {
-    return Arm_RequestMoveMm(2, out_mm, speed_rpm);
+    return Arm_RequestMoveMm(2, out_mm, speed_rpm, 0U);
 }
 
 HAL_StatusTypeDef Arm_MoveBothToMm(float down_mm, float out_mm,
                                   uint16_t lift_rpm, uint16_t extend_rpm)
 {
-    ArmMoveRequest request = {ARM_MOVE_BOTH_AXES, 0, lift_rpm, 0, extend_rpm};
+    ArmMoveRequest request = {ARM_MOVE_BOTH_AXES, 0, lift_rpm, 0, extend_rpm, 0U};
     if (lift_rpm == 0U || extend_rpm == 0U ||
         Arm_MmToCounts(1U, down_mm, &request.target) != HAL_OK ||
         Arm_MmToCounts(2U, out_mm, &request.extend_target) != HAL_OK ||
@@ -393,6 +409,13 @@ void Arm_MotionTask(void *pvParameters)
             active_addr = motion_request.addr;
             active_target = motion_request.target;
             uint16_t active_speed = motion_request.speed;
+            if (motion_request.hold_extend &&
+                active_target <= ARM_CLEARANCE_ENTER_COUNTS + ARM_MOTION_ARRIVAL_COUNTS &&
+                extend.position > ARM_CLEARANCE_TARGET_COUNTS)
+            {
+                Arm_MotionFail(ARM_MOTION_ERROR_COLLISION_GUARD);
+                continue;
+            }
             if (active_addr == ARM_MOVE_BOTH_AXES)
             {
                 uint8_t low_target = active_target <= ARM_CLEARANCE_ENTER_COUNTS + ARM_MOTION_ARRIVAL_COUNTS;
@@ -435,7 +458,8 @@ void Arm_MotionTask(void *pvParameters)
                     continue;
                 }
             }
-            else if (active_addr == 1 && active_target <= ARM_CLEARANCE_ENTER_COUNTS &&
+            else if (!motion_request.hold_extend &&
+                active_addr == 1 && active_target <= ARM_CLEARANCE_ENTER_COUNTS &&
                 extend.position > ARM_CLEARANCE_EXTEND_COUNTS)
             {
                 active_addr = 2;
