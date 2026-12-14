@@ -18,7 +18,9 @@ import cv2
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
-from Vison.vision.main import annotate_frame, empty_result, expire_result, load_config, process_frame
+from Vison.vision.main import (
+    annotate_frame, empty_result, expire_result, load_config, load_hsv_detector, process_frame,
+)
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_debug import HexTrace
 from Vison.vision.serial_link import SerialLink, VisionSession
@@ -36,7 +38,7 @@ PAGES = (
 STATUS = {
     "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",
     "confirming": "正在确认任务码", "not_found": "未检测到目标",
-    "ambiguous": "检测到冲突二维码", "invalid": "任务码无效",
+    "ambiguous": "检测结果冲突", "invalid": "任务码无效",
     "camera_error": "相机不可用", "stale": "画面已过期",
     "detected_coarse": "检测有效 · 框中心", "error": "视觉处理失败",
 }
@@ -54,9 +56,10 @@ BENCH_REASONS = ("", "机械臂未就绪", "等红块重新入镜", "已到跟�
 class VisionWorker(QThread):
     """只处理最新采集帧，用单个结果缓存向界面交接。"""
 
-    def __init__(self, config, parent=None):
+    def __init__(self, config, parent=None, hsv=None):
         super().__init__(parent)
         self.config = config
+        self.hsv = hsv
         self.lock = Lock()
         self.request = (0, None, False, monotonic())
         self.latest = None
@@ -121,9 +124,9 @@ class VisionWorker(QThread):
                             packet = corrections[name].apply(packet)
                         if mode == "qr" and qr is None:
                             qr = QrDetector(self.config["qr"])
-                        if mode != "qr" and yolo is None:
+                        if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
-                        result = process_frame(packet, mode, yolo, qr)
+                        result = process_frame(packet, mode, yolo, qr, self.hsv)
                         now = monotonic()
                         result["processing_ms"] = round((now - began) * 1000, 1)
                         _, current_error = camera.snapshot()
@@ -156,9 +159,14 @@ class CameraView(QWidget):
         self.setMinimumSize(410, 308)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.image = QImage()
-        self.reference = None
+        self.default_reference = None
+        self.manual_reference = None
         self.allow_reference = False
         self.hint = ""
+
+    @property
+    def reference(self):
+        return self.manual_reference or self.default_reference
 
     def set_frame(self, image, result, hint):
         if image is None:
@@ -202,28 +210,28 @@ class CameraView(QWidget):
         point = event.position()
         if not area.contains(point):
             return
-        self.reference = (
+        self.manual_reference = (
             min(self.image.width() - 1, int((point.x() - area.left()) * self.image.width() / area.width())),
             min(self.image.height() - 1, int((point.y() - area.top()) * self.image.height() / area.height())),
         )
-        self.reference_changed.emit(self.reference)
+        self.reference_changed.emit(self.manual_reference)
         self.update()
 
     def clear_reference(self):
-        self.reference = None
+        self.manual_reference = None
         self.reference_changed.emit(None)
         self.update()
 
 
 class DebugWindow(QMainWindow):
-    def __init__(self, config, raw=False, serial_port=None, serial_debug=False):
+    def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None):
         super().__init__()
         self.setWindowTitle("26EPIAC · 视觉调试台")
         self.resize(1120, 720)
         self.config = config
         self.observing, self.closing = True, False
         self.last_render = None
-        self.worker = VisionWorker(config, self)
+        self.worker = VisionWorker(config, self, hsv)
         self.serial_session = VisionSession(poll_arm=True) if serial_port else None
         trace = HexTrace() if serial_debug else None
         self.serial_link = SerialLink(serial_port, self.serial_session, trace=trace) if serial_port else None
@@ -241,6 +249,9 @@ class DebugWindow(QMainWindow):
         header.addStretch()
         self.raw = QCheckBox("显示原图")
         self.raw.setChecked(raw)
+        if hsv is not None:
+            self.raw.setEnabled(False)
+            self.raw.setToolTip("HSV 配置使用启动时指定的坐标类型")
         self.toggle = QPushButton("暂停识别")
         header.addWidget(self.raw)
         header.addSpacing(12)
@@ -398,6 +409,11 @@ class DebugWindow(QMainWindow):
         self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked())
         self.last_render = None
         self.preview.allow_reference = mode != "qr"
+        capture = self.config["capture"]
+        self.preview.default_reference = (
+            (capture["width"] // 2, capture["height"] // 2) if mode == "material" else None
+        )
+        self.clear_reference.setText("恢复画面中心" if mode == "material" else "清除参考点")
         self.preview.clear_reference()
         self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
         self.results_title.setText(title)
@@ -406,17 +422,24 @@ class DebugWindow(QMainWindow):
         self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
 
     def show_reference(self, point):
-        self.reference_label.setText(
-            "点击画面设置像素参考点" if point is None else f"参考点   u={point[0]}  v={point[1]} px",
-        )
-        if self.serial_session is not None:
-            self.serial_session.set_reference(point)
+        reference = self.preview.reference
+        if reference is None:
+            self.reference_label.setText("点击画面设置像素参考点")
+        else:
+            if self.preview.default_reference is None:
+                label = "参考点"
+            else:
+                label = "手动准心" if point is not None else "默认准心 · 画面中心"
+            u, v = reference
+            self.reference_label.setText(f"{label}   u={u}  v={v} px")
 
     def command_bench(self, command, option=0):
         if self.arm_status is None or self.serial_session is None:
             return
         self.bench_token = self.arm_status.token
         self.bench_command_until = monotonic() + 0.5
+        if command == DEBUG_START:
+            self.serial_session.set_reference(self.preview.reference)
         self.serial_session.bench_command(command, self.bench_token, option)
 
     def stop_bench(self, force=False):
@@ -442,11 +465,12 @@ class DebugWindow(QMainWindow):
         status = self.arm_status
         state = status.state if status is not None else -1
         tracking = state in (BENCH_FOLLOW, BENCH_ALIGNED)
-        self.preview.allow_reference = self.mode != "qr" and not tracking
-        self.clear_reference.setEnabled(not tracking)
         enabled = self.observing and not self.raw.isChecked() and self.mode == "material"
         sample = track_sample(current or {}, self.preview.reference, now, 0.2)
         available = enabled and now >= self.bench_command_until
+        reference_locked = tracking or (enabled and not available)
+        self.preview.allow_reference = self.mode != "qr" and not reference_locked
+        self.clear_reference.setEnabled(not reference_locked)
         self.bench_prepare.setEnabled(available and state == BENCH_ARMED)
         self.bench_start.setEnabled(available and state == BENCH_READY and sample[0] == OK)
         self.bench_stop.setEnabled(BENCH_ARMED <= state <= BENCH_ALIGNED)
@@ -465,12 +489,13 @@ class DebugWindow(QMainWindow):
             if sample[0] == OK:
                 pose += f"\n红块偏差 Δu {sample[3]:+d}   Δv {sample[4]:+d} px"
             elif state == BENCH_READY:
-                pose += "\n用红块对准夹爪后，点击框中心设准心。"
+                pose += "\n将一块红料移入画面后可开始跟随。"
             if tracking and status.track_status == OK:
                 pose += f"\n32 收到帧 {status.frame_id}   ({status.du:+d}, {status.dv:+d}) px"
             self.bench_values.setText(pose)
         if request.mode == "track":
-            result = dict(current, mode="track") if enabled and current else empty_result("track", "waiting")
+            active = enabled and tracking and self.bench_token == status.token
+            result = dict(current, mode="track") if active and current else empty_result("track", "waiting")
             self.serial_session.publish(request.generation, result)
 
     def refresh(self):
@@ -511,16 +536,21 @@ class DebugWindow(QMainWindow):
                 ) or "—")
             return
         detections = result["detections"]
-        if self.mode == "material":
+        hsv = result.get("point_method") == "hsv_contour_centroid"
+        if hsv:
+            detections = sorted(detections, key=lambda item: item["competition_id"])
+        elif self.mode == "material":
             # 调试表按权重类别顺序展示，不改变识别结果里的目标顺序。
             detections = sorted(detections, key=lambda item: item["class_id"])
-        self.count.setText(f"{len(detections)} 个目标   ·   框中心像素")
+        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 轮廓质心' if hsv else '框中心'}像素")
+        self.target_table.horizontalHeaderItem(3).setText("面积 (px²)" if hsv else "置信度")
         self.target_table.setRowCount(len(detections))
         for row, item in enumerate(detections):
             identity = item["competition_id"]
             u, v = item["center"]
             label = COLORS.get(identity, item["name"]) if self.mode == "material" else item["name"]
-            values = (label, str(identity or "—"), f"{u:.1f}, {v:.1f}", f"{item['confidence']:.2f}")
+            measure = f"{item['area']:.0f}" if hsv else f"{item['confidence']:.2f}"
+            values = (label, str(identity or "—"), f"{u:.1f}, {v:.1f}", measure)
             for col, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -573,13 +603,16 @@ def main():
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--raw", action="store_true", help="从原图模式启动")
     parser.add_argument("--device", help="覆盖推理设备，例如 cpu 或 0")
+    parser.add_argument("--material-hsv", type=Path, help="物料和红块跟随使用指定 HSV 阈值 JSON")
     parser.add_argument("--serial-port", help="机械臂 STM32 的 Type-C 串口，例如 /dev/serial/by-id/…")
     parser.add_argument("--serial-debug", action="store_true", help="输出串口十六进制收发记录")
     args = parser.parse_args()
     if args.serial_debug and not args.serial_port:
         parser.error("--serial-debug 需要 --serial-port")
     try:
-        config = load_config(args.config)
+        config = load_config(args.config, material_hsv=args.material_hsv is not None)
+        space = "raw_image_px" if args.raw else "undistorted_image_px"
+        hsv = load_hsv_detector(args.material_hsv, config["capture"], space) if args.material_hsv else None
     except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
         parser.exit(1, f"无法读取视觉配置：{exc}\n")
     if args.device is not None:
@@ -597,7 +630,8 @@ def main():
     if "Noto Sans CJK SC" in QFontDatabase.families():
         app.setFont(QFont("Noto Sans CJK SC", 10))
     app.setStyleSheet(STYLES)
-    window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port, serial_debug=args.serial_debug)
+    window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port,
+                         serial_debug=args.serial_debug, hsv=hsv)
     window.show()
     return app.exec()
 

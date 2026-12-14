@@ -308,7 +308,7 @@ class PtyTests(unittest.TestCase):
                 readable, _, _ = select.select([master], [], [], .03)
                 if readable:
                     received.extend(parser.feed(os.read(master, 4096)))
-                if (CMD_ECHO, b"hello") in received:
+                if (CMD_ECHO, b"hello") in received and any(event == "发送" for event, _ in trace_events):
                     break
             self.assertIn((CMD_ECHO, b"hello"), received)
             self.assertTrue(any(event == "接收" for event, _ in trace_events))

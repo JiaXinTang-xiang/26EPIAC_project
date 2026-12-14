@@ -5,14 +5,11 @@ from dataclasses import asdict, dataclass
 import cv2
 import numpy as np
 
+from Vison.vision.material_colors import COLOR_IDS
 from Vison.vision.task_code import parse_task_code
 
 
 # 显式按名称转换；模型补类/重排后不依赖 class_id + 1。
-COLOR_IDS = {
-    "red": 1, "yellow": 2, "blue": 3, "green": 4, "black": 5,
-    "lightblue": 6, "light_blue": 6,
-}
 RING_IDS = {"ring1": 1, "ring2": 2, "ring3": 3}
 
 
