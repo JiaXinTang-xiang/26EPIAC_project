@@ -1,0 +1,141 @@
+摄像头开发与维护准则
+整理核对日期：2026-11-13
+
+一、范围和数据维护原则
+
+本文件覆盖 MaixCamPro 正式视觉程序、调试工具与 K230 预留/独立实验。路径均相对工程根目录。下位机区域决策和上位机路线分别查阅同目录另外两份准则。
+
+本文不保存画面对中坐标、世界点位、像素比例、颜色阈值、ROI 边界、机械姿态、波特率或重试/稳定时间的当前数值。它们以各自运行源码的配置项为准；准则只写来源、单位、联动和验证方法。采样报告与一次实车结果不当作默认参数表，后续不要在文末不断追加旧值/新值记录。
+
+二、先区分运行平台与入口
+
+MaixCamPro 当前正式部署根目录为：
+`Others/Maixcampro摄像头/`
+下文“相机根目录”均指此处。
+
+相机根目录的 main.py 是正式入口；comm/ 是可独立维护的通信实现；test/ 包含设备预览、采样和少量主机回归；tools/ 是配套客户端。main.py 顶层会初始化引脚、串口、显示并进入循环，不能在普通电脑上直接 import 运行来做语法检查。
+
+运行环境为 MaixPy，正式代码使用 maix、OpenCV、NumPy 等板端组件。USB 摄像头负责二维码，MIPI 负责物料、圆环和堆叠；两种画面的颜色、分辨率与安装几何不能互相代用。模式切换要释放旧相机管线再打开新管线。
+
+正常部署包含 main.py 与 comm/。main.py 还带 MaixVision 单文件运行的协议回退实现；修改正式协议时必须同时核对外部 comm 和内嵌回退，避免单文件测试与完整部署行为不同。工程只保留当前源码，历史 dist 压缩包和嵌套部署目录已移出工程。部署时从当前相机根目录取 main.py 与 comm/，不能从历史包推断当前版本。
+
+K230 脚本位于 `Others/K230摄像头/`，使用 CanMV/K230 的 media、machine、KPU 等环境。它们与 MaixCamPro 是不同平台，当前并非 H723 默认比赛视觉链的替代入口。修改 K230 工具不应覆盖 Maix 正式部署或擅自启用下位机 K230。
+
+三、职责与主要模块
+
+相机 main.py：检测、跟踪、模式服务、图像资源管理及按当前协议输出观察/许可。scan_task 负责扫码；track_material 负责物料；ThreeRingDetector、RingAlignmentTracker、run_three_ring_mode 与 run_ring_mode 负责圆环；run_digit_mode 负责数字；run_stack_mode 负责堆叠。带 legacy 后缀的实现仍可能被兼容分支引用，删除前按调用关系核对。
+
+`Others/Maixcampro摄像头/comm/data_interface.py`：MaixUart 和 VisionDataInterface，负责串口命令、心跳、二维码可靠交接与发送接口。
+同目录 comm/protocol/message_types.py：模式、颜色和消息枚举；uart_protocol.py：字段打包、流解析、批处理上下文；crc16.py：相机 CRC。
+
+STM32 对端为 `User/Device/Camera/Maxicampro/Camera_revice.c` 和 Camera_revice.h，处理 UART7 DMA、解析、可靠请求和事件缓存。区域业务在 `User/Control/Mission/mission_area_qr.c`、mission_area_raw.c、mission_area_ring.c 及相关区域入口。下位机的导航、机械动作和最终授权由各自状态机持有，摄像头不自行推进整场比赛。
+
+相机输出位置误差/视觉速度不等于实测底盘速度。相机观察正确也不等于机构已完成；只有下位机依据当前模式、数据、会话和机械状态决定是否执行动作。
+
+四、参数入口和标定联动
+
+正式识别参数主要在相机根目录 main.py，按功能搜索这些配置名：
+
+UART_DEVICE、UART_BAUD：相机串口，与 Core/Src/usart.c 的 huart7 和引脚设置配套；上位机 USART1 参数是另一条链路。
+QR_CAMERA_*、QR_PROFILE_*、QR_DETECTOR_*、QR_DETECT_EVERY_N：USB 摄像头、格式协商、检测器与扫码节奏。
+LAB_PROFILES：TRACK/STACK 共用 LAB 主阈值；PROFILES：HSV 粗定位、回退或补充。
+RAW_MATERIAL_ROI_BOTTOM_Y_PX：原料有效图像下边界，用于排除车轮/底部背景；不能按世界坐标理解。
+MATERIAL_ALIGN_CENTER、PLACEMENT_ALIGN_CENTER：物料/放置标定中心；CAMERA_MM_PER_PIXEL_*：误差到 mm 的比例。
+MATERIAL_*、TRACK_*、MOTION_*、TARGET_*：轮廓/局部 ROI、时序、运动状态、丢帧、目标关联等。
+GRAB_ALIGN_*、GRAB_READY_*：原料抓取窗口、稳定确认与许可重复，不替代下位机完成判定。
+RAW_FOLLOW_*：相对固定 MATERIAL_ALIGN_CENTER 的跟随入口/出口回差窗、单次追随及不收敛预算；误差按 CAMERA_MM_PER_PIXEL_* 转换为 mm，不是地图位移。
+RAW_GRAB_*：短时离开夹取窗的预测与速度采样跨度，用于拦截明显正在离开的目标；不要求速度为零。
+RING3_*：三环候选、几何、身份确认、关联、稳定性、对中、比例和视觉修正；DIGIT_*、RING_DIGIT_*：数字确认与模板策略。
+STACK_*：堆叠专用稳定、滤波、中心关联及黑色/HSV 补充。
+
+通信预算还要核对 comm/data_interface.py 的 DEFAULT_PROTOCOL_CONFIG、内嵌回退实现及下位机 communication_config.h、mission_config.h 的匹配策略。协议固定值留在协议定义，不与普通调参混排；会话、索引、历史、锁存和等待起点属于运行状态。
+
+改相机高度、角度、焦距、分辨率、裁剪、缩放或横纵比例时，重新检查物料/放置中心、CAMERA_MM_PER_PIXEL_*、RING3_ALIGN_TARGET_*、RING3_MM_PER_PIXEL_*、ROI、误差符号和阈值所属分辨率。预览缩小不代表检测坐标改变；不能把检测图像素阈值直接当作原图阈值。
+
+世界锚点重定位属于上位机配置与下位机 mission_config.h，不能把圆环图像中心写成固定世界位置。物料中心、放置中心、圆环对中中心职责不同，某一模式重新标定时逐项核对，不能无依据地统一替换。
+
+五、颜色调参方法
+
+LAB_PROFILES 使用每通道 center/tol，实际范围为 center±tol 并裁剪到 OpenCV 8 位范围。OpenCV LAB 三通道为 0..255，a/b 的中性附近为 128；L 控制明暗，a 向大偏红/向小偏绿，b 向大偏黄/向小偏蓝。K230 find_blobs 常用 L 为 0..100、a/b 为有符号范围，不能直接复制到 Maix 的 OpenCV 表中。
+
+HSV 的 H 为 0..179，S/V 为 0..255；一段内各通道同时满足，同色多段取并集。红色跨 H 首尾，需要保留相应分段语义。LAB 的 draw 和 PROFILES 的 BGR 绘制颜色只改变预览，不改变检测。
+
+调参顺序：保持正式安装、距离、曝光与补光；曝光稳定后分别采亮面、阴影、反光和背景；再按实测分布移动 center 或调整单通道 tol。若仅需扩大一侧边界，重新计算中心和容差，避免另一侧也无意放宽。蓝/浅蓝、黑/暗彩色混淆优先看色度或饱和度证据，不同时放宽所有通道和形状约束。
+
+STACK 在普通 LAB 之外还有 STACK_BLACK_L_MAX、STACK_BLACK_CHROMA_TOL 暗中性色补充，低 LAB 命中时按 STACK_LAB_FALLBACK_MIN_PIXELS 等条件补入 HSV。因此仅收窄黑色 LAB 表不一定排除堆叠背景；TRACK 与 STACK 必须分别验证。
+
+相机根目录 test/ 中的工具：
+test_hsv_pick.py：HSV/LAB 读数与人工采样。
+calibrate_color_lab.py：汇总采样并输出 center/tol 建议及 color_calibration_lab.json；报告不会被正式 main.py 自动加载。
+test_material_center.py：独立 LAB 掩膜/顶面拟合中心预览，不发串口；用于区分颜色未命中与形状未通过，不覆盖完整跟踪和 STACK 补充分支。
+test_color_mask.py：颜色掩膜预览，运行前检查 COLOR_SPACE 与对应阈值表；其中 LAB/HSV 不保证始终与生产同步。
+test_color_circle.py：单色轮廓与拟合验证；test_camera_fps.py：采集性能。
+
+这些工具自带配置副本。测试前从生产配置同步需比较的参数，确认后再把选定结果写回 main.py；修改工具或保存采样 JSON 不会自动更新正式程序。阈值正确而仍无框时，检查 ROI、形态学、面积、轮廓/椭圆、中心关联、跟踪时序与目标颜色，避免继续扩大颜色范围掩盖后续拒绝原因。
+
+六、模式、批协议与有效性约束
+
+由 STM32 选择 IDLE、QR、TRACK、RING、DIGIT、STACK。检测循环持续 service 串口、心跳、ACK/重试、模式切换与退出；取帧失败或显示异常不能令命令服务永久停止。相机重新打开时清理旧历史/锚点，不跨设备重启复用视觉锁定。
+
+扫码 parse_task 支持正确分组的任务与完整连续十二位格式，规范化后校验颜色和位置；部分分隔符、错误长度、范围或非法字符不能静默修补。QR_RESULT 顺序是第一批颜色、第一批位置、第二批颜色、第二批位置。二维码在下位机请求授权后交接；结果进入 ACK/重发后锁存，等下位机切换模式，不能反复重开 USB 并换序号覆盖待确认结果。
+
+原料 BatchContext 维护 session、batch、colors、index 与状态。PICK_BATCH_START 重发应幂等；相同会话载荷不一致拒绝；旧目标、失败或取消会话不得重新授权。当前目标的颜色、有效观察和许可条件共同成立才发批次 GRAB_READY；不能用普通单目标帧绕过批次检查。
+
+RawFollowGuard 在新目标首帧处于入口窗时立即允许微调，两帧满足原夹取窗且短时预测未离窗时允许夹取，不以转盘停止状态为前提。出口/夹取判定同时使用当前未滤波中心，避免滤波拖尾继续追离。持续追随不收敛或单次预算到达后保持停车，只有新鲜图像证明目标离开再进入，或目标明显回近，才重新跟随；短遮挡和卡帧不能刷新预算。目标自己回到夹取窗仍可两帧授权，不强制先重新追随。该保护每个 session/index 独立，整批位移边界由下位机固定定位基准负责；等待当前颜色仍无总超时，不能因保护停车跳到下一颜色。预览 STATE 显示 FOLLOW、OUTSIDE、NO_PROGRESS、BUDGET 等原因。
+
+进入 WAIT_ARM 后维持当前请求/许可的可靠语义，收到匹配 PICK_ITEM_RESULT 后才推进目标。 下位机短暂等待定位/车轮反馈恢复时保持批会话与补光，不发送取消或切空闲；相同 PICK_BATCH_START 重试保持幂等，不重置目标索引。结果 ACK、相机目标切换与下位机机械完成分层处理；旧 index 的许可不能触发下一物料。仅“暂未看到目标”与“流已停止/相机离线”区别对待，按既有无效反馈与看门狗策略输出，不能保留旧运动指令。
+
+三环对中平移在 RING3_COARSE_START_MM 以外叠加 RING3_COARSE_TRANSLATION_KP 定义的大误差接近量，过渡连续且受 RING3_MAX_SPEED_MM_S 限速；窗口内仍使用 RING3_TRANSLATION_KP、原最小微调速度与原像素容差。该误差来自视觉 mm 换算，不是地图距离；不改变 R2 身份、三环稳定、角度和最终连续帧确认。调整后按实际安装、图像延迟及负载验证收敛和过冲。
+
+七、圆环身份、对中和堆叠
+
+完整三环通过几何/置信度约束后，以真实中间圆环为视觉锚点，联合修正位置及中心连线角度。缺少完整三环时，首次获取锚点需在真实候选中确认数字 2，并按 RING3_R2_ACQUIRE_CONFIRM_FRAMES 等配置累计一致观察；不能按离画面中心最近猜环号，也不能用外推端点伪造完整三环。
+
+首次身份未确认、当前圆心失效或帧过期时，不授权有效运动。确认后可按受限历史关联继续跟踪同一真实圆环；真实三环恢复并满足位置、角度和稳定条件后才发布完整对中。调试应同时观察身份、候选、阶段、有效性与当前帧，不能只看画面里有圆。
+
+分阶段圆环运动使用配对的 CHASSIS_SPEED 与 CHASSIS_POSITION；序号/标志/新鲜度与对端一致。RING3_MAX_SPEED_MM_S 与下位机 communication_config.h 的 CAMERA_REVICE_RING_MAX_LINEAR_MM_S 同步；只提高相机上限会导致对端拒绝速度并停车。移动状态缺少匹配速度时停车；最终对中帧按对端真实完成规则处理。不能用旧速度、新位置混合，也不能让入区航向保持抵消视觉要求的角度修正。
+
+第二批 STACK 以当前任务/批次的目标匹配、中心关联、稳定与离群门禁执行。不得为了更快确认而取消颜色、目标身份或新鲜度检查。数字与圆环只是视觉身份，区域搬运顺序和具体机械槽位由下位机业务决定。
+
+圆环调试工具包括 test_ring_three_detect.py、test_ring_detect.py、test_ring_target_calibration.py、test_ring_frame_capture.py；扫码工具为 test_qr_usb.py。运行前阅读其入口与是否需要板端环境，工具通过不表示正式状态机和完整部署已验证。
+
+八、协议修改与资源管理
+
+相机 UART 帧为 A5 5A，包含 version、type、uint8 长度、sequence、payload 与小端 CRC；CRC 覆盖 version 至 payload，使用相机协议实现的 CRC16/CCITT。上位机 USART1 的 AA55/CRC16 Modbus 是另一套格式，不能混用。
+
+改消息需同时检查：comm/protocol/message_types.py、uart_protocol.py、crc16.py、comm/data_interface.py；main.py 的内嵌回退及检测发送处；STM32 Camera_revice.c/.h 与实际使用它的区域流程。固定消息编号、版本、字节序、长度、单位、无效标志、序号、ACK 匹配与重试都属于合同。兼容变化明确版本，拒绝截断/超长/错误 CRC 与不支持的数据，不能只改一端字段名。
+
+CHASSIS_POSITION 在线数据按对端位置误差单位核对；部分历史 Python 参数名带 px，不能据函数名推断线格式。GRAB_READY 的图像误差、距离和位置帧的 mm 也不能混同。改像素换算或符号后，通过实际运动方向与帧解码核对。
+
+相机释放、异常恢复与程序退出尽量撤销有效输出并清理资源；显示降频仅影响预览，不能顺带降低控制消息服务到失效。圆环模式先用 RingVideoSession.preview_due 判断预览周期，再执行整帧标注和转换；未显示的帧继续正常检测、跟踪与通信，不因跳过绘图而跳过控制。旧帧应丢弃，缓存历史只作跟踪辅助，不能包装成新鲜测量授权机构。
+
+九、K230 独立工具与恢复边界
+
+qr_recognize.py、usb_qr_detect.py：板载/USB 扫码实验；color_read_lab_hsv.py、color_detect_lab_hsv.py、usb_lab_detect.py：取色和掩膜；feature_capture.py：特征采集；cylinder_detect.py、cylinder_presence_detect.py、cylinder_selflearn.py：圆柱识别/存在判断；net_vision_server.py：网络视觉；servo_control.py：独立舵机；official.py、test_camera_only.py：参考和采集实验。
+
+模型、特征库、输入尺寸、预处理、颜色空间、设备引脚与网络配置按所运行脚本确认。特征采集和识别的预处理必须一致，不能把 Maix 的标定或依赖直接填入 K230。测试脚本通常是板端应用，不是普通 CPython 自动化测试。
+
+H723 的 K230 接收源码在 `User/Device/Camera/K230/`，当前 CMake 与初始化/周期入口停用，地址/缓冲协议常量尚需确定。重新接入前核对构建、GPIO/EXTI、I2C 电气、数据交接及与 UART7 的控制权；本文件整理不改变当前启停状态，具体下位机入口查下位机准则。
+
+十、修改、部署与验收
+
+1. 明确问题位于采集、颜色、几何、身份、时序、协议还是下位机授权，先保存能复现问题的当前图像/帧/日志。
+2. 按模块修改，新增参数写用途、单位和所属分辨率。保持 UTF-8，避免重排已有大量代码或批量转换历史乱码。
+3. 在独立工具验证后，将选定参数同步正式 main.py；协议改动同步完整部署和单文件回退。只修改测试脚本不能算生产修复。
+4. 主机静态检查用解析源码或 compile 方式，避免执行板端顶层入口。相机根目录 test/test_batch_drive_policy.py 和 test/test_raw_follow_guard.py 可在主机执行，使用 AST 提取正式逻辑并覆盖跟随预算、回入窗、快速夹取与主协议/内嵌回退批次握手；其余 test_*.py 多为硬件程序，不能盲目在电脑上全部 discover。
+5. 圆环策略与 STM32 速度/位置配对、范围和超时门禁结合双端帧记录及板端联调验证；覆盖缺环、完整三环、失帧与最终停车。当前没有对应主控桌面夹具入口，不能把语法检查或原料逻辑用例通过当作已验证这些行为。
+6. 部署当前完整目录，或明确使用已同步回退协议的单文件运行；核对实际启动文件与版本，重启进程。不使用历史 dist 包代替当前源码。
+7. 板端依次检查图像、掩膜/中心、模式与心跳、扫码 ACK/锁存、原料批会话、缺环/完整三环、STACK、取消/失帧停车，再结合下位机单区域和完整路线联调。
+
+交付区分语法/主机检查、板端运行、部署、串口与实车验证。报告实际执行项及剩余项；模型、采样代表值和构建成功都不替代现场反光、遮挡、运动、载荷与机构干涉验证。长期说明集中在本目录三份准则，调参报告和原始日志单独保存，不继续生成重复 README、阈值快照和阶段说明。
+
+现有主机逻辑检查以 Others/Maixcampro摄像头/ 为工作目录，分别执行：
+  python -X utf8 -B -m unittest discover -s test -p 'test_batch_drive_policy.py' -v
+  python -X utf8 -B -m unittest discover -s test -p 'test_raw_follow_guard.py' -v
+仅运行这两个已确认可在电脑执行的逻辑用例；不对整个相机 test/ 或 K230 目录执行普通 unittest discover。
+
+VS Code 的 Python: Check Syntax 直接通过 Python 标准库 AST 解析 Others/ 中现有 Python 源码；Project: Run Checks 顺序执行主控 Debug 构建、Release 构建和该语法检查。命令维护在 .vscode/tasks.json，不需要另建检查脚本；解析不初始化引脚、串口、相机、显示或神经网络模型，也不写字节码缓存。它不包含板端运行和主控逻辑回归。
+
+板端 MaixPy、OpenCV、NumPy 和 CanMV/KPU 由各自设备固件/SDK 提供，不能在电脑安装桌面 pyserial 后认为板端运行环境已具备。RING_OCR_MODEL_PATH 与数字工具的 MODEL_PATH 是设备文件系统路径，保留设备路径语义；模型不随本工程分发时，按所用固件/模型来源单独准备并核对许可。电脑上的用户目录、类型提示缓存和临时远程路径不写入共享工程配置。
+
+校色报告、图像和帧记录是测量数据，保存到独立实验目录并记录设备、安装、模式、曝光与采样条件；工程不附带把一次 color.md 采样当作生产阈值的副本。长期准则不保存这些采样值，也不把调试工具的配置副本描述为正式 main.py 自动加载来源。

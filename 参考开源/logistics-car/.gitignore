@@ -1,0 +1,17 @@
+# H723 build output and CMake cache
+/build/
+
+# Python cache and local virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# F407 turntable Keil build output
+/Others/转盘/MDK-ARM/STM32F407_UART_CMD/
+/Others/转盘/MDK-ARM/Objects/
+/Others/转盘/MDK-ARM/Listings/
+
+# Keil per-user interface state
+*.uvguix.*

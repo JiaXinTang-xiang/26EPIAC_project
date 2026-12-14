@@ -1,0 +1,206 @@
+下位机开发与维护准则
+整理核对日期：2026-11-15
+
+一、用途与阅读原则
+
+本文件面向 STM32H723 主控的开发、调参和故障定位。路径均相对工程根目录。上位机和摄像头分别查阅同目录的《上位机开发与维护准则.txt》《摄像头开发与维护准则.txt》。本文说明模块职责、配置入口和维护方法；实际行为需结合当前构建清单、调用关系和设备验证确认。
+
+准则中不保存起点/动作点坐标、圆环世界坐标、升降脉冲、达妙姿态、舵机 PWM、速度和等待时间的当前数值，也不保存颜色阈值快照。需要查值时直接读取对应配置与实际下发数据。参数变化只维护源配置；模块职责、接口或使用步骤变化时再更新准则正文。用户新的明确需求优先于旧文档中的约定。
+
+二、先理解整车执行链
+
+系统分工：上位机生成路线并上传；下位机负责定位、导航、区域业务和机构动作；MaixCamPro 提供二维码、物料和圆环视觉信息。典型任务是扫码后依次完成两批原料、粗加工、暂存，最后返回终点。各批内部颜色/环序来自扫码任务，不能把某次扫码结果写成固定执行顺序。
+
+启动链：`Core/Src/main.c` 在 USER CODE 早期调用 HealthPlatform_EarlyInit 读取复位标志与保留记录，再完成 HAL、时钟、外设与 CAN 过滤设置，调用 App_Init，最后启动 FreeRTOS。业务初始化在 `User/Application/app_init.c`，任务在 `User/Application/Start_task.c`。
+
+App_Init 的现有顺序为：雷达、HWT101、BMI088 姿态、串口屏；命令状态、电机服务、USART1 接收；MaixCamPro 接收；定位与导航。电机服务先开反馈接收再发使能。UART7 接收只有一个启动入口。freertos_start 在启动调度器前初始化健康快照、创建 RX 完整消息队列和 TX 有界资源；StartTask 注册关键任务并通过 HealthMonitor_Start 创建 HealthTask，先创建复用的 DebugTask/TxService，再初始化路线运行时、创建 RxTask 和各周期任务。健康监控使用启动宽限等待首轮进度，创建结果必须检查。
+
+ControlTask 每轮顺序：
+HealthControl_BeginCycle → Emm_Transport_Process → Command_Control_Process → MotorService_Process → Emm_Transport_Position_Poll_Process → Localization_Update → MissionRoute_Runtime_Process → 外部启动键 → FieldNavigation_Process → HealthControl_EndCycle → 上报完整控制周期进度。各主要调用前标记执行位置；若期间锁存致命故障，返回后不再进入下一业务模块。
+
+MotorService 先推进 Command_Pro，机械空闲时再推进后台达妙目标。MissionRoute_Runtime 先处理起点准备，再推进区域和路线。扫码姿态由路线在同一扫码阶段首段导航时启动完整区域预备，不再另用运行层重复切换达妙目标。相机完整消息应用与恢复由区域公共周期入口持续服务；原始字节组帧由 RxTask 唯一消费。周期、优先级与栈从 runtime_config.h 读取；配置周期不能当作所有收发和控制实际耗时的保证。
+
+屏幕起点选择、地图 BASE、路线上传提交和 START 是不同事件。屏幕选择包含夹爪确认与 READY 状态，不等于已经重建定位基准。BASE 通过 Localization_Rebase_Pose 绑定当前位置及航向，需要有效反馈。路线提交后仍需满足启动条件；普通上传不会自动开始比赛。
+
+三、文件职责与修改入口
+
+1. `Core/`、`logistics-car.ioc`、`cmake/stm32cubemx/CMakeLists.txt`：芯片与外设生成配置。业务放 User；手工扩展尽量位于 USER CODE 区域，硬件设置与 .ioc 同步。Core/Src/usart.c 的 USER CODE 区域集中分发 UART DMA 接收事件和错误回调，只搬运字节或记录错误，协议解析、业务执行和接收恢复由对应模块在任务上下文处理。
+2. `User/Application/`：app_init.c 负责初始化编排；Start_task.c 负责任务创建与周期调度；rx_service.c/.h 负责单生产者/单消费者字节流、任务通知、分串口完整消息队列和接收统计；health_monitor.c/.h 负责任务进度与健康策略；health_control.c/.h 在控制任务采集业务快照、分发恢复和执行停机交接；health_platform.c/.h 集中适配复位记录与 IWDG；tx_service.c/.h 使用协议/日志独立缓冲、FreeRTOS 队列和任务通知，复用 DebugTask 统一 USART1 DMA 发送；监控任务不直接访问变化中的区域私有状态。执行机构协调在 `User/Control/Actuator/motor_service.c/.h`：统一初始化电机传输、底盘、机械臂和舵机，周期推进机械动作与空闲时的达妙后台目标；通过 MotorService 公共接口供初始化、任务和命令模块调用。
+3. `User/Control/Command/Command_control.c`：USART1 接收字节流、文本组帧、路线二进制分流、完整命令应用、回复和集中命令说明。ReceiveProcess 只在 RxTask 组帧；Process 在控制任务恢复接收并执行完整命令。完整命令格式、单位、范围、接口和实际动作只在此维护，准则不复制第二份命令总表。
+4. `User/Control/Command/Command_Pro.c`、`User/Control/Command/Command_Pro.h`：机械动作公开入口、唯一运行上下文、忙碌/结果、取消和分发。具体步骤由同目录 command_action_claw/place/pick/ring/transfer/combo.c 承担；共用等待和失败处理在 command_action_common.c；内部状态在 command_action_internal.h。
+5. `User/Control/Mission/mission_route.c`：航点推进、前瞻边界、区域预备与控制权交接；mission_route_runtime.c：起点准备、导航/动作回调、启动与首错；mission_route_field_navigation.c：路线到导航接口适配；mission_route_protocol.c/.h：事务、CRC、ACK 和 STATUS。
+6. `User/Control/Mission/mission_area_action_runner.c`、`User/Control/Mission/mission_area_action_runner.h`：区域生命周期、统一推进与诊断。mission_area_qr/raw/rough/storage.c 分别负责扫码、原料、粗加工和暂存；mission_area_ring.c 共用圆环流程，mission_area_common.c 共用视觉、安全与故障处理。mission_area_internal.h 为私有状态。
+7. `User/Control/Localization/`：四轮反馈与 HWT101 航向融合、基准重建、反馈健康。`User/Control/Navigation/`：地图导航、位置转向、速度修正、圆角及可选轨迹跟踪。Chassis、Arm、Steer 目录分别控制底盘、升降/伸缩、夹爪/转盘/照明。
+8. `User/Device/`：设备协议、收发、反馈与事件缓存。设备层不决定整场比赛次序。`User/Control/Mission/mission_parser.c` 与 mission_data.h 是共享二维码解析/数据定义，当前仍有调用。
+9. `User/CMakeLists.txt`：User 源文件的实际构建入口。新增 .c 和头文件目录必须同步。不要仅凭文件存在判断其已编译。
+10. `Others/转盘/` 是独立 STM32F407 转盘工程，入口为 MDK-ARM/STM32F407_UART_CMD.uvprojx，配套 Inc、Src、Drivers 与 STM32F407_UART_CMD.ioc 均位于该根目录；`Others/串口屏/物流小车.HMI` 是串口屏源工程。它们不属于 H723 CMake 目标，修改后需分别构建/下载并核对接口。转盘按 .uvprojx 的芯片包与 ARMCC5 配置准备 Keil 环境，原相对路径保持在同一工程内。
+11. `Others/上位机/` 保存桌面工具，`Others/Maixcampro摄像头/` 保存 MaixPy 正式程序及调试工具，`Others/K230摄像头/` 保存 CanMV 实验程序。检查直接使用 CMake、Python 标准库和各子工程中实际保留的入口，不依赖额外的根目录检查脚本或测试夹具；不为检查任务另建根目录脚本、测试或日志目录。
+12. 根目录 `README.md` 用于工程概览、目录、技术栈、使用入口和参数索引；详细维护要求集中在 `Others/文档/` 的三份准则，不在各模块另建重复 README。`build/Debug/`、`build/Release/` 是生成目录；实验日志、旧固件、采样快照和临时源码备份不混入源码目录。生成文件清理前核对所在目录，不能把 .HMI、.ioc、Keil 工程、RTE 配置或第三方预编译依赖当作普通缓存。
+
+四、User/Config 参数索引
+
+以下均在 `User/Config/` 下，文件本身是当前值的权威来源：
+
+runtime_config.h：业务任务周期、优先级、栈、接收预算与消息队列。
+health_config.h：健康任务周期/优先级/栈、启动宽限、任务告警/故障门槛、空闲接收探测、链路恢复间隔、日志限频与 IWDG 配置。
+tx_config.h：USART1 协议/日志独立容量、单条大小、并行半行生产者上限、DMA 完成通知余量和启动期同步预算。
+communication_config.h：USART1 接收、相机、电机与屏幕的通信预算、DMA/队列和恢复/轮询策略；硬件波特率同时核对 Core/Src/usart.c 与 .ioc。
+chassis_config.h：电机映射、方向、底盘几何、距离/速度输出标定和视觉移动。
+localization_config.h：里程计比例、更新周期、反馈有效性。
+navigation_config.h：导航增益、限速、到位、位置转向/微调、圆角、实体边界、横移、前瞻及可选 TEB 轨迹流。
+arm_config.h：升降/伸缩行程、速度、运动预算与确认配置。
+motor_config.h：达妙范围、软件斜坡、发送节奏。
+steer_config.h：夹爪、转盘和照明 PWM。
+action_config.h：各机械动作姿态、槽位映射、释放/稳定等待、连续搬运策略、圆环机械修正。
+mission_config.h：区域动作参数、扫码/原料/圆环/堆叠、视觉保护、握手、区域超时与视觉锚点重定位基准。
+debug_config.h：日志开关、限频与输出通道。
+FreeRTOSConfig.h：内核配置，区别于业务任务参数。
+
+新增可调值优先放现有分类头，保留单一来源，共用值使用别名或表映射。物理含义不同的值不因当前相等而强行合并。协议编号、CRC、寄存器和结构长度属于固定协议/驱动常量，留在相应实现。阶段、索引、会话、重试次数、截止 tick 属于运行状态，留在模块上下文。
+
+点位联动：正式动作点与通道锚点主要取自上位机 planner_config.py，名义地图取自 map_config.py；下位机 mission_config.h 的 MISSION_ROUGH_RING2_REBASE_*、MISSION_STORAGE_RING2_REBASE_* 需与对应上位机标定基准同步。改地图或底盘尺寸时还需核对 navigation_config.h 与 field_navigation.c 的固定实体边界。具体维护步骤见上位机准则，不在本文建立数值副本。
+
+五、状态机、控制权与完成条件
+
+新流程沿用“启动 → 周期推进 → 查询状态/结果 → 取消”。周期逻辑不使用 HAL_Delay、循环忙等等待机械或相机；每步发出动作后返回，后续周期检查条件。统一入口推进唯一上下文，上层通过公开接口访问，不能跨层包含区域/机械私有头或另建任务重复推进。
+
+路线、区域、机械分别拥有自身状态。APPROACH 可提前启动机械预备，但不代表底盘已经到达动作点；固定导航完成且停车条件满足后，通过现有 grant_chassis_control 回调交给区域视觉。独立 STOP 后、末端还有平移及无需平移的同坐标分支，都必须走清晰的到位/授权路径，避免路线等区域、区域等授权。
+
+区域 ACTIVE、HANDOFF_READY、DONE 是不同状态。HANDOFF_READY 允许按既有规则提前交接底盘，机构仍可能在后台收尾；路线必须持续监视后台失败，并在下个业务动作前等待共享执行器可用。粗加工是否允许与下一转向重叠，由 mission_route.c 和 MISSION_ROUGH_HANDOFF_MAX_OVERLAP_TURN_DEG 判断；不能把任意转向都当作可并行。
+
+原料末件释放可以让结果上报、相机结束与机械收尾并行；允许离开的条件继续由原料状态机判断。粗加工/暂存共用圆环流程已有各自交接分支，不能把某个旧阶段的收尾顺序推广给全部区域。末件按执行索引确定，不固定为某个环号；手动命令与自动末件专用入口也不能混为同一行为。
+
+true/OK 通常表示接受或下发成功。DM_Position_Ramp_Is_At_Target 只表示软件目标斜坡结束；升降/伸缩运动预算或稳定等待也不等于编码器确认到位。使用反馈确认接口后，才能按其真实条件描述反馈完成。释放完成、机械完成、相机结束、允许底盘离开分别检查。
+
+同一含义的动作复用现有表和执行器，例如 pp/gp 槽位表、粗加工/暂存圆环共用流程。新增差异用模式/参数表达。新增阶段写清入口、等待、超时、失败和取消。原有持续重试/无期限观察语义不能在整理中静默改变；视觉流看门狗与等待目标颜色是不同预算。
+
+tick 比较沿用回绕安全工具，耗时用无符号差值。Command_Pro_Time_Reached 还检查运动预算，不能当作纯时间函数。阶段、单目标、收尾预算分清起点，重试不应意外清空累计等待。
+
+自动搬运区分下一来源排队、末件行驶交接和独立 RT/RG：排队使用连续动作节拍，末件与独立动作保留各自的下降、闭爪、释放和安全回升等待，不能因为 direct_work_handoff 跳过这些步骤。源/目标下降与安全回升仍受升降运动预算约束，下降前仍等待伸缩。达妙斜坡、目标启动与稳定等待独立维护：源端排队或末件使用 TRANSFER_CONTINUOUS_DM_SETTLE_WAIT_MS；目标端排队或末件使用 TRANSFER_CONTINUOUS_TARGET_DM_SETTLE_WAIT_MS，独立动作使用 TRANSFER_TARGET_DM_SETTLE_WAIT_MS。TRANSFER LIFT 日志包含 tick，便于区分运动预算与软件等待。
+
+连续搬运仅在预置的来源类型、槽号匹配且对应安全高度条件满足时跳过重复 HOME；堆叠的零脉冲预置保留 HOME 步骤，未预置、来源不匹配和手动单件执行完整 HOME 流程。所有来源在夹取下降前均等待伸缩完成；目标姿态下发后仍可同周期开始达妙斜坡，后续稳定、升降及夹爪等待保留。原料组合抓取与独立 Claw,p 的下降高度共用 action_config.h 的 CLAW_P_CLAW_DOWN_POSITION，避免组合入口和手动入口维护两套下降高度；达妙姿态按其自身配置维护。
+
+达妙位置斜坡按两次实际发送之间经过的时间推进，速率仍由 COMMAND_CONTROL_DM_POSITION_STEP_RAD 与 COMMAND_CONTROL_DM_RAMP_INTERVAL_MS 共同定义。新目标只允许一步，长调度间隔受 COMMAND_CONTROL_DM_RAMP_MAX_ELAPSED_MS 限制；发送失败不更新软件位置及成功发送时间。同周期重复调用不重复累加步长，指令到达仍不代表机械反馈到位。
+
+六、导航、定位与视觉数据
+
+世界位置用 mm，地图 X 向右、Y 向上，航向以 +X 为零且逆时针为正；车体前/左方向、图像像素、脉冲、rad、deg、mrad/s 不可混用。N 的增量属于地图系，BASE 是重建基准，直接车体位移动作另有接口。
+
+当前定位依赖四轮编码器与 HWT101。四轮位置按各自真实反馈时间保存历史，并插值到最新公共采样时刻后计算麦轮位移；不外推未到达的轮位。旋转中的平移使用对应历史航向中值投影。LOCALIZATION_SYNC_HISTORY_SAMPLES 与 LOCALIZATION_YAW_HISTORY_SAMPLES 应覆盖轮询抖动和反馈预算；pose.update_tick 表示四轮公共时间，无新公共样本时不刷新，不能用重复零增量累计到位。轮位累计接口也使用四轮公共时间的位置增量，重定位重建同步基准。普通平移输出速度并修正航向，独立转向包含位置命令、等待、航向校验/微调；圆角与入口移动旋转有显式几何控制。不要沿用早期“导航全部只发速度”的说明。具体分支与默认开关读取 field_navigation.c 和 navigation_config.h。
+
+经过点、动作停车、横移、原地转向、圆角各自有完成条件。横移保留独立停车和新鲜定位稳定要求，不能被压缩、前瞻或连续通行逻辑删除；零速发送成功加定位保持不等于实测零速反馈。工作航向转向完成后才允许相应机械预备。
+
+扫码停靠在 mission_route_field_navigation.c 按动作类型应用 MISSION_QR_DOCK_ACCEPTANCE_MM 与 MISSION_QR_DOCK_YAW_TOLERANCE_DEG；已有宽容差路线也受约束，其他作业停车保留自身条件。扫码未精确到位时不启动相机动作。路线可在同一扫码阶段的中间航点期间预先启动达妙和升降，姿态稳定等待在导航期间推进；跨阶段、其他业务动作或前一区域后台交接未完成时，不占用其机械上下文。SCAN_QR 动作点导航确认完成后才调用 grant_chassis_control 授权请求扫码，不重新开始姿态等待。有效任务接收即交接导航，机械复位与模式切换在后台完成；下一业务仍等待清理结束，后台故障继续传播。适配器还为扫码目标显式设置 FieldNavigationRouteProfile_t.stop_profile，独立于 FIELD_NAV_ROUTE_PROFILE_ENABLE 启用既有起步斜坡和连续制动包络，避免接近时比例增益切换抬高速度。通过不同定位样本的世界坐标差分估速，以 FIELD_NAV_DOCK_VELOCITY_FILTER_MS 滤波、FIELD_NAV_DOCK_BRAKE_LOOKAHEAD_MS 前瞻与实测速度制动距离取较保守值，逐轴提前收油，预测后的接近速度由 FIELD_NAV_DOCK_POSITION_KP 单独调节，并向原容差带内部收敛，避免在容差边缘渐近慢爬；仍受共用制动包络和末段限速约束；尚未实际过点时不因预测而反向。停车仍向原目标和每轴容差收敛；已有样本窗口内还需满足 FIELD_NAV_DOCK_SETTLE_DELTA_MM 与 FIELD_NAV_DOCK_SETTLE_SPEED_MM_S，不另加固定等待。估速来自定位，并非独立轮速或绝对测距；按实车载荷和响应校准前瞻，坐标重置不应用于掩盖惯性过冲。新目标与取消清理该专用状态，其他区域与普通经过点沿原控制策略。
+
+连续圆角接近阶段依据实际位姿检查横偏和切线航向。横偏在 FIELD_NAV_CORNER_CORRECT_MAX_MM 内、切线航向正常且仍有纠偏制动距离时，沿规划覆盖的接近带移动修正；按横偏收敛时间、反馈年龄、制动预算和 FIELD_NAV_CORNER_CORRECT_RESERVE_MM 连续限制推进速度，恢复时只限制向上加速。超过移动纠偏带、航向异常或切点前仍未满足原横偏门槛时，撤掉前向推进，沿用 FIELD_NAV_CORNER_ALIGN_* 的停车纠偏、新鲜定位与稳定确认。移动纠偏带不改变圆弧入口误差门槛、车身保护和故障条件；上位机 MISSION_CORNER_APPROACH_CORRECT_MAX_MM 同步覆盖该带。
+
+固定实体检查包含原料转盘圆形外廓，FIELD_NAV_RAW_TURNTABLE_* 需与上位机地图和实体一致。圆角逐周期检查当前车身；普通正式路线平移额外检查本段内请求/观测速度的制动扫掠，保护触发记录 NAV KEEP OUT 并按现有故障路径停车。该保护依赖里程计和场地标定，不代表外部测距避障。
+
+右下角前进、东向转北向的原料入口圆角使用 FIELD_NAV_RAW_CORNER_PRESTEER_MS、FIELD_NAV_RAW_CORNER_PRESTEER_MAX_MM 与 FIELD_NAV_RAW_CORNER_PRESTEER_YAW_DEG 提前建立转向；其他圆角使用通用准备预算。平移接近线仍由规划几何决定，预转不是放宽航向和实体保护。上位机 MISSION_RAW_CORNER_PRESTEER_* 同步检查该段完整车身。两批原料区末段先在场内待靠点确认停车，再按工作航向横移到动作坐标；沿用新反馈稳定确认和已有侧向速度包络，不插入固定延时，不允许预备动作提前授予视觉底盘控制权。
+
+任务终止预算集中在 mission_config.h，包括区域姿态、单件机械动作、相机结果/空闲确认、模式握手及原料恢复。扩大这些上限不改变正常完成时间、机械稳定等待、通信重试节拍或定位/视觉新鲜度。正式路线适配器使用 MISSION_ROUTE_NAV_MIN_TIMEOUT_MS 为已上传的短预算航点提供最小终止预算；位置、航向与运动安全门槛保留。串口单次阻塞等待不能当作区域恢复预算一起扩大。升降确认接口的最终预算在 arm_config.h。
+
+先核对反馈方向、单位、新鲜度和真实运动，再调增益/速度。每次调整一类参数，比较误差、过冲、阶段耗时与载荷表现。实体/脱轨/定位/停车发送保护是故障边界；不能为了跑通路线而放宽它们来掩盖几何或执行误差。雷达有接收链不代表当前导航具有雷达实时避障。
+
+原料区在 grant_chassis_control 交接时建立整批固定定位基准；MISSION_RAW_TOWARD_LIMIT_MM、MISSION_RAW_AWAY_LIMIT_MM、MISSION_RAW_TANGENT_LIMIT_MM 分别约束地图 +X（外部转盘方向）、-X 和 Y 两侧。每个视觉实际步进通过 mission_raw_guard.h 检查下一位置、转角外廓及 MISSION_RAW_MOTION_RESERVE_MM；按最旧车轮反馈年龄增加在途余量。两批分别建基准，同一批三件、目标丢失及批请求重发均不得移动基准。拒绝越界步进时停车等待，仍可执行安全方向的微调。已越出保留边界或位姿包含非有限数时立即终止批次。定位或四轮反馈短暂无效/过期时，停止底盘并保留补光灯、相机模式、批会话和目标索引，在 MISSION_RAW_FEEDBACK_RECOVER_TIMEOUT_MS 内等待恢复；恢复后重新检查原批次几何边界，不重建已有锚点、不盲目回退。交接瞬间尚无有效反馈时，先停车等待，再用首个有效交接位姿建立本批唯一锚点。持续失效超出恢复预算或停车发送失败仍终止；新鲜度门槛不因扩大终止预算而放宽。
+
+原料许可进入 RAW_START_GRAB 后先检查停车发送成功，再按 MISSION_RAW_STOP_* 等待新定位增量与四轮停车后新编码器反馈稳定，禁止以重复缓存的零增量代替确认。短时确认不等待转盘完全静止；WAIT_ARM 期间短暂缺定位/轮反馈或相机位置心跳时保留锁存许可、保持停车；反馈恢复后重新累计新定位和四轮停车后反馈的稳定窗口，不能沿用中断前的零增量。持续故障及扩大的停车预算到期仍显式结束批次。相机位置流缺失按 MISSION_RAW_STREAM_RETRY_INTERVAL_MS 周期重发相同批请求，不重置目标或锚点，最终终止预算与停止旧误差运动的短时新鲜度阈值分开维护。速度命令及同步触发需向上传递 Emm_Transport_Send 的失败，公共故障处理同时保留机械/底盘停车发送失败。识别距离的占位零值不是防撞测距。
+
+相机数据必须满足当前模式、session、index、颜色、序号配对和新鲜度。旧会话、旧目标或过期结果不能授权新动作；可靠重试保留原请求身份，不能通过重建会话或清缓存绕过等待。诊断使用只读 Get 接口，有消费语义的事件只由所属控制流程读取。
+
+正式路线横移按定位差分速度预测收油，FIELD_NAV_ROUTE_LATERAL_POSITION_KP 控制预测残余位置的收敛，FIELD_NAV_ROUTE_LATERAL_LOOKAHEAD_MS 覆盖惯性；同时保留侧移限速、制动包络、每轴到位容差、新定位残余运动与稳定窗口。与前向纠偏、二维码专用停车分开，不能通过放宽容差缩短时间。
+
+七、通信、故障与诊断
+
+USART1 负责上位机路线和文本；UART7 对接 MaixCamPro；UART8/9 对接 EMM；USART10 对接屏幕；FDCAN3 对接达妙，FDCAN1 接雷达。引脚、波特率与电机地址读取当前外设/设备配置。HAL UART DMA 回调只搬运新增字节、保存接收时间戳或记录错误，再调用 RxService_NotifyFromISR 唤醒 RxTask。USART1、UART7、UART8/9 原始环形缓冲只由 RxTask 消费；独立组帧状态不能与控制任务共用可写载荷。各 ReceiveProcess 不执行命令、发送 ACK、打印日志、恢复 HAL 或写业务缓存，完整消息经各串口独立 FreeRTOS 队列交给控制任务。
+
+RxTask 空闲时 xTaskNotifyWait 等待 portMAX_DELAY，等待前不清除未消费通知，启动时先处理已积累数据。通知可以合并，不能把通知次数当成字节数或帧数。每轮字节预算、持续积压让出时间、消息队列深度与每控制周期应用预算查 runtime_config.h；同一 tick 内连续立即唤醒达到 RX_TASK_MAX_ACTIVE_PASSES 也会短暂阻塞，防止通知风暴挤占控制；只 taskYIELD 不能保证较低优先级控制任务运行。完整消息队列满时非阻塞丢帧并计数；原始字节环形缓冲溢出后丢弃不连续内容并重置组帧，不能拼接缺字节的旧帧。RxService_GetStats 提供帧数、丢帧数、队列峰值与最大组帧延迟。
+
+ControlTask 仍拥有命令执行、路线上传事务、反馈缓存、轮询匹配、相机模式/批次和机械导航状态。保留 DMA 回调时间戳，不在完整消息出队时重新盖上当前时间；相机普通原料观测沿用 MISSION_RAW_POSITION_STOP_TIMEOUT_MS，圆环运动仍使用专用新鲜度门禁。切换模式或目标通过接收代次丢弃旧观测，ACK 继续按命令与序号匹配。UART 错误中断仅置位；原 Process 周期入口负责限频重启 RX DMA 并通知组帧任务，即使没有后续接收中断也能重试。
+
+使用 FreeRTOS FromISR API 的 UART/DMA 中断抢占优先级必须满足 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY；NVIC 数值越小优先级越高，与任务优先级方向相反。SVC/PendSV 由 FreeRTOS 移植层提供，.ioc 关闭对应空函数生成；用户重新生成代码后核对，避免重复定义或空处理覆盖调度。App_Init 阶段的缓冲重置保存/恢复 PRIMASK，不在外设初始化阶段进入 FreeRTOS 临界区。DMA 数据位于 RAM_D1 的 .dma_buffer，CPU 时间戳/代次位于 .rx_buffer；新增缓冲时同步核对链接布局与 RAM/堆余量。
+
+任务健康以完成处理循环的进度为依据：ControlTask 完成整轮、RxTask 完成预算内检查、ImuTask 完成更新调用才上报。IMU 单次采样失败不等于任务卡死。HealthTask 高于业务任务，只做短时检查和通知，不使用打印或阻塞设备发送；TX 服务故障不作为 IWDG 喂狗前提。RxTask 空闲保持无限等待，HEALTH_RX_PROBE_PERIOD_MS 周期通知验证其能够唤醒；不能用没有串口数据、没有识别目标或区域 phase 长时间不变判断死锁。正常等待不会触发新的全局业务终止预算。任务超过 HEALTH_*_WARN_MS 只告警，持续超过 HEALTH_*_FAULT_MS 才锁存软件故障；启动使用 HEALTH_STARTUP_GRACE_MS。
+
+健康监控只对当前期望回包的链路按 HEALTH_LINK_STALE_MS 请求恢复，并按 HEALTH_LINK_RETRY_MS 限频。UART8 正常持续轮询；相机依据等待原因启用检查，空闲 USART1 和无需主动回包的 UART9 不因沉默请求恢复。传输完整帧只表示组帧活动，不替代电机字段/反馈新鲜度、相机会话及目标有效性门禁。恢复请求只设置驱动 RX 恢复标志，实际 HAL 操作仍在原控制任务周期入口；不重建批次、不切模式、不推进索引、不抹除已应用缓存或刷新原接收时间。不要把 UART 恢复成功当作设备已经重新回包。
+
+致命软件故障锁存后停止喂狗；控制任务如能继续执行，先尽力发送底盘零速，再取消路线/轨迹/导航/机械并关闭补光，不再推进业务。无法返回的控制调用由硬件看门狗兜底；外部驱动是否真正停下仍需独立失联停车和实物确认。设备短时断流或无目标本身不停止喂狗，原区域/导航故障仍走已有安全清理。不要自动删除重建业务任务、重放机械动作或在复位后续跑。
+
+IWDG 由 HealthTask 软件启动，开关与时间参数查 HEALTH_IWDG_*；从最后一次喂狗到复位的时间还叠加任务停滞判定预算，实际受 LSI 误差影响。首次冷启动进入健康任务前尚未覆盖。当前工程没有 HAL IWDG 驱动，CMSIS 寄存器适配只放 health_platform.c；不改选项字节、不依赖 CubeMX 生成 MX_IWDG_Init。启动后本次上电无法软件关闭；调试暂停冻结计数。
+
+STM32H723XG_FLASH.ld 的 .health_retained 使用 RAM_D3 的 NOLOAD 段，必须位于 startup 的 BSS 清零范围之外。早期冷启动先判断 POR/BOR，避免读取尚未初始化的 SRAM4，再按整字写入建立记录区；暖复位验证版本、校验和与最后提交标记。它只尝试保留供电下的软件/看门狗复位现场，不保证断电保存，不写 Flash。运行中分别保留首次业务故障和首次致命故障；致命原因优先供下次启动报告，业务上下文为最近发布快照。异常处理不分配内存、不调用 RTOS、不打印，栈损坏后的记录属于尽力处理。
+
+USART1 的 HEALTH? 是控制任务只读命令，机械忙碌时允许，致命停机或控制任务已经卡住时不能保证回复。每次查询重新输出 HEALTH BOOT，再输出 STATUS、CONTEXT、TASK、LINK；启动时未打开串口也能稍后查询。普通 HEALTH 事件限频且只保留最新事件，不能当作完整故障历史。编号见 health_monitor.h；详细使用方法见 README 的任务健康章节。重新生成工程时保留 main/异常的 USER CODE 接入、FreeRTOS 断言/栈钩子、健康模块 CMake 登记与保留段，核对 SVC/PendSV 所有权和 RAM/堆余量。
+
+USART1 发送统一由 tx_service.c/.h 管理，复用原空 DebugTask（通知驱动），优先级/栈查 runtime_config.h。ControlTask 保留业务执行归属；TxService 只传输，不解析命令、不修改路线或机械。其他 UART 发送策略不随此服务改变。
+
+协议完整帧、文本 OK/ERR、POSE 和 HEALTH/TX 查询均复制提交；协议与普通日志拥有独立容量，不借用对方资源。每次选择下一消息时优先协议，同类 FIFO；已启动的消息连续发完，二进制帧不插日志。多行只读查询先预留协议槽，数据与末尾 OK/ERR 整批提交，构造超限仅输出 ERR。回复拥塞不跳过既有取消/停车等业务命令，也不回滚已执行业务；无法提交回复时计数且不伪造成功。
+
+printf/puts/putchar 使用链接 --wrap 接入，避免共享 stdout 缓冲把不同任务的日志先拼到一起；_write 兼容入口按调用任务聚合 LF 完整行，一次写入可含多行，同一行也可跨多次调用。半行不发送；超长丢弃到 LF；日志队列满非阻塞丢弃整行并计数。聚合任务数和容量查 tx_config.h；新增长期半行生产者需核对预算。当前 newlib 未启用每任务 _reent，printf 包装与回复格式化用立即失败锁避免并发进入，不等待其他生产者；发生竞争时拒绝并计数。普通格式化仍在调用方，异步化减少线速等待，不消除格式化开销。debug_config.h 的 USB CDC 输出选择保留。
+
+TxService_SubmitProtocol 的结果明确区分 ACCEPTED、INVALID、TOO_LONG、FULL、UNAVAILABLE；兼容路线 bool true 仅表示完整帧已复制入队，绝不代表 UART 完成或对端确认。printf/_write 因拥塞/超限丢弃返回 -1；保存在半行缓存时返回已接收长度，不承诺最终发送。UART TC 完成与启动失败、DMA 错误、超时分别统计；消息编号只记录最近协议完成/失败，不是完整结果历史。对端确认仍按原 ACK/CRC/事务判断；发送任务不重放业务命令或自动重发可能已部分发出的帧。
+
+DebugTask 无消息时等待通知，启动 DMA 后按消息线速加余量等待完成/错误事件；DATA 与完成通知可合并，事件状态独立保存，等待入口不清未消费通知。正常发送不忙等，ISR 不打印、不解析、不等待。失败在任务上下文只停止 TX；停止失败进入离线并保留 DMA 暂存，拒绝新提交，不退回同步发送。TX 未停稳前不复用缓冲，超时后清 DMA 标志/迟到事件，下一消息不继承旧完成状态。
+
+USART1 使用 DMA1 Stream5 TX 和 Stream4 RX，UART/DMA 优先级需满足 FreeRTOS FromISR 限制。当前 HAL 通用 UART_DMAError 会结束双向传输，因此 USART1_DmaPrepareIRQ 在 HAL_DMA_IRQHandler 之前安装方向专用错误回调：TX 错误只通知 TxService，RX 错误仍请求原 ControlTask 局部接收恢复；不修改其他 UART 的回调。CubeMX 重新生成后必须恢复 Stream4/5 的适配分发，否则方向隔离失效。RX 恢复继续只 AbortReceive，不清上传事务、不截断 TX；通用 UART 接收线错沿原 RX 回调。
+
+TX CPU 池/日志聚合放 RAM_D1 的 .tx_buffer（NOLOAD），DMA 仅引用 .dma_buffer 内独占且按 32 byte 对齐的暂存，不直接使用调用者栈、DTCM 或 RTOS 队列存储。当前 Cache 未启用；若启用 D-Cache，发送前 clean 对齐缓冲；不能无意修改全局 Cache 策略。NOLOAD 池的长度/所有权显式初始化，不能依赖暖复位清零；HAL/RX/TX 共享寄存器及 ErrorCode 的变化不可当作另一方向故障依据。
+
+USART1 外设就绪后、调度器启动和 TxService_Init 之前允许明确受限的同步启动日志，参数查 tx_config.h；不从 ISR、关中断或调度器暂停上下文阻塞输出。Init 一旦开始永久关闭同步回退，分配失败也快速拒绝后续输出。HealthTask、异常/断言/栈钩子、SRAM4 和 IWDG 不依赖发送服务、不等待 flush；致命路径日志只作尽力提交，不能作为故障记录的前置条件。
+
+TX? 为机械忙时也允许的只读命令，输出 [TX] 统计并回复 OK；TxService_GetStats 同样只读，不清故障、不打印，发送服务内部错误不能用 printf 递归报告。统计包含协议/日志峰值、日志记录/字节丢弃、超长/上下文拒绝、协议提交失败、完成数、发送失败、启动失败/错误/超时/恢复失败、分类型最大排队时间、启动期结果和最近消息编号。严重 TX 离线时用调试器读取快照，不能要求损坏串口自行证明恢复。统计为运行期累计，不另加入 SRAM4 记录。
+
+USART1 首次接收失败、错误回调或 RX 意外停止由 Command_Control_Process 限频恢复。恢复丢弃受损软件队列与未完成文本/二进制帧，保留上传事务、已提交路线及轨迹运行状态。恢复成功不等于受损上传已补齐；重新下发整条路线并等待匹配的 COMMIT 成功 ACK。电脑打开 COM 口也不等于控制板已回复。
+
+上位机路线帧与相机帧是两套协议。改帧时同步字段、长度、字节序、CRC 范围、版本、动作码/标志和两端测试，不能直接发送含填充的 C 结构体。当前路线/JSON 兼容关系见上位机准则，详细编码以 mission_route_protocol.c/.h 与 Python 编解码模块为准。
+
+故障先记录现场，再通过公共入口取消机械、冻结后台斜坡、退出视觉和停车。停止发送失败传播 STOP_FAILED；清空本地状态或 CANCEL ACK 都不能证明全部硬件确认停住。End 是普通归位动作，不能当作急停。手动调试前先停止自动路线、导航和占用机构的动作。
+
+诊断定位顺序：路线/航点 → 区域/批次 → phase/wait_reason/耗时 → session/index/颜色/环号 → 机械忙碌/结果 → 首次故障。区域首次故障保存清理前现场，只在 MissionAreaAction_Init 清除；普通取消、重新上传和启动不清除。路线首错有独立的清除策略，以 runtime 实现为准。
+
+当前 STATUS 保留旧前缀并追加独立版本的区域诊断。线格式入口：mission_route_protocol.c 的 RouteProtocol_SendStatus，固定版本/长度在 mission_route_protocol.h；区域字段和枚举在 mission_area_action_runner.h；上位机解码在 status_diagnostics.py。公开阶段/状态编号不随意重排或复用。查询不能清事件、重发请求或启动动作。未知或截断扩展按版本/长度拒绝解码。
+
+日志优先记录转换、保护触发和首错，沿用 debug_config.h 限频。 原料 RAW GUARD 事件区分 feedback_wait、feedback_resumed、feedback_timeout、unsafe_pose，并记录失效类型、位姿年龄/有效性、四轮反馈年龄、整批相对位移和等待时长；RAW TIMEOUT 区分机械、停车、位置流和协议确认。旧的 pose invalid/outside 文本只能定位到合并检查，不能单凭该行判定实际越界或哪路反馈超时。分析保留 reason、phase、pose、rate、误差、stop_ok 及相关目标序号；速度命令不能当作实测速度，某一阶段失败码也不能独立证明硬件根因。
+
+八、保留模块和清理边界
+
+K230 源码与配套脚本保留，当前未接入主控默认执行链；BMI088 保留初始化和独立姿态任务；雷达保留初始化和接收。工程整理不改变这些启停状态。K230 恢复前需先补齐并确认 K230_I2C_SLAVE_ADDRESS、K230_I2C_RX_BUFFER_SIZE 的协议定义，再核对 CMake、初始化、周期入口、GPIO/EXTI、电气与时序；只取消构建注释不能代表功能可用。
+
+旧 Auto 与旧 mission_manager 已退出当前工程，新增业务沿用现有路线体系；共享二维码解析继续保留。删除其他模块前检索调用、构建、条件编译、初始化、中断和工具依赖。Drivers、Middlewares、FreeRTOS 的许可证和上游说明按依赖资产保留。
+
+九、修改与验证步骤
+
+1. 描述触发、输入、预期动作、完成、超时、失败和取消，区分参数调整与行为/协议变更。
+2. 按职责确定模块与公开接口，新增可调值先进入配置头；状态与协议常量留所属位置。
+3. 实现异步推进并接入现有调度；新 .c 同步实际 CMake 或 Keil 构建清单，新增头文件目录同步 include 路径。
+4. 中文注释说明用途、单位、范围和关键门禁；配置按中文标题分组，同组值列/尾注分别对齐。新 C 代码花括号另起行，沿用既有缩进；UTF-8 保存并保留原换行。
+5. 同步命令总表、两端协议、诊断映射及本文件受影响部分。准则只写配置名和维护方法，不追加点位或调参值快照。
+6. 从最小相关行为验证到区域/路线接续，再做构建与受影响回归。纯文档/注释整理检查内容、路径、编码和变更范围即可。
+
+开发环境与构建入口：
+ARM GNU 工具链提供 arm-none-eabi-gcc/objcopy，CMake 至少为根 CMakeLists.txt 指定版本，生成器使用 Ninja；工具命令从 PATH 查找。Python 语法检查使用电脑上的 Python 3，仅需标准库；桌面工具和板端运行环境分别见对应准则。
+
+在工程根目录执行：
+  cmake --preset Debug
+  cmake --build --preset Debug
+Release 使用同名 Release 预设。产物集中到 build/Debug 或 build/Release，包含 logistics-car.elf、.hex、.bin、.map 与 compile_commands.json；HEX/BIN 由当前 ELF 自动生成。迁移工程位置后重新配置缓存；不手工复制旧构建目录或历史 HEX 作为当前程序。
+
+.vscode/tasks.json 提供配置、构建、项目检查和显式 DAPLink 烧录任务，工具使用 PATH，不保存个人安装路径。Project: Run Checks 顺序执行 Debug 构建、Release 构建和 Python: Check Syntax；每个构建任务先配置对应预设。Python 任务通过内联 AST 解析检查 Others/ 下现有 Python 源码，不导入或执行相机、串口和 GUI 入口，也不写入字节码缓存或检查报告。命令直接维护在 tasks.json，不依赖工程外脚本。烧录任务需要可用的 OpenOCD 及其 scripts，核对探针、芯片与连接后单独触发；构建和检查不执行烧录。个人解释器、SDK 类型提示与调试器路径放本机编辑器配置。不要使用桌面 GCC 单文件构建任务编译 STM32 源文件。
+
+无编辑器时，直接执行上面的 Debug/Release CMake 命令；上位机和摄像头的定向检查按各自准则，在实际保留的子工程目录运行。当前工程未提供主控硬件替身的桌面自动回归入口，不能沿用已移除夹具的命令或声称完成对应验证。
+
+USART1 TX 定向验证应覆盖日志洪峰时完整协议帧/CRC、分块/多任务/超长日志、日志满与协议资源隔离、协议满显式失败、临时栈缓冲提交后覆盖、查询整体提交、DMA 完成先于等待、错误/启动失败/超时/迟到通知、停止失败离线、启动期/初始化失败/暂停上下文，以及 TX 活跃时执行现有 RX 恢复。夹具和临时报告放工程外，不新增根目录 tests/tools。Debug/Release 构建后核对 RAM_D1 段、Flash/RAM 增量及任务/堆余量。主机替身仅验证调度策略与状态边界；上板仍需同负载前后测量控制周期、超周期次数和协议排队，不能以理论线速宣称控制收益。
+
+任务健康联调应覆盖空闲阻塞与长时间无目标不误判、UART 静默故障/失败重试、相机批次与缓存时间保持、受控任务失去进度/CPU 异常后的锁存与复位、SRAM 暖复位记录、冷启动拒绝旧记录及复位不自动续跑。主机替身不代表完成板端看门狗、保持供电或外部电机停机验收。
+
+固件行为验证仍应覆盖：四轮错峰反馈与定位失效、重定位、扫码到点授权与后台收尾、导航停车/横移/圆角接续、原料追随边界与重试、机械搬运等待和取消、圆环速度/位置配对及超时。根据实际改动选择受控单点、区域和完整路线联调，检查拒绝、断连、超时与停车结果。
+
+构建和语法检查不能确认串口电气、真实摩擦/载荷、相机曝光、整车制动或实际干涉。修改后记录实际命令与结果；历史通过数量、FLASH 占用和模型结论不作为当前实车验收结论。
+
+十、本地整理与开源准备
+
+保持源码、配置、文档与生成目录职责清晰；子工程中保留的调试、标定和验证工具按所属平台维护，不在根目录恢复独立脚本或测试目录。编辑器按根 .editorconfig 的 UTF-8 与缩进规则处理新修改，既有生成代码和第三方代码不做无关的整库格式化。新增 User 源文件必须登记构建清单；修改验证入口时同步任务和准则，只记录当前存在并实际执行的检查。
+
+主控 Drivers/CMSIS、STM32H7 HAL、USB 库保留各自 LICENSE.txt；FreeRTOS/LICENSE.txt 从现有 MIT 源码许可头提取。转盘的 CMSIS 与 F4 设备/HAL 同样保留对应许可全文和原文件版权头。第三方目录内的上游 README、readme 与许可说明不按项目冗余文档删除。预编译的 CMSIS 库属于随附依赖资产，不以扩展名批量删除。
+
+本工程自有代码尚未选定统一开源许可证；三份准则不替作者授予新的许可。公开发布前由权利人明确自有代码许可，并核对外部设备 SDK、相机模型、示例代码和 HMI 素材的来源与再分发条件；第三方原许可证独立保留。此处只记录当前整理边界，不把本地构建成功描述为已经完成发布。

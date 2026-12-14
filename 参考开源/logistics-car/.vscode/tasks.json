@@ -1,0 +1,122 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "CMake: Configure Debug",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "--preset",
+                "Debug"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "CMake: Build Debug",
+            "dependsOn": "CMake: Configure Debug",
+            "dependsOrder": "sequence",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "--build",
+                "--preset",
+                "Debug"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        },
+        {
+            "label": "CMake: Configure Release",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "--preset",
+                "Release"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "CMake: Build Release",
+            "dependsOn": "CMake: Configure Release",
+            "dependsOrder": "sequence",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "--build",
+                "--preset",
+                "Release"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ]
+        },
+        {
+            "label": "Project: Run Checks",
+            "dependsOn": [
+                "CMake: Build Debug",
+                "CMake: Build Release",
+                "Python: Check Syntax"
+            ],
+            "dependsOrder": "sequence",
+            "problemMatcher": [],
+            "group": "test"
+        },
+        {
+            "label": "Python: Check Syntax",
+            "type": "process",
+            "command": "python",
+            "args": [
+                "-X",
+                "utf8",
+                "-B",
+                "-c",
+                "import ast; from pathlib import Path; paths = sorted(Path('Others').rglob('*.py')); [ast.parse(path.read_text(encoding='utf-8-sig'), filename=str(path)) for path in paths]; print(f'Python syntax OK: {len(paths)} files')"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "group": "test"
+        },
+        {
+            "label": "DAPLink: Flash",
+            "dependsOn": "CMake: Build Debug",
+            "dependsOrder": "sequence",
+            "type": "process",
+            "command": "openocd",
+            "args": [
+                "-f",
+                "interface/cmsis-dap.cfg",
+                "-c",
+                "transport select swd",
+                "-f",
+                "target/stm32h7x.cfg",
+                "-c",
+                "adapter speed 1000",
+                "-c",
+                "program build/Debug/logistics-car.elf verify reset exit"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        }
+    ]
+}

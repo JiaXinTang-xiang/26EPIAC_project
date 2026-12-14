@@ -1,0 +1,12 @@
+{
+    "cmake.useCMakePresets": "always",
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/Debug/compile_commands.json",
+    "files.encoding": "utf8",
+    "files.exclude": {
+        "**/__pycache__": true
+    },
+    "search.exclude": {
+        "build/**": true,
+        "**/__pycache__/**": true
+    }
+}

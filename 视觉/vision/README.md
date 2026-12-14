@@ -1,152 +1,77 @@
-# 三模式视觉首版
+# 视觉运行与联调
 
-识别和窗口显示，可选启用115200串口，不控制底盘或机械臂。
-终端仅用中文提示启动、模式切换和必要错误，不持续输出识别结果或 JSON。
+| 要查什么 | 文档 |
+| --- | --- |
+| 扫码、两批抓放、板间交接和返程 | [整车全流程方案](../整车全流程方案_讨论稿.md) |
+| 实际模型类别、拍摄标注、相机参数和工作位标定 | [模型、采样与相机标定](../camera_calibration/README.md) |
+| 串口字段、CRC、固定 HEX 向量 | [视觉通信协议](通信协议.md) |
 
 ## 启动
 
-复用现有 `/home/jiaxintang/yolo-project/.venv`，无需重新建环境或重新安装依赖：
+在仓库根目录运行 Python 模块。目录重构后，旧 `run.sh` 直接执行 `main.py` 会找不到 `视觉` 包。
 
 ```bash
 cd /home/jiaxintang/桌面/26EPIAC_project
-bash vision/run.sh
+vision_python=/home/jiaxintang/yolo-project/.venv/bin/python
+"$vision_python" -m 视觉.vision.main
 ```
 
-点击图像窗口使其取得键盘焦点：
+默认待机，点击窗口后按键。重复选择同一模式会重新观察。识别数据显示在窗口，终端只提示启动、模式切换、连接和必要错误。
 
-| 按键 | 功能 |
-| --- | --- |
-| `1` | HJ 相机读取二维码；显示完整任务码和四组解析结果 |
-| `2` | Generic 相机，物料颜色模型，识别所有可见物料 |
-| `3` | Generic 相机，编号靶模型，识别所有可见 1/2/3 号靶 |
-| `Esc` | 退出并释放相机；关闭窗口或终端 Ctrl+C 也可退出 |
+| 按键 | 功能 | 当前默认配置加载 |
+| --- | --- | --- |
+| `1` | HJ 相机解码并显示完整四组任务码 | OpenCV 二维码解码 |
+| `2` | Generic 物料识别 | `视觉/best_color.pt`，红、紫、浅蓝 |
+| `3` | Generic 空靶识别入口 | `视觉/best_object.pt`，当前文件实际为五色物料，编号靶需指定有效的独立权重 |
+| `Esc` | 退出并释放设备 | 也可关闭窗口或 Ctrl+C |
 
-启动先等待按键；重复按当前模式键也会清空历史，重新观察。只有这些模式，
-没有选颜色、槽位分配、取回、码垛或动作成功判断。
-
-默认两台相机分别按本机标定参数去畸变，再识别和显示；窗口标记 `UNDISTORTED`。
-要对照旧原图，重启时使用 `bash vision/run.sh --raw`，窗口标记 `RAW`，不增加模式切换按键。
-
-## 串口（可选）
-
-只检查USB串口收发时，短接适配器自己的TXD与RXD，运行独立测试，不启动相机：
+权重文件可独立运行，完整的三模式测试需核对 `models.material` 与 `models.ring` 各自指向正确权重。未知颜色或靶号会以 `TEST/UNKNOWN` 显示，在串口上为 0。新权重的类别与映射见 [模型和类别](../camera_calibration/README.md#模型和类别)。
 
 ```bash
-/home/jiaxintang/yolo-project/.venv/bin/python vision/serial_loopback.py /dev/ttyACM0
+# 使用自备配置，模型和标定路径相对于该配置文件
+"$vision_python" -m 视觉.vision.main --config /实际路径/config.json
+# 原图对照，窗口显示 RAW
+"$vision_python" -m 视觉.vision.main --raw
+# 有界诊断，退出条件为时长或帧数先达到
+"$vision_python" -m 视觉.vision.main --headless --mode material --duration 15 --max-frames 30
 ```
 
-端口换成实际设备路径。测试固定115200/8N1，发送3组有限数据，逐字节比对并校验CRC，
-结束后自动释放端口。它只验证适配器回环，不要求STM32，也不切换识别模式。
-需要看原始字节时加 `--hex`；默认仅显示结果，失败时显示本次收发内容便于对照。
-协议及独立回环只依赖标准库/pyserial，不加载OpenCV或YOLO。
+两路相机按 by-id 绑定，配置 640×480、30 FPS，各自采集并保存最新帧。当前模式才运行对应识别，首次用到模型时加载，之后缓存。默认两路各用自己的参数去畸变，界面标记 `UNDISTORTED`。更换机器时在 Jetson 的 Python 环境核对 PyTorch/CUDA、OpenCV、Ultralytics 和 pyserial，重新核对设备路径、成像模式及实际帧率。
 
-帧格式和串口工具可复制HEX帧见 [上下位机通信协议v0.2](通信协议_v0.2.md)，
-默认矫正图像素的变化见 [v0.3坐标约定](通信协议_v0.3_矫正坐标.md)。
-沿用UART_YC的A5/A6、LEN、CMD、CRC16和5A帧尾，但业务字段已更新，不兼容旧v0.1结构体。
+## 串口联调
+
+**适配器自环。** 短接适配器自己的 TXD 和 RXD，端口替换成实际设备。此程序只测试串口和 CRC，历史实测在 `/dev/ttyACM0` 上三组数据均通过。结束后拔掉短接线再接对端。
 
 ```bash
-# 端口换成实际设备；不加此参数仍完全按原键盘版运行
-bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-coordinate-space undistorted_image_px
-# 仅联调排错时开启HEX抓包，平时不用加
-bash vision/run.sh --serial-port /dev/serial/by-id/实际串口设备 --serial-coordinate-space undistorted_image_px --serial-debug
-# 旧v0.2原图坐标接收端
-bash vision/run.sh --raw --serial-port /dev/serial/by-id/实际串口设备
+"$vision_python" -m 视觉.vision.serial_loopback /dev/ttyACM0
+# 逐组查看发送和回读的字节
+"$vision_python" -m 视觉.vision.serial_loopback /dev/ttyACM0 --hex
 ```
 
-固定115200/8N1，无流控。后台10ms轮询，主控发模式请求，上位机ACK并切换，
-物料/靶结果最多10Hz回传，二维码确认后自动回一次；支持查询当前结果及回环。
-键盘仍可切模式（请求号0），下一条合法主控指令重新接管。相机读取和窗口按键不被串口读阻塞。
-串口断开后退回待机并丢弃旧结果，重连后需要新模式请求，不自动恢复。
-启动时不指定串口则不开任何串口；依赖现有环境中的pyserial 3.5。
-
-两个相机都独立采集、仅保留最新帧；推理只处理当前模式对应的画面。
-相机按 by-id 路径绑定，不随 `/dev/videoN` 编号变化，且不会误回退到内置相机。
-相机断开后只重试原设备，不继续使用断开前的结果。
-
-## 修改位置
-
-- `config.json`：相机路径、640×480/30 FPS、权重路径、置信度、输入尺寸、计算设备、扫码确认次数。
-- `main.py`：按键、模式主循环、窗口及必要错误提示。
-- `recognition.py`：模型推理、名称映射、二维码解码和多帧确认。
-- `task_code.py`：公用任务码格式校验，视觉/协议共用，不依赖第三方库。
-- `camera.py`：相机采集和断开重试。
-- `image_correction.py`：分别校验两台相机标定，启动时预计算映射，识别前统一矫正。
-- `uart_protocol.py`：帧/CRC/流式解析/业务编码；`serial_link.py`：后台收发、请求与新鲜度控制。
-- `protocol_tool.py`：仅生成HEX指令，不打开串口。
-- `serial_loopback.py`：独立硬件回环；`serial_debug.py`：手动开启的HEX抓包与错误限频。
-
-权重路径相对于配置文件。默认使用项目根目录 `best_color.pt` 和 `best_object.pt`；
-首次进入相应模式才加载模型，之后缓存，不每帧重新加载。
+**两端对包。** 当另一端是串口工具或已接入二进制协议的 STM32 时，按 115200、8N1、无流控设置串口，每个串口由一个程序打开。
 
 ```bash
-# 直接进入物料模式；强制 CPU 排查 CUDA 问题
-bash vision/run.sh --mode material --device cpu
-# 终端有界检查，不开窗口；相机失败时也会在时限后退出
-bash vision/run.sh --headless --mode ring --duration 15 --max-frames 30
-# 换机器时指定解释器，不必修改脚本
-VISION_PYTHON=/absolute/path/to/python bash vision/run.sh
+"$vision_python" -m 视觉.vision.main --serial-port /dev/ttyACM0 --serial-coordinate-space undistorted_image_px
+# 需要原图像素的旧接收端
+"$vision_python" -m 视觉.vision.main --raw --serial-port /dev/ttyACM0
+# 打印可复制的 HEX，不打开串口
+"$vision_python" -m 视觉.vision.protocol_tool mode material --request-id 2
+"$vision_python" -m 视觉.vision.protocol_tool query --request-id 2
 ```
 
-当前权重保存版本 8.4.39，本机环境 Ultralytics 8.4.38；是否兼容以真实加载/推理检查为准。
-后续 Jetson 需要在目标机重新检查 PyTorch/CUDA 兼容性，不复制电脑虚拟环境。
+先发 `7F` 对包，再核对模式 ACK、结果请求号和字段。启动参数加 `--serial-debug` 可查看读写字节及限频的 CRC/长度/半帧异常。读到的一行可能是一段字节、半帧或多帧，核对时按 `LEN` 分帧。收到 0 字节先查设备、连线和端口占用。
 
-## 坐标与结果边界
+隔离测试用的机械臂 `STATUS / QR / OBSERVE / PICKPLACE / FINISH` 当前是 USART6 文本命令。完整接车还需要机械臂固件解析视觉二进制帧，再用结果推进本地动作。当前模拟放行脚本会在每个作业站等待一秒后发 `FINISH`，适用于跑路线和交接验证。
 
-默认使用 **去畸变后的640×480图像**，不裁剪、不拉伸；`--raw`才使用原图。
-坐标左上角 `(0,0)`，u 向右、v 向下，单位px，检测、显示和回传坐标一致。
-UI 上十字和结果 `center` 是 **检测框中心（粗定位）**，并非圆环精确几何中心、
-物料顶面/夹取作业点或毫米坐标。不会加载HJ参数处理Generic，也不输出未经标定的mm。
+## 配置与验证
 
-`config.json`的 `correction.work/qr` 分别指向Generic和HJ独立参数，相对配置文件定位。
-使用OpenCV预计算映射和每帧remap；Knew固定按alpha=0生成。触及无效重映射边缘的定位框会被过滤。
-启用矫正时标定缺失、参数非法、尺寸不符或已记录相机路径不符会明确退出，禁止静默回退。
-Generic已有标定总体RMS约1.03px，仍需独立实拍验收；去畸变不代表已达到抓放精度。
-旧ROI、准心、固定抓取位参考像素必须在矫正图上重新核对。开启串口须显式确认v0.3坐标约定，
-线上布局未加版本字节，不自动协商；旧接收端请用 `--raw`。
-未来增加精定位、毫米映射或改变矫正规则时，应明确改变点类型/坐标空间，而非复用相同含义。
-
-物料/靶识别结果包括所有检测实例：`class_id`、`name`、`confidence`、`bbox`、`center`、
-`competition_id`、`point_method=bbox_center_coarse`。物料颜色按名称显式映射：
-红1、黄2、蓝3、绿4、黑5、浅蓝6；当前 `purple` 为测试类别，比赛编号为 `null`，
-UI 显示 `TEST/UNKNOWN`。新增颜色后自动读取权重类别表，不依赖旧 class_id 顺序。
-靶号独立映射为1/2/3，不能和颜色号混用。
-
-`valid=true` 在物料/靶模式下只表示本帧有新鲜检测结果，**不代表稳定、可抓、精定位成功**。
-未检测到时 `detections=[]`，切换模式/读帧失败时清空旧结果；坐标为零不表示失检。
-识别坐标、类别和实时状态只显示在窗口；内部仍保留结构化结果供后续使用，不打印到终端。
-
-`read_time_monotonic_s` 是主机读帧完成时间，不是传感器曝光时间；`data_age_ms`
-包含推理与等待耗时，不包含无法测得的相机内部缓冲。超过配置的0.5秒立即作废。
-首次加载模型较慢时第一帧可能显示 `stale`，后续会使用相机最新帧，不能拿旧帧去控制动作。
-
-扫码接受 `CCC+PPP+CCC+PPP`：颜色1～6，每批三种不重复且两批颜色集合相同，
-位置组为1/2/3排列。默认连续3个新帧、相邻读帧间隔不超过0.5秒，完整内容一致才确认。
-二维码丢失、冲突、内容错误或模式切换立即清除确认，不拼接多帧、不使用调试默认码。
-`valid=true` 在扫码模式下表示已确认；四组分别保存在 `task` 内，界面用英文避免中文字体依赖。
-
-## 测试
-
-不打开摄像头或真实硬件串口的回归测试（包含合成二维码真实解码、Linux PTY通信）：
+- [config.json](config.json) 设置相机路径、两套标定、权重、置信度、推理设备和扫码确认参数。实际帧的分辨率须匹配配置与标定。检测框触及重映射无效边缘时会被过滤。
+- [camera.py](camera.py) 和 [image_correction.py](image_correction.py) 负责采集与矫正。[recognition.py](recognition.py) 负责名称映射、模型推理和二维码确认。[main.py](main.py) 串起识别、画面与模式。
+- 窗口的坐标为实际输入识别图上的框中心。采集时间为主机读帧完成时刻。内部记录含检测框、置信度和帧号，线上字段由 [通信协议](通信协议.md) 定义。
 
 ```bash
-/home/jiaxintang/yolo-project/.venv/bin/python -m unittest discover -s vision/tests -v
+# 构造图像和虚拟串口回归，从仓库根目录执行
+PYTHONPATH="$PWD" "$vision_python" -m unittest discover -s 视觉/vision/tests -v
 ```
 
-实物仍需验证：实际工作距离下的类别准确率、蓝/浅蓝等混淆、框中心偏差、扫码读取率、
-相机重插恢复、模型帧率。当前不承诺抓取/放置精度；框内精定位和作业坐标标定留待实拍调整。
-
-### 首版验证记录（2026-11-15）
-
-- 13项回归通过，含合成四组任务二维码的 OpenCV 解码和连续确认。
-- 本机两台真实相机同时采集成功，Generic 两模型均完成实际 CUDA 推理，
-  预热后处理耗时约9～11 ms（仅本机测量，不代表 Jetson 或相机帧率）。
-- 实际 OpenCV 窗口依次经过扫码、物料、空靶模式并正常退出；切换和退出按键路径
-  使用测试注入验证，非人工按键。窗口截图检查通过。
-- 当前镜头画面没有可用物料/编号靶/任务二维码，实物识别准确率和真实任务扫码仍待验证。
-- 窗口初始化针对本机 pip OpenCV 缺失 Qt 字体目录的警告使用系统字体，不修改环境文件。
-
-### 畸变矫正接入验证
-
-- 当前39项回归通过，包含独立相机映射、OpenCV去畸变结果对照、元数据保留、无效边缘过滤、识别与显示坐标一致、串口坐标约定检查。
-- 本机真实相机有界运行检查：矫正后的扫码、物料、空靶模式，以及原图物料对照均实际处理6帧并正常结束。
-- 以上不代表实物识别准确率或抓放精度验收；最终工作距离、机构姿态和边缘目标仍需实测。
+39 项软件回归覆盖二维码、去畸变、帧打包、虚拟串口及结果过期。此前实际相机已跑过采集、矫正和模型推理，适配器自环也已通过。实际装车条件下的识别和定位精度、机械臂二进制协议、实物抓放与整车流程分别验收。

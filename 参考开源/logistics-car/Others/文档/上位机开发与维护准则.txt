@@ -1,0 +1,137 @@
+上位机开发与维护准则
+整理核对日期：2026-11-13
+
+一、范围与维护方式
+
+本文件覆盖 `Others/上位机/路径规划/` 和 `Others/上位机/点位测试/`，路径均相对工程根目录。下位机执行与摄像头识别分别查阅同目录另外两份准则。维护以当前源码、配置、实际导出路线与收发结果为准。
+
+本文不列起点、功能区、圆环、标定锚点或路径坐标，不保存默认速度、半径、容差、波特率和超时的数值表。点位与参数在代码/配置中维护；文档只保存定位入口、联动关系、操作方法和验证要求。不要在每次调参后追加一段“当前值”或历史替代说明。
+
+二、运行入口与系统分工
+
+路径规划入口：`Others/上位机/路径规划/main.py` 或同目录《启动路径规划.bat》。使用 Python 3.10 及以上、Tkinter；串口功能需要 pyserial，离线规划不依赖串口硬件。点位工具入口：`Others/上位机/点位测试/point_test.py` 或《启动点位测试.bat》。两个桌面工具的依赖统一在 Others/上位机/requirements.txt；从工程根目录使用 python -m pip install -r Others/上位机/requirements.txt。Tkinter 随 Python 或由系统安装，MaixPy/CanMV 的板端组件不加入桌面 requirements。可用 python -m venv .venv 创建本机环境，环境目录不作为工程源码交付。
+
+路径规划器产生地图路径、任务阶段和执行航点，下位机负责定位、速度控制、区域视觉和机械执行。正常任务先运行 SCAN_QR，再由下位机控制相机获取两批任务。下位机可在同一扫码阶段行驶期间准备机构，完整保留扫码动作点与阶段 ID，精确停车后才授权扫码；上位机不另外插入机械等待航点；上位机阶段顺序不展开为固定颜色/环号的逐件路线。扫码任务、路线阶段 ID 和区域内部目标索引是不同数据。
+
+屏幕选择起点 → 上位机收到 STATUS 并同步起点 → 核对 BASE → 生成并下发路线 → 收到匹配 COMMIT 成功 ACK → 满足下位机 READY 后独立启动。上传提交和启动分开；串口打开、本机写入结束、普通 OK、BEGIN/CHUNK ACK 均不能替代 COMMIT 确认。
+
+两个工具均可编辑连接参数。point_targets.py 从 planner_config.py 读取 GUI_DEFAULT_PORT 和 GUI_DEFAULT_BAUDRATE，点位界面与串口客户端统一使用该默认配置，避免各自维护波特率。连接前仍需核对 Core/Src/usart.c 的 huart1 与实际端口；不能仅凭连接按钮成功判断通信正常。使用返回 STATUS/POSE 验证控制板响应，避免两个程序同时占用同一串口。
+
+三、路径规划模块职责
+
+下列文件均位于 `Others/上位机/路径规划/path_planner/`：
+
+planner_config.py：地图尺寸/底盘参数、标定点、规划策略、显示与串口默认值的主要配置入口。
+map_config.py：构造名义地图，包含禁行区、功能区、通道、圆环及半圆区域；读取通用配置。
+model.py：地图/底盘几何与封路模型；grid.py：栅格和阻挡；astar.py：通用搜索。
+planner.py、heading.py：单段路径、简化、安全采样、运动方向与航向选择，不读取 GUI 控件状态。
+mission.py：业务阶段、目标点、接近/离场、执行航点、通道选择与路线优化；corners.py：共用圆角与线段几何。
+export.py：按真实执行几何构建 JSON，不负责调试微调。
+serial_protocol.py：AA55 组帧、CRC、流式解码和重同步。
+route_transfer.py：路线版本、动作码/标志、航点编码、分块、CRC 和控制帧。
+serial_transport.py：串口、收发轮询、文本/二进制拆分及发送节奏，不在收发回调中执行比赛业务。
+status_diagnostics.py：路线/定位/区域诊断解码与显示，按版本/长度兼容。
+gui.py：操作、绘图、起点同步、生成/导入/下发状态、确认超时和日志。
+trajectory.py、trajectory_transfer.py：可选 TEB/轨迹采样与独立传输；需对应下位机开关和跟踪器配合，不能当成正式路线默认模式。
+
+入口 main.py 只创建地图与界面。绘图默认值不应改变路线几何；UI 不复制一套规划、协议或点位数据。
+
+四、点位与参数的权威来源
+
+1. 名义场地与圆环图纸位置：map_config.py 的 make_default_map，通用尺寸/底盘安全配置来自 planner_config.py 的 MAP_*。名义圆环中心与底盘作业停靠点是不同对象。
+2. 正式区域作业点：planner_config.py 的 MISSION_DEBUG_QR_APPROACH_*、MISSION_DEBUG_RAW_APPROACH_*、MISSION_DEBUG_ROUGH_APPROACH_*、MISSION_DEBUG_STORAGE_APPROACH_*。DEBUG 为兼容名称，当前 mission.py 的 _qr_target/_raw_target/_rough_target/_storage_target 已读取这些配置，不能描述为“只服务调试”。实际工作航向还要核对 mission.py 的阶段生成与入口组织。
+3. 通道锚点与等待位：MISSION_DEBUG_NAVIGATION_POINTS、MISSION_DEBUG_AREA_WAITING_POINTS。正式路线仅在安全可用时按需使用锚点；等待位引用对应区域配置，不另填一套坐标。
+4. 起停姿态：mission.py 的 fixed_zone_pose/fixed_start_point_pose。点位工具当前 BASE 按钮在 point_test.py 中也持有姿态，修改起点时需检索这两处及关联测试，避免只更新显示或一端。
+5. 下位机重定位基准：`User/Config/mission_config.h` 的 MISSION_ROUGH_RING2_REBASE_*、MISSION_STORAGE_RING2_REBASE_*。需与上位机对应的 MISSION_ROUGH_RING2_REBASE_*、MISSION_STORAGE_RING2_REBASE_* 及其引用的作业点/航向一致。视觉锚点校正后会影响后续世界坐标，单改一端会造成跳变或路径偏移。
+6. 点位工具：`Others/上位机/点位测试/point_targets.py` 从 planner_config.py 加载 NAVIGATION_POINTS 和 AREA_WAITING_POINTS。同时读共享的串口默认值。保持导入/映射关系，不在 GUI 按钮内复制各区域坐标和连接参数。
+7. 标定报告：`Others/上位机/点位测试/point_calibration.json` 保存测量变换及验证结果；当前不会自动修改正式规划点，也不会自动加载为正式路线补偿。
+8. 其他几何/兼容常量：mission.py 仍有局部转向/通道/偏移常量，serial_transport.py 有部分独立通信预算。维护前检索真实引用，不能假定全部参数已迁入 planner_config.py；新增通用可调值优先集中到该配置文件。
+
+地图坐标为左下角原点，X 向右、Y 向上；位置 mm，航向 deg，+X 为零且逆时针为正。图像中心/误差属于摄像头坐标，不能代替底盘世界坐标；机械姿态也不能写回名义地图。
+
+参数采用模块前缀及单位后缀，按中文标题分组，注释说明用途、单位与适用分支。状态、目标索引、会话和截止时刻留在上下文；协议常量留协议模块。数值相等但含义不同的项分别维护，兼容别名存在调用时不随意删除。
+
+五、修改点位的固定步骤
+
+1. 确认修改对象是图纸几何、底盘停靠点、路径锚点、工作航向、视觉重定位基准还是测量报告，再定位权威配置与全部消费者。
+2. 修改配置并核对对应区域两批任务、等待位、下位机重定位、入口与离场。名义图纸未变化时，不因某次实测误差直接改圆环图纸中心。
+3. 地图/底盘尺寸变化同时检查下位机 navigation_config.h 和 field_navigation.c 的场界、固定禁行区、暂存实体边界及扫掠保护；它们不是由上位机地图自动下载更新。
+4. 重新启动上位机以加载配置；配置在 Python 导入时加载。重新生成实际执行路线，核对 GUI、JSON 与编码航点一致。下位机配置变化需重新构建、烧录后生效。
+5. 下发并获得当前路线 COMMIT 成功 ACK。旧 JSON 保留原航点，不会因源码或准则更新自动重规划；不能仅改 JSON 版本号获得新几何。
+6. 先受控验证单点与区域，再检查两侧起点、两批任务和受阻绕行。保存本轮配置/路线/日志供对照，长期准则不粘贴这些数值。
+
+六、规划与安全边界
+
+单段规划按起终点合法性、栅格阻挡、A*、端点接回、简化和连续安全检查生成路径。简化与合并要检查整段底盘包络，不能只判断端点。业务动作点、停车、原地转向、APPROACH、离场和控制权边界不能因路径更短被删除。
+
+扫码接近先检查可行直达，受阻时使用安全轴向通道候选，必要时回退通用规划。不要把保持扫码工作航向的短直达策略套用到整条绕行；长横移应按现有安全转身/行驶策略处理。原料离场保留独立横移停车，再完成后续转向，距离和容差取 MISSION_RAW_DEPARTURE_*。
+
+扫码动作点使用 MISSION_QR_STOP_ACCEPTANCE_MM，独立于普通作业停车容差；同步固件 mission_config.h 的 MISSION_QR_DOCK_ACCEPTANCE_MM 与 MISSION_QR_DOCK_YAW_TOLERANCE_DEG。新路线显式下发独立容差，更新固件也会收紧旧路线扫码点，完成停车后才启动扫码动作。不能用普通作业宽容差带入紧邻障碍的接近线。扫码坐标以 MISSION_DEBUG_QR_APPROACH_POINT_MM 为准；下位机用上传坐标执行，容差不代表精确停在数学点。检查过冲时分别核对新生成 JSON/编码航点、重启后加载的配置和固件 NAV ABS 目标，再比较实际误差和减速响应；不通过移动目标坐标补偿控制滞后。
+
+横移按名义运动相对车头的侧向比例判定，阈值取 MISSION_LATERAL_* 并与固件匹配。真正横移必须停车，普通直线进入横移前也保留停车；不能在压缩或前瞻中把它变成连续通过。前向纠偏不应被误判为横移。
+
+通行圆角由前后直段、半径候选、虚拟顶点和完整实体扫掠生成，只替换允许优化的通行拐角；半径与顶点偏移联合比较实际入口位置，优先安全的较早入弯方案，不能只为保留大半径把顶点推向场界。检查接近、弧段、出口修正、合流和动态姿态余量；接近段覆盖前一停车点的每轴容差、MISSION_CORNER_APPROACH_TRACK_RESERVE_MM、MISSION_CORNER_APPROACH_YAW_RESERVE_DEG 与采样补偿，不只核对名义中心线。横偏移动纠正带使用 MISSION_CORNER_APPROACH_CORRECT_MAX_MM，与固件 FIELD_NAV_CORNER_CORRECT_MAX_MM 同步；入弯误差门槛仍由 MISSION_CORNER_APPROACH_TRACK_RESERVE_MM 与 FIELD_NAV_CORNER_ALIGN_ENTER_MM 对应。接近航向余量与 FIELD_NAV_CORNER_ALIGN_YAW_DEG 同步；中心扫码圆角还须覆盖原接近线到偏移入口线的完整过渡走廊。弧段、出口修正及局部合流还须按底盘外接圆、严重脱轨门槛内的位置偏差、实体保护及采样补偿核对场界。末端普通直线和停靠仍按各自到位/停车约束检查，不把整条通行圆角的余量套到启停区。空间不足保留停车转向并展示具体原因；不可通过缩小实体或降低保护阈值制造可行结果。业务完成与预备门禁保持。
+
+全局通道选择遵守完整封路矩形，局部圆角/旋转按现有实物模型检查，不能因局部模型较小重新开放已封闭通道。临时障碍未传入固件，规划检查不等于下位机实时避障。
+
+入口移动旋转由 MISSION_ENTRY_ROTATE_ENABLE 控制，当前作为显式试验关闭；正式默认到安全点转向后再预备。若调整开关或组织方式，覆盖完整入口、工作航向、预备、末端平移、停车与区域授权，不能只看单个旋转段成功。路线优化也要看残余速度和不同轴响应，不能只按名义时间判断更快。
+
+末件 HANDOFF_READY 后的导航与后台机械监视属于下位机路线/区域职责，上位机保留其所需航点语义。返程空通行尾段可按当前规则安全合并，但不跨业务、独立停车或工作航向边界。
+
+连续圆角预转准备段与固件的 FIELD_NAV_CORNER_PRESTEER_MAX_MM、FIELD_NAV_CORNER_PRESTEER_YAW_DEG 同步，由 planner_config.py 的 MISSION_CORNER_PRESTEER_* 定义并检查直线接近段车身扫掠。原料转盘伸入场内的圆形外廓参与局部圆角、出口及合流校验。修改后重新生成并上传路线，不使用旧 JSON 绕过新的扫掠检查。
+
+扫码后沿右下角向原料区行驶的圆角单独使用 MISSION_RAW_CORNER_PRESTEER_*，与固件 FIELD_NAV_RAW_CORNER_PRESTEER_* 同步；仅前进、东向转北向且位于右下象限时生效，其余圆角继续使用通用预算。扩大预转距离或角度时必须同步核对完整接近段车身扫掠。
+
+两批原料入口均保留全局选路，再组织侧通道过渡、场内待靠点和最后横移。MISSION_RAW_SIDE_CORRIDOR_X_MM 只调整从下方向原料区进场的侧线，不修改其他阶段的全局通道基准。MISSION_RAW_ENTRY_TRANSITION_MM 定义向待靠点平移的纵向余长，MISSION_RAW_ENTRY_LATERAL_MM 定义待靠点相对原料动作点的场内横移距离，MISSION_RAW_ENTRY_ACCEPTANCE_MM 约束横移两端到位精度。已具备原料工作航向时过渡不增加原地旋转；中心通道进场则在待靠点完成工作航向。横移前必须确认停车，最后横移结束才允许视觉取得底盘控制权，不能退回沿侧线直冲动作点。新增尾段遵守完整封路，检查位置、航向和采样误差下的车体与转盘外廓；受阻显式返回失败。
+
+
+七、JSON、线协议与提交确认
+
+JSON schema、版本、坐标、动作、flags、stage_id、超时与容差由 export.py 和 route_transfer.py 校验。导入文件按其保存的执行几何使用；无效导入不能替换当前有效路线。预览箭头、曲线与真实导出/编码执行点一致，不能只画一条看起来平滑的线。
+
+当前兼容关系（属于协议约定，不是点位数据）：
+普通航点：mission-route JSON v2，对应 BEGIN v1、20 字节航点。
+通用切线圆角：JSON v3，对应 BEGIN v4、24 字节航点，追加半径与世界逆时针为正的转角。
+入口移动旋转：JSON v4，对应 BEGIN v5、28 字节航点，再追加入口长度与保留字段。
+旧 BEGIN v2/v3 圆角语义被拒绝；普通旧 JSON 不会自动变成新路径。保留既有兼容标志名称时，以版本的实际含义解释，不按名称猜转向或倒车。
+
+外层 AA 55 帧：type、uint16 小端长度、payload、CRC16/Modbus；CRC 覆盖 type/length/payload。BEGIN → CHUNK → COMMIT 为上传事务，START/CANCEL/STATUS_REQUEST 为独立控制。分块大小、负载限制、航点数上限与帧间间隔以编解码器和固件为准，不把固定协议值移到普通调参表。
+
+GUI 用 pending_route_id 与确认超时跟踪上传，匹配该路线的 COMMIT 成功 ACK 才显示下发成功；拒绝、异常、断开和超时清理等待状态，迟到 ACK 不应覆盖已确认的失败。等待通过现有轮询推进，不阻塞 Tk 事件循环。USART1 接收恢复后丢失的上传帧需重新完整发送。
+
+改协议同步：route_transfer.py/serial_protocol.py/export.py/serial_transport.py/GUI，以及 `User/Control/Mission/mission_route_protocol.c`、mission_route_protocol.h、mission_route.h 与必要动作定义。STATUS 还需同步 status_diagnostics.py；未知枚举保留原编号显示，未知或截断扩展不猜测解码。查询和绘图不能消费控制事件或触发动作。
+
+TEB 轨迹流有独立会话、采样、提交与启动链，下位机 FIELD_NAV_TEB_STREAM_ENABLE 默认关闭。需要同时核对 trajectory 模块、mission_trajectory、field_trajectory_tracker 和导航开关。不要将其 ACK/状态与普通路线提交混用。
+
+八、点位测试与三点标定
+
+点位工具只做标定和文本联调，主要模块：point_test.py 为界面；point_targets.py 读共享配置；serial_client.py 封装命令；calibration.py 计算刚体变换与独立验证。手动调试前先停自动路线/导航和高级机械动作。
+
+BASE 只在需要重建世界基准且当前位置/反馈可信时发送；屏幕起点选择不替代 BASE，BASE 也不替代 READY。按当前已知物理姿态确认，不根据屏幕编号盲目重置。
+
+GO 发送目标世界姿态；通道基准点仅移动。区域等待位对粗加工、暂存、原料使用 GO_READY，到位后由下位机自动预备；二维码等待位仅 GO。GO/GO_READY 的达妙行驶与回位由下位机状态决定，界面不使用固定延时模拟到位。
+
+POSE? 读取世界位姿并回填输入框，便于受控微调。DO 当前服务粗加工/暂存的既有圆环锚点调试入口，要求有效扫码任务与显式批次；原料等待位不等于启动整批抓取，READY 也不等于已执行放置。完整格式、允许环号/批次及忙碌限制查 Command_control.c，OK 只表示接受。
+
+三点标定流程：依次到达共享通道基准点，停车稳定后采集 POSE；填写独立实测坐标/航向，计算平移与航向变换及残差，再保存校正 JSON。用未参加拟合的第四点检查位置/航向误差。报告是测量证据，当前不自动改正式配置；需应用修正时按第五节单独更新并验证，不能只保存报告就认为已生效。
+
+九、验证和交付
+
+规划改动覆盖两侧起点、无遮挡、受阻/无路、两批区域、停车/横移/工作航向、圆角回退及末端 FINISH。检查完整连续路线，不仅在每个弯前重设位姿。协议改动覆盖编码/解码、版本/长度/CRC、异常帧、错误 route_id、拒绝/超时/断开和提交成功条件。点位改动同步更新有真实业务意义的测试，不按过时坐标断言改回错误参数。
+
+VS Code 的 Python: Check Syntax 直接使用 Python 标准库解析 Others/ 中现有 Python 源码，不导入或运行桌面/板端入口，不创建缓存。Project: Run Checks 顺序执行主控 Debug 构建、Release 构建和该语法检查；这些任务不包含桌面行为回归。任务命令维护在 .vscode/tasks.json，不依赖独立根目录检查脚本。
+
+规划器现有回归以 Others/上位机/路径规划/ 为工作目录执行：
+  python -X utf8 -B -m unittest discover -s tests -p 'test_*.py' -v
+点位工具现有回归以 Others/上位机/点位测试/ 为工作目录执行：
+  python -X utf8 -B -m unittest discover -s test -p 'test_*.py' -v
+
+定向检查规划协议时，在规划器目录执行：
+  python -X utf8 -B -m unittest discover -s tests -p 'test_protocol.py' -v
+以上 test/ 和 tests/ 均属于对应上位机子工程，命令不在工程根目录执行。目录名是现有入口，不混用。也可在规划器目录通过 python -X utf8 -B -m unittest tests.test_route_transfer 指定测试模块。
+
+Tk 测试需可用的 Tcl/Tk 环境；串口实测需要设备。点位测试检查共享配置映射、连接默认值、协议与标定算法，不在断言中复制当前作业坐标。规划 tests/ 中仍有历史标定坐标和旧路线组织的断言；出现失败时先核对当前配置、实际路径及安全语义，不能为匹配过期快照而把生产参数改回去，也不能忽略后声称整套回归通过。
+
+源码按 UTF-8 保存，中文注释说明参数、单位、关键几何与安全依据。新增模块同步入口/导入路径，保持通用规划、任务、UI、通信各自职责。连接端口是本机选择，不能把个人磁盘路径写进共享编辑器配置。保存日志与导出 JSON 时选择本次实验的数据目录，不放入 Python 包、tests 或源码旁；旧 JSON 和测量报告不会自动反映当前配置。
+
+交付说明实际改动、运行的检查及未进行的设备验证。长期维护只更新三份准则相关章节，不在文末不断追加调参历史。目录整理和单元测试不替代受控单点、区域与整车验证。

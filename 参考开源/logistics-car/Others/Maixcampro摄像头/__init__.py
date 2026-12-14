@@ -1,0 +1,1 @@
+"""MaixCAM Pro deployment package."""

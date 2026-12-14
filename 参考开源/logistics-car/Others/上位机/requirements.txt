@@ -1,0 +1,3 @@
+# Desktop tools only. Tkinter is supplied by Python or the system package manager.
+# MaixPy and CanMV dependencies must be installed on their target devices.
+pyserial>=3.5,<4
