@@ -317,14 +317,16 @@ static ArmMotionError Arm_SendCheckedPosition(uint8_t addr, int32_t target, uint
 static uint8_t Arm_PositionArrived(uint8_t addr, const StepMotorMotionFeedback *feedback, int32_t target,
                                    uint32_t start, uint32_t now, ArmMoveProgress *progress)
 {
-    if ((int32_t)(feedback->position_tick_ms - start) <= 0 ||
-        (int32_t)(feedback->speed_tick_ms - start) <= 0)
-        return 0U;
+    /* 跟随目标可能比反馈更新得快。有效位置变化计入运动进展，
+     * 只有确认到位才要求位置和转速都晚于最近一次发令。 */
     if (feedback->position != progress->last_position)
     {
         progress->last_position = feedback->position;
         progress->last_progress = now;
     }
+    if ((int32_t)(feedback->position_tick_ms - start) <= 0 ||
+        (int32_t)(feedback->speed_tick_ms - start) <= 0)
+        return 0U;
     int64_t error = (int64_t)feedback->position - target;
     int32_t outside_tolerance = ARM_MOTION_ARRIVAL_COUNTS;
     /* 回缩后允许伸缩轴留在原有运输姿态范围内。其他方向仍使用普通位置容差。 */
@@ -342,6 +344,8 @@ void Arm_MotionTask(void *pvParameters)
     int32_t active_target = 0;
     uint32_t operation_start = 0;
     uint32_t target_sent_tick = 0;
+    uint32_t track_wait_start = 0;
+    uint8_t track_waiting_for_lift = 0U;
     ArmMoveProgress progress = {0};
     ArmMoveProgress extend_progress = {0};
     uint32_t handoff_start = 0;
@@ -516,6 +520,7 @@ void Arm_MotionTask(void *pvParameters)
                 progress.last_position = extend.position;
             operation_start = now;
             target_sent_tick = now;
+            track_waiting_for_lift = 0U;
             progress.last_progress = now;
             ArmMotionError error = Arm_SendCheckedPosition(active_addr, active_target, active_speed, &lift, &extend, 0U);
             if (error != ARM_MOTION_ERROR_NONE)
@@ -546,6 +551,20 @@ void Arm_MotionTask(void *pvParameters)
             feedback = extend;
         if (extend_tracking && arm_motion_state == ARM_MOTION_MOVING)
         {
+            /* 1号速度反馈短暂跳动时保留最新伸缩目标，等下一次零转速反馈再发。
+             * 持续不停稳仍按原超时停机，防撞和反馈有效检查在这之前执行。 */
+            if (extend_target_pending && lift.speed_rpm != 0)
+            {
+                if (!track_waiting_for_lift)
+                {
+                    track_waiting_for_lift = 1U;
+                    track_wait_start = now;
+                }
+                if (now - track_wait_start >= ARM_MOTION_SETTLE_TIMEOUT_MS)
+                    Arm_MotionFail(ARM_MOTION_ERROR_NOT_SETTLED);
+                continue;
+            }
+            track_waiting_for_lift = 0U;
             taskENTER_CRITICAL();
             int32_t target = active_target;
             if (extend_target_pending)

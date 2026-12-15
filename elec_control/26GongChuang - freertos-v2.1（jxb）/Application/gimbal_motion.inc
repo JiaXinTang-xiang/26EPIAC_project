@@ -481,6 +481,9 @@ static uint8_t motion_task(const Gimbal_CanRx_t *rx, uint32_t now)
             motion_stop(GIMBAL_MOTION_SEND, HAL_GetTick());
         return 1U;
     }
+    /* 跟随末段允许稍大的角度残差，视觉任务仍以像素误差确认对准。 */
+    const float arrival_tolerance = motion.tracking
+        ? ARM_BENCH_YAW_ARRIVAL_TOLERANCE_DEG * MOTION_DEG : MOTION_TOL;
     if (new_feedback)
     {
         if (rx->last_feedback_tick - motion.last_feedback_tick > 100U) motion.stable = 0U;
@@ -488,7 +491,8 @@ static uint8_t motion_task(const Gimbal_CanRx_t *rx, uint32_t now)
         motion.last_feedback_count = rx->feedback_count;
         if (motion_abs(position - motion.progress_position) >= 0.05f * MOTION_DEG)
         { motion.last_progress = now; motion.progress_position = position; }
-        if (motion_abs(position - g_gimbal_motion.target_pos) <= MOTION_TOL && motion_abs(velocity) <= MOTION_SLOW)
+        if (motion_abs(position - g_gimbal_motion.target_pos) <= arrival_tolerance &&
+            motion_abs(velocity) <= MOTION_SLOW)
         {
             if (!motion.stable) { motion.stable = 1U; motion.stable_since = rx->last_feedback_tick; }
             if (rx->last_feedback_tick - motion.stable_since >= 200U)
@@ -514,7 +518,8 @@ static uint8_t motion_task(const Gimbal_CanRx_t *rx, uint32_t now)
         if (!motion_position(g_gimbal_motion.target_pos)) motion_stop(GIMBAL_MOTION_SEND, HAL_GetTick());
         return 1U;
     }
-    if (motion_abs(position - g_gimbal_motion.target_pos) > MOTION_TOL && now - motion.last_progress >= 800U)
+    if (motion_abs(position - g_gimbal_motion.target_pos) > arrival_tolerance &&
+        now - motion.last_progress >= 800U)
     { motion_stop(GIMBAL_MOTION_NO_PROGRESS, now); return 1U; }
     /* 重发的是同一最终目标，不做小步插值；速度、加减速由电机内部控制器管理。 */
     if (now - motion.last_send >= 20U && !motion_position(g_gimbal_motion.target_pos))

@@ -95,7 +95,7 @@
 #define GIMBAL_INITIAL_ANGLE_DEG 45.0f
 #define GIMBAL_SPEED_LIMIT_DEG_S 100.0f
 #define GIMBAL_MAX_TARGET_DEG 180.0f
-#define GIMBAL_ARRIVAL_TOLERANCE_DEG 0.1f     /* 角度在此范围且速度足够低，才累计到位时间。 */
+#define GIMBAL_ARRIVAL_TOLERANCE_DEG 0.2f     /* 角度在此范围且速度足够低，才累计到位时间。 */
 #define GIMBAL_POSITION_MARGIN_DEG 2.0f      /* 运动包络余量；保持时偏离超过此值退出。 */
 #define GIMBAL_STOP_SPEED_DEG_S 2.0f         /* 到位判断使用的速度上限。 */
 #define GIMBAL_MOTION_TIMEOUT_MS 60000U      /* 单段运动总截止；正常保持不受此限制。 */
@@ -185,6 +185,7 @@
 #define ARM_BENCH_LIFT_RPM 500U
 #define ARM_BENCH_EXTEND_RPM 100U
 #define ARM_BENCH_YAW_DEG_S 18.0f
+#define ARM_BENCH_YAW_ARRIVAL_TOLERANCE_DEG 0.20f /* 仅用于视觉跟随的云台停稳判定。 */
 #define ARM_BENCH_FEEDBACK_SLOT_MS 10U /* 4项轮询，跟随中每项约40ms。 */
 
 /* 矫正图du向右、dv向下。两行分别投影到云台角和伸缩方向。
