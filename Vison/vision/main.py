@@ -12,7 +12,7 @@ import numpy as np
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
-from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile
+from Vison.vision.material_hsv import DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
@@ -66,6 +66,21 @@ def load_config(path, *, material_hsv=False):
     return config
 
 
+def add_material_options(parser):
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--material-hsv", type=Path, help="指定物料和红块跟随使用的 HSV 阈值 JSON")
+    options.add_argument("--yolo-material", action="store_true", help="切回 YOLO 物料识别")
+
+
+def material_profile_path(args):
+    if getattr(args, "yolo_material", False):
+        return None
+    supplied = getattr(args, "material_hsv", None)
+    if supplied is not None:
+        return supplied.resolve()
+    return DEFAULT_PROFILE if DEFAULT_PROFILE.exists() else Path(__file__).with_name("material_hsv_default.json")
+
+
 def load_hsv_detector(path, capture, coordinate_space):
     profile = HsvProfile.load(path)
     if not profile.colors:
@@ -73,7 +88,7 @@ def load_hsv_detector(path, capture, coordinate_space):
     if (profile.width, profile.height, profile.coordinate_space) != (
         capture["width"], capture["height"], coordinate_space,
     ):
-        raise ValueError("HSV 阈值配置的分辨率或原图／矫正图类型与当前入口不符")
+        raise ValueError(f"HSV 阈值配置 {path} 的分辨率或原图／矫正图类型不匹配，请用 --material-hsv 指定对应配置")
     return HsvMaterialDetector(profile)
 
 
@@ -219,7 +234,7 @@ def parse_args():
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--mode", choices=("qr", "material", "ring"), help="启动时直接进入指定模式")
     parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
-    parser.add_argument("--material-hsv", type=Path, help="物料和红块跟随使用指定 HSV 阈值 JSON")
+    add_material_options(parser)
     parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
     parser.add_argument("--serial-debug", action="store_true", help="手动开启串口HEX抓包；默认不输出收发数据")
     parser.add_argument("--arm-link", action="store_true", help="主动向机械臂 STM32 查询状态，启用整车视觉链路")
@@ -249,7 +264,7 @@ def parse_args():
 
 def run(args):
     """当前模式独占采集和识别；模式切换清历史。"""
-    hsv_path = getattr(args, "material_hsv", None)
+    hsv_path = material_profile_path(args)
     config = load_config(args.config, material_hsv=hsv_path is not None)
     if args.device is not None:
         config["inference"]["device"] = args.device

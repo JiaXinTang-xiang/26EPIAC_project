@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "width": 640,
+  "height": 480,
+  "coordinate_space": "undistorted_image_px",
+  "roi": null,
+  "min_area": 150,
+  "max_area": 30000,
+  "colors": {
+    "1": {
+      "h_min": 172,
+      "h_max": 32,
+      "s_min": 115,
+      "s_max": 231,
+      "v_min": 101,
+      "v_max": 221
+    },
+    "2": {
+      "h_min": 25,
+      "h_max": 34,
+      "s_min": 112,
+      "s_max": 202,
+      "v_min": 133,
+      "v_max": 230
+    },
+    "4": {
+      "h_min": 53,
+      "h_max": 71,
+      "s_min": 59,
+      "s_max": 161,
+      "v_min": 103,
+      "v_max": 179
+    },
+    "5": {
+      "h_min": 0,
+      "h_max": 179,
+      "s_min": 0,
+      "s_max": 99,
+      "v_min": 0,
+      "v_max": 79
+    },
+    "6": {
+      "h_min": 100,
+      "h_max": 110,
+      "s_min": 79,
+      "s_max": 158,
+      "v_min": 123,
+      "v_max": 224
+    }
+  }
+}
