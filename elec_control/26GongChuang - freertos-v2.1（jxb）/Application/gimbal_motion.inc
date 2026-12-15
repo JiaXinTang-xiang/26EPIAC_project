@@ -15,13 +15,13 @@ volatile Gimbal_MotionConfig_t g_gimbal_motion_config = {
 #define MOTION_MARGIN (GIMBAL_POSITION_MARGIN_DEG * MOTION_DEG)
 #define MOTION_SLOW (GIMBAL_STOP_SPEED_DEG_S * MOTION_DEG)
 
-enum { MOTION_NEAREST_POSITION_REQUEST = 3U, MOTION_RECORDED_POSITION_REQUEST = 4U };
+enum { MOTION_NEAREST_POSITION_REQUEST = 3U, MOTION_RECORDED_POSITION_REQUEST = 4U, MOTION_TRACK_POSITION_REQUEST = 5U };
 
 static struct {
     uint32_t start_tick, phase_tick, last_send, last_progress, reg_request;
     uint32_t last_feedback_count, last_feedback_tick, stable_since, stop_feedback;
-    float destination, speed, progress_position;
-    uint8_t stable, after_mode, stop_attempts, absolute_hold;
+    float destination, speed, progress_position, previous_destination;
+    uint8_t stable, after_mode, stop_attempts, absolute_hold, tracking;
 } motion;
 
 static float motion_abs(float x) { if (x < 0.0f) return -x; return x; }
@@ -168,9 +168,12 @@ static uint8_t motion_task(const Gimbal_CanRx_t *rx, uint32_t now)
     uint32_t saved, request, phase;
     uint8_t new_feedback;
     float position, velocity, low, high, value;
+    float requested_angle, requested_speed;
     Gimbal_MotionRegReply_t reply;
     saved = lock_interrupts();
     request = g_gimbal_motion_request; g_gimbal_motion_request = 0U;
+    requested_angle = g_gimbal_motion_config.angle_deg;
+    requested_speed = g_gimbal_motion_config.speed_deg_s;
     reply = g_gimbal_motion_regreply;
     phase = g_gimbal_motion.phase;
     /* 取出请求时即占有状态，避免其他任务在验证期间插入第二个目标。 */
@@ -183,42 +186,65 @@ static uint8_t motion_task(const Gimbal_CanRx_t *rx, uint32_t now)
         if (phase == GIMBAL_MOTION_IDLE) motion.start_tick = now;
         motion_stop(GIMBAL_MOTION_ABORT, now); return 1U;
     }
-    /* 保持中接收下一条绝对目标，无需失能或重复切换模式。 */
-    if ((request == MOTION_NEAREST_POSITION_REQUEST || request == MOTION_RECORDED_POSITION_REQUEST) &&
-        phase == GIMBAL_MOTION_KEEP_POSITION)
+    /* 仅视觉跟随可在运动中覆盖目标。普通定位仍从停稳保持状态起步。 */
+    const uint8_t retarget = request == MOTION_TRACK_POSITION_REQUEST &&
+                             phase == GIMBAL_MOTION_OUT && motion.tracking;
+    if (retarget || ((request == MOTION_NEAREST_POSITION_REQUEST ||
+                      request == MOTION_RECORDED_POSITION_REQUEST ||
+                      request == MOTION_TRACK_POSITION_REQUEST) &&
+                     phase == GIMBAL_MOTION_KEEP_POSITION))
     {
-        if (!motion_finite(g_gimbal_motion_config.angle_deg) ||
-            (request == MOTION_NEAREST_POSITION_REQUEST &&
-             motion_abs(g_gimbal_motion_config.angle_deg) > GIMBAL_MAX_TARGET_DEG) ||
-            !motion_finite(g_gimbal_motion_config.speed_deg_s) ||
-            g_gimbal_motion_config.speed_deg_s <= 0.0f || g_gimbal_motion_config.speed_deg_s > GIMBAL_SPEED_LIMIT_DEG_S)
+        if (!motion_finite(requested_angle) ||
+            (request == MOTION_NEAREST_POSITION_REQUEST && motion_abs(requested_angle) > GIMBAL_MAX_TARGET_DEG) ||
+            !motion_finite(requested_speed) || requested_speed <= 0.0f ||
+            requested_speed > GIMBAL_SPEED_LIMIT_DEG_S)
         { motion_stop(GIMBAL_MOTION_CONFIG, now); return 1U; }
         if (!motion_fresh(rx, now) || rx->status != 1U)
         { motion_stop(GIMBAL_MOTION_STATUS, now); return 1U; }
         position = ((float)rx->position_raw / 65535.0f * 2.0f - 1.0f) * rx->pmax;
-        motion.destination = -g_gimbal_motion_config.angle_deg * MOTION_DEG;
+        float destination = -requested_angle * MOTION_DEG;
         if (request == MOTION_NEAREST_POSITION_REQUEST)
         {
-            while (motion.destination - position > 180.0f * MOTION_DEG)
-                motion.destination -= 360.0f * MOTION_DEG;
-            while (motion.destination - position < -180.0f * MOTION_DEG)
-                motion.destination += 360.0f * MOTION_DEG;
+            while (destination - position > 180.0f * MOTION_DEG) destination -= 360.0f * MOTION_DEG;
+            while (destination - position < -180.0f * MOTION_DEG) destination += 360.0f * MOTION_DEG;
         }
-        if (motion_abs(motion.destination) + MOTION_MARGIN > rx->pmax)
+        if (motion_abs(destination) + MOTION_MARGIN > rx->pmax)
         { motion_stop(GIMBAL_MOTION_CONFIG, now); return 1U; }
-        motion.speed = g_gimbal_motion_config.speed_deg_s * MOTION_DEG;
-        motion.start_tick = now;
-        motion.last_progress = now;
-        motion.progress_position = position;
-        g_gimbal_motion.start_pos = position;
-        g_gimbal_motion.target_pos = motion.destination;
-        motion_enter(GIMBAL_MOTION_OUT, now);
-        phase = GIMBAL_MOTION_OUT;
+
+        if (retarget)
+        {
+            /* 改目标之前复核旧包络。反向时给驱动器留出原目标方向的减速空间。 */
+            low = fminf(g_gimbal_motion.start_pos, fminf(motion.destination, motion.previous_destination));
+            high = fmaxf(g_gimbal_motion.start_pos, fmaxf(motion.destination, motion.previous_destination));
+            if (position < low - MOTION_MARGIN || position > high + MOTION_MARGIN)
+            { motion_stop(GIMBAL_MOTION_ENVELOPE, now); return 1U; }
+        }
+        else
+        {
+            if (motion_abs(position - g_gimbal_motion.target_pos) > MOTION_MARGIN)
+            { motion_stop(GIMBAL_MOTION_ENVELOPE, now); return 1U; }
+            motion.start_tick = now;
+            motion.last_progress = now;
+            motion.progress_position = position;
+        }
+        motion.speed = requested_speed * MOTION_DEG;
+        if (!retarget || motion_abs(destination - motion.destination) >= MOTION_TOL * 0.1f)
+        {
+            if (retarget) motion.previous_destination = motion.destination;
+            else motion.previous_destination = position;
+            motion.destination = destination;
+            g_gimbal_motion.start_pos = position;
+            g_gimbal_motion.target_pos = destination;
+            motion_enter(GIMBAL_MOTION_OUT, now);
+            phase = GIMBAL_MOTION_OUT;
+        }
+        motion.tracking = request == MOTION_TRACK_POSITION_REQUEST;
     }
     if (phase == GIMBAL_MOTION_IDLE)
     {
         if (request != 1U && request != MOTION_NEAREST_POSITION_REQUEST) return 0U;
         motion.absolute_hold = request == MOTION_NEAREST_POSITION_REQUEST;
+        motion.tracking = 0U;
         motion.start_tick = now;
         if (!motion_can_ok()) { motion_stop(GIMBAL_MOTION_CAN, now); return 1U; }
         if (!rx->master_known || rx->mst_id != 0U || rx->esc_id != GIMBAL_CAN_ID ||
@@ -418,6 +444,11 @@ static uint8_t motion_task(const Gimbal_CanRx_t *rx, uint32_t now)
     { motion_stop(GIMBAL_MOTION_STATUS, now); return 1U; }
     low = g_gimbal_motion.start_pos; high = motion.destination;
     if (low > high) { value = low; low = high; high = value; }
+    if (motion.tracking && phase == GIMBAL_MOTION_OUT)
+    {
+        low = fminf(low, motion.previous_destination);
+        high = fmaxf(high, motion.previous_destination);
+    }
     if (!motion_finite(position) || !motion_finite(velocity) ||
         position < low - MOTION_MARGIN || position > high + MOTION_MARGIN)
     { motion_stop(GIMBAL_MOTION_ENVELOPE, now); return 1U; }
@@ -499,8 +530,12 @@ static uint8_t motion_queue_position(float angle_deg, float speed_deg_s, uint32_
         !motion_finite(speed_deg_s) || speed_deg_s <= 0.0f || speed_deg_s > GIMBAL_SPEED_LIMIT_DEG_S)
         return 0U;
     saved = lock_interrupts();
-    if (g_gimbal_motion_request != 0U || g_gimbal_zero_request != 0U ||
-        g_gimbal_motion.phase != GIMBAL_MOTION_KEEP_POSITION ||
+    const uint8_t follow = request == MOTION_TRACK_POSITION_REQUEST;
+    const uint8_t rolling = follow && g_gimbal_motion.phase == GIMBAL_MOTION_OUT && motion.tracking;
+    if ((g_gimbal_motion_request != 0U &&
+         !(follow && g_gimbal_motion_request == MOTION_TRACK_POSITION_REQUEST)) ||
+        g_gimbal_zero_request != 0U ||
+        (g_gimbal_motion.phase != GIMBAL_MOTION_KEEP_POSITION && !rolling) ||
         (g_gimbal_zero.phase != 0U && g_gimbal_zero.phase != 5U && g_gimbal_zero.phase != 6U))
     { unlock_interrupts(saved); return 0U; }
     g_gimbal_motion_config.angle_deg = angle_deg;
@@ -519,6 +554,12 @@ uint8_t Gimbal_MoveTo(float angle_deg, float speed_deg_s)
 uint8_t Gimbal_MoveToRecordedPosition(float position_rad, float speed_deg_s)
 {
     return motion_queue_position(-position_rad / MOTION_DEG, speed_deg_s, MOTION_RECORDED_POSITION_REQUEST);
+}
+
+uint8_t Gimbal_TrackPosition(float position_rad, float speed_deg_s)
+{
+    if (speed_deg_s > ARM_BENCH_YAW_DEG_S) return 0U;
+    return motion_queue_position(-position_rad / MOTION_DEG, speed_deg_s, MOTION_TRACK_POSITION_REQUEST);
 }
 
 uint8_t Gimbal_IsApproachingTarget(float tolerance_deg)

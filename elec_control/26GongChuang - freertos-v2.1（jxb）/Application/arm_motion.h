@@ -106,6 +106,8 @@ HAL_StatusTypeDef Arm_LiftToMm(float down_mm, uint16_t speed_rpm);
 /* 保持伸缩，运动任务以最新反馈复查防撞，拒绝需要避让的下降。 */
 HAL_StatusTypeDef Arm_LiftOnlyToMm(float down_mm, uint16_t speed_rpm);
 HAL_StatusTypeDef Arm_ExtendToMm(float out_mm, uint16_t speed_rpm);
+/* 视觉跟随专用。运行中覆盖2号目标，运动任务负责限位、防撞和发送。 */
+HAL_StatusTypeDef Arm_TrackExtendToMm(float out_mm);
 /* 两轴共用一条请求。普通高度同时运动，下降进入低位时先伸出，低位缩回前先抬升。 */
 HAL_StatusTypeDef Arm_MoveBothToMm(float down_mm, float out_mm,
                                   uint16_t lift_rpm, uint16_t extend_rpm);

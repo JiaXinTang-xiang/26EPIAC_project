@@ -1,5 +1,6 @@
 ﻿#include "stepper_feedback_task.h"
 #include "arm_motion.h"
+#include "arm_bench.h"
 #include "gimbal_control.h"
 
 #define STEPCTRL_TASK_PERIOD 20U
@@ -44,7 +45,9 @@ void StepperFeedback_Task(void *pvParameters)
             StepMotor_GetPosition((u8)(i + 1U), &position[i]);
         }
 
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(STEPCTRL_TASK_PERIOD));
+        uint32_t period = STEPCTRL_TASK_PERIOD;
+        if (ArmBench_Tracking()) period = ARM_BENCH_FEEDBACK_SLOT_MS;
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(period));
     }
 }
 

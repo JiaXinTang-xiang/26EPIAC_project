@@ -7,7 +7,7 @@ import time
 
 from Vison.vision.uart_protocol import (
     ARM_STATUS, BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
-    CMD_QUERY, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP, DEBUG_TRY_Z, MODE_TASKS, TASK_MODES,
+    CMD_QUERY, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP, DEBUG_TRY_Z, MODE_TASKS, OK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
 )
 
@@ -15,8 +15,9 @@ from Vison.vision.uart_protocol import (
 class VisionSession:
     """独立于硬件的通信会话，锁保护模式/结果，不缓存待发送视频帧。"""
 
-    def __init__(self, send_hz=10, max_age_s=0.5, poll_arm=False, formal=False):
+    def __init__(self, send_hz=10, max_age_s=0.5, poll_arm=False, formal=False, *, track_send_hz=30):
         self.interval = 1 / send_hz
+        self.track_interval = 1 / track_send_hz
         self.max_age_s = max_age_s
         self.lock = threading.RLock()
         self.request = ModeRequest(0, None, 0, "startup")
@@ -25,6 +26,7 @@ class VisionSession:
         self.controls = deque(maxlen=64)
         self.stop_frame = None
         self.next_send = 0.0
+        self.last_track_frame_id = None
         self.qr_sent = False
         self.query_pending = False
         self.poll_next = 0.0
@@ -61,6 +63,7 @@ class VisionSession:
         self.pending = self.request
         self.latest = None
         self.next_send = 0.0
+        self.last_track_frame_id = None
         self.qr_sent = False
         self.query_pending = False
         return self.request
@@ -118,7 +121,7 @@ class VisionSession:
                 self._switch(None, 0, "disconnect")
 
     def _next_packet(self, now):
-        """锁内选包；控制应答优先，定位最多10Hz，确认二维码自动只发一次。"""
+        """控制应答优先，视觉跟随与普通识别分别限频。"""
         if self.controls:
             return self.controls.popleft()
         if self.poll_arm and now >= self.arm_poll_next:
@@ -131,15 +134,22 @@ class VisionSession:
         if now < self.next_send or (not poll and request.mode == "qr" and self.qr_sent):
             return None
         result = self.latest or {"mode": request.mode, "status": "waiting", "valid": False}
+        interval = self.interval
         if request.mode == "track":
+            interval = self.track_interval
             sample = track_sample(result, self.reference, now, min(self.max_age_s, TRACK_MAX_AGE_S))
+            status, frame_id = sample[:2]
+            if status == OK:
+                if frame_id == self.last_track_frame_id and not poll:
+                    return None
+                self.last_track_frame_id = frame_id
             packet = pack_frame(CMD_TRACK, TRACK_SAMPLE.pack(request.request_id, *sample))
         else:
             packet = encode_result(request.mode, request.request_id, result, now, self.max_age_s)
         if poll:
             self.query_pending = False
             self.poll_next = now + self.interval
-        self.next_send = now + self.interval
+        self.next_send = now + interval
         if request.mode == "qr" and packet[5] == 0:
             self.qr_sent = True
         return packet
@@ -162,7 +172,7 @@ class VisionSession:
 
 
 class SerialLink:
-    """独立线程以10ms周期检查接收/发送，串口异常后重连原端口。"""
+    """独立线程每约5毫秒检查串口，串口异常后重连原端口。"""
 
     def __init__(self, port, session, trace=None):
         """port 由用户显式指定；115200、8N1、无流控，禁止自动探测其他端口。"""
@@ -209,7 +219,7 @@ class SerialLink:
                     for command, payload in parser.feed(data, now):
                         self.session.handle(command, payload, now)
                     self.session.transmit(write_packet, now)
-                    self.stop_event.wait(0.01)
+                    self.stop_event.wait(0.005)
                 self.session.transmit(write_packet, time.monotonic(), stop_only=True)
             except (self.serial_module.SerialException, OSError) as exc:
                 detail = str(exc)

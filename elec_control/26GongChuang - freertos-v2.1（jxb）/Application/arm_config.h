@@ -185,8 +185,7 @@
 #define ARM_BENCH_LIFT_RPM 500U
 #define ARM_BENCH_EXTEND_RPM 100U
 #define ARM_BENCH_YAW_DEG_S 18.0f
-#define ARM_BENCH_OUT_STEP_MM 3.0f
-#define ARM_BENCH_YAW_STEP_DEG 0.9f
+#define ARM_BENCH_FEEDBACK_SLOT_MS 10U /* 4项轮询，跟随中每项约40ms。 */
 
 /* 矫正图du向右、dv向下。两行分别投影到云台角和伸缩方向。
  * 这是随相机安装调整的台架初值，先单轴确认方向。正输出为顺时针、向外。 */

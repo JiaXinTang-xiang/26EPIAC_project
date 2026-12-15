@@ -211,6 +211,23 @@ class SessionTests(unittest.TestCase):
         session.disconnected()
         self.assertIsNone(session.status_snapshot()[0])
 
+    def test_tracking_sends_latest_frame_at_30_hz_and_reports_expiry(self):
+        session = VisionSession()
+        session.set_reference((330, 230))
+        session.handle(CMD_MODE, request(11, 9), 10)
+        generation = session.take_request().generation
+        self.assertEqual(transmit(session, 10)[0], CMD_ACK)
+
+        for frame_id in (7, 8, 9):
+            session.publish(generation, dict(found("track"), frame_id=frame_id,
+                                             coordinate_space="undistorted_image_px"))
+            if frame_id == 7:
+                self.assertEqual(TRACK_SAMPLE.unpack(transmit(session, 10)[1])[2], 7)
+        self.assertIsNone(transmit(session, 10.030))
+        self.assertEqual(TRACK_SAMPLE.unpack(transmit(session, 10.034)[1])[2], 9)
+        self.assertIsNone(transmit(session, 10.080))
+        self.assertEqual(TRACK_SAMPLE.unpack(transmit(session, 10.51)[1])[1], STALE)
+
     def test_serial_shutdown_flushes_stop_without_other_writes(self):
         session = VisionSession(poll_arm=True)
         sent = []

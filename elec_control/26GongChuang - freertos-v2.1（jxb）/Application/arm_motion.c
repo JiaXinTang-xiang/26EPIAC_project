@@ -27,6 +27,7 @@ static ArmMoveRequest motion_request;
 static uint32_t motion_request_tick;
 static volatile uint8_t motion_stop_requested;
 static uint8_t clearance_locked;
+static uint8_t extend_tracking, extend_target_pending;
 
 typedef struct {
     uint32_t magnitude_counts;
@@ -113,6 +114,7 @@ static HAL_StatusTypeDef Arm_QueueMove(const ArmMoveRequest *request)
     else
     {
         motion_request = *request;
+        extend_tracking = extend_target_pending = 0U;
         motion_request_tick = HAL_GetTick();
         arm_motion_error = ARM_MOTION_ERROR_NONE;
         arm_motion_state = ARM_MOTION_PENDING;
@@ -143,6 +145,40 @@ HAL_StatusTypeDef Arm_LiftOnlyToMm(float down_mm, uint16_t speed_rpm)
 HAL_StatusTypeDef Arm_ExtendToMm(float out_mm, uint16_t speed_rpm)
 {
     return Arm_RequestMoveMm(2, out_mm, speed_rpm, 0U);
+}
+
+HAL_StatusTypeDef Arm_TrackExtendToMm(float out_mm)
+{
+    int32_t target;
+    if (Arm_MmToCounts(2U, out_mm, &target) != HAL_OK) return HAL_ERROR;
+
+    HAL_StatusTypeDef result = HAL_BUSY;
+    taskENTER_CRITICAL();
+    if (Arm_GetHomeStatus() != ARM_HOME_DONE || arm_motion_state == ARM_MOTION_ERROR)
+        result = HAL_ERROR;
+    else if (!motion_stop_requested && !Arm_HomingIsActive())
+    {
+        if (arm_motion_state == ARM_MOTION_IDLE || arm_motion_state == ARM_MOTION_DONE)
+        {
+            motion_request = (ArmMoveRequest){2U, target, ARM_BENCH_EXTEND_RPM, 0, 0U, 0U};
+            motion_request_tick = HAL_GetTick();
+            extend_tracking = 1U;
+            extend_target_pending = 0U;
+            arm_motion_error = ARM_MOTION_ERROR_NONE;
+            arm_motion_state = ARM_MOTION_PENDING;
+            result = HAL_OK;
+        }
+        else if (extend_tracking && (arm_motion_state == ARM_MOTION_PENDING ||
+                                     arm_motion_state == ARM_MOTION_MOVING))
+        {
+            /* 单槽覆盖，运动任务只消费最新目标。 */
+            motion_request.target = target;
+            extend_target_pending = 1U;
+            result = HAL_OK;
+        }
+    }
+    taskEXIT_CRITICAL();
+    return result;
 }
 
 HAL_StatusTypeDef Arm_MoveBothToMm(float down_mm, float out_mm,
@@ -251,9 +287,11 @@ static ArmMotionError Arm_SendPosition(uint8_t addr, int32_t target, uint16_t sp
 /* 发送前沿用本周期已校验的新鲜反馈，避免再次读取造成前后判断不一致。 */
 static ArmMotionError Arm_SendCheckedPosition(uint8_t addr, int32_t target, uint16_t speed,
                                              const StepMotorMotionFeedback *lift,
-                                             const StepMotorMotionFeedback *extend)
+                                             const StepMotorMotionFeedback *extend,
+                                             uint8_t tracking_update)
 {
-    if (lift->speed_rpm != 0 || extend->speed_rpm != 0)
+    /* 仅视觉伸缩续发允许2号仍在运动，1号必须保持观察高度。 */
+    if (lift->speed_rpm != 0 || (!tracking_update && extend->speed_rpm != 0))
         return ARM_MOTION_ERROR_NOT_SETTLED;
 
     int32_t lower_limit;
@@ -303,6 +341,7 @@ void Arm_MotionTask(void *pvParameters)
     uint8_t active_addr = 0;
     int32_t active_target = 0;
     uint32_t operation_start = 0;
+    uint32_t target_sent_tick = 0;
     ArmMoveProgress progress = {0};
     ArmMoveProgress extend_progress = {0};
     uint32_t handoff_start = 0;
@@ -406,9 +445,12 @@ void Arm_MotionTask(void *pvParameters)
                 continue;
             }
 
+            taskENTER_CRITICAL();
             active_addr = motion_request.addr;
             active_target = motion_request.target;
             uint16_t active_speed = motion_request.speed;
+            extend_target_pending = 0U;
+            taskEXIT_CRITICAL();
             if (motion_request.hold_extend &&
                 active_target <= ARM_CLEARANCE_ENTER_COUNTS + ARM_MOTION_ARRIVAL_COUNTS &&
                 extend.position > ARM_CLEARANCE_TARGET_COUNTS)
@@ -473,8 +515,9 @@ void Arm_MotionTask(void *pvParameters)
             if (active_addr == 2)
                 progress.last_position = extend.position;
             operation_start = now;
+            target_sent_tick = now;
             progress.last_progress = now;
-            ArmMotionError error = Arm_SendCheckedPosition(active_addr, active_target, active_speed, &lift, &extend);
+            ArmMotionError error = Arm_SendCheckedPosition(active_addr, active_target, active_speed, &lift, &extend, 0U);
             if (error != ARM_MOTION_ERROR_NONE)
                 Arm_MotionFail(error);
             continue;
@@ -501,7 +544,29 @@ void Arm_MotionTask(void *pvParameters)
         StepMotorMotionFeedback feedback = lift;
         if (active_addr == 2)
             feedback = extend;
-        if (Arm_PositionArrived(active_addr, &feedback, active_target, operation_start, now, &progress))
+        if (extend_tracking && arm_motion_state == ARM_MOTION_MOVING)
+        {
+            taskENTER_CRITICAL();
+            int32_t target = active_target;
+            if (extend_target_pending)
+            {
+                target = motion_request.target;
+                extend_target_pending = 0U;
+            }
+            taskEXIT_CRITICAL();
+            if (target != active_target)
+            {
+                ArmMotionError sent = Arm_SendCheckedPosition(2U, target, ARM_BENCH_EXTEND_RPM, &lift, &extend, 1U);
+                if (sent != ARM_MOTION_ERROR_NONE)
+                {
+                    Arm_MotionFail(sent);
+                    continue;
+                }
+                active_target = target;
+                target_sent_tick = now;
+            }
+        }
+        if (Arm_PositionArrived(active_addr, &feedback, active_target, target_sent_tick, now, &progress))
         {
             if (arm_motion_state != ARM_MOTION_CLEARANCE)
             {
@@ -531,9 +596,10 @@ void Arm_MotionTask(void *pvParameters)
                     speed = motion_request.speed;
                 }
                 operation_start = now;
+                target_sent_tick = now;
                 progress.last_progress = now;
                 arm_motion_state = ARM_MOTION_MOVING;
-                ArmMotionError sent = Arm_SendCheckedPosition(active_addr, active_target, speed, &lift, &extend);
+                ArmMotionError sent = Arm_SendCheckedPosition(active_addr, active_target, speed, &lift, &extend, 0U);
                 if (sent != ARM_MOTION_ERROR_NONE) Arm_MotionFail(sent);
                 continue;
             }

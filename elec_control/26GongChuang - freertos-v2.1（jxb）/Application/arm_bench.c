@@ -18,6 +18,7 @@ static BenchPid yaw_pid, out_pid;
 static float yaw_turn_offset_deg;
 static uint32_t last_receive, last_frame_id, settled_ms;
 static uint8_t selected_axes, seen_frame, was_settled;
+static uint8_t yaw_chasing, out_chasing;
 static float z_target_mm;
 static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
 static int16_t still_du, still_dv;
@@ -196,7 +197,7 @@ uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
     const float yaw_absolute = -g_gimbal_motion.target_pos * BENCH_RAD_TO_DEG;
     yaw_turn_offset_deg = yaw_absolute - remainderf(yaw_absolute, 360.0f);
     last_receive = settled_ms = now;
-    seen_frame = 0U;
+    seen_frame = yaw_chasing = out_chasing = 0U;
     was_settled = 1U;
     status.state = ARM_BENCH_FOLLOW;
     status.reason = ARM_BENCH_NO_REASON;
@@ -354,6 +355,32 @@ static void Bench_ExpirePick(uint32_t now)
     }
 }
 
+/* PID输出位置修正，目标只截在机构的总行程内。 */
+static uint8_t Bench_UpdateTargets(float yaw_delta, float out_delta)
+{
+    if (!status.pose_valid) return 1U;
+    const float out_target = Bench_Clamp(status.out_mm + out_delta, 0.0f, ARM_EXTEND_MAX_OUT_MM);
+    const uint8_t extend = out_delta != 0.0f && out_target != status.out_mm;
+    if (extend || out_chasing)
+    {
+        const HAL_StatusTypeDef sent = Arm_TrackExtendToMm(out_target);
+        if (sent == HAL_ERROR) return 0U;
+        if (sent == HAL_OK) out_chasing = extend;
+    }
+
+    const float current = -g_gimbal_motion.actual_pos * BENCH_RAD_TO_DEG - yaw_turn_offset_deg;
+    const float yaw_target = Bench_Clamp(current + yaw_delta, -GIMBAL_MAX_TARGET_DEG, GIMBAL_MAX_TARGET_DEG);
+    const uint8_t turn = yaw_delta != 0.0f && yaw_target != current;
+    if (turn || yaw_chasing)
+    {
+        if (!Gimbal_TrackPosition(-(yaw_target + yaw_turn_offset_deg) / BENCH_RAD_TO_DEG,
+                                  ARM_BENCH_YAW_DEG_S))
+            return 0U;
+        yaw_chasing = turn;
+    }
+    return 1U;
+}
+
 void ArmBench_Poll(uint32_t now)
 {
     Bench_ReadPose();
@@ -382,6 +409,12 @@ void ArmBench_Poll(uint32_t now)
         status.state = ARM_BENCH_FOLLOW;
         status.reason = ARM_BENCH_LOST;
         Bench_ResetPid();
+    }
+    /* 丢失图像时撤回旧目标，当前位置成为保持目标。 */
+    if (status.vision.status != VISION_OK && !Bench_UpdateTargets(0.0f, 0.0f))
+    {
+        ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        return;
     }
     const uint8_t settled = Bench_Settled();
     if (settled && !was_settled) settled_ms = now;
@@ -467,46 +500,27 @@ void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now)
     if (selected_axes == ARM_BENCH_EXTEND_ONLY) yaw_error = 0.0f;
     if (selected_axes == ARM_BENCH_YAW_ONLY) out_error = 0.0f;
     status.reason = ARM_BENCH_NO_REASON;
+    const float yaw_delta = Bench_PidStep(&yaw_pid, yaw_error, now);
+    const float out_delta = Bench_PidStep(&out_pid, out_error, now);
+    if (!isfinite(yaw_delta) || !isfinite(out_delta) ||
+        !Bench_UpdateTargets(yaw_delta, out_delta))
+    {
+        ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        return;
+    }
+    if (!Bench_Settled()) was_settled = 0U;
+
     if (fabsf(yaw_error) <= ARM_BENCH_DEADBAND_PX && fabsf(out_error) <= ARM_BENCH_DEADBAND_PX)
     {
-        if (!was_settled || !Bench_Settled() || now - settled_ms < sample->age_ms) return;
+        if (!was_settled || now - settled_ms < sample->age_ms) return;
         if (status.aligned_frames < 3U) ++status.aligned_frames;
         if (status.aligned_frames >= 3U) status.state = ARM_BENCH_ALIGNED;
-        yaw_pid.pid.Integral_Error = out_pid.pid.Integral_Error = 0.0f;
-        yaw_pid.started = out_pid.started = 0U;
         Bench_CheckPendingPick(sample, now);
         return;
     }
     status.state = ARM_BENCH_FOLLOW;
     status.aligned_frames = 0U;
     still_started = 0U;
-    if (Bench_LinearReady())
-    {
-        const float correction = Bench_Clamp(Bench_PidStep(&out_pid, out_error, now),
-                                             -ARM_BENCH_OUT_STEP_MM, ARM_BENCH_OUT_STEP_MM);
-        const float target = Bench_Clamp(status.out_mm + correction, 0.0f, ARM_EXTEND_MAX_OUT_MM);
-        if (isfinite(correction) && correction != 0.0f && target != status.out_mm &&
-            Arm_ExtendToMm(target, ARM_BENCH_EXTEND_RPM) != HAL_OK)
-        {
-            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
-            return;
-        }
-    }
-    if (Bench_YawReady())
-    {
-        const float correction = Bench_Clamp(Bench_PidStep(&yaw_pid, yaw_error, now),
-                                             -ARM_BENCH_YAW_STEP_DEG, ARM_BENCH_YAW_STEP_DEG);
-        const float current = -g_gimbal_motion.actual_pos * BENCH_RAD_TO_DEG - yaw_turn_offset_deg;
-        const float target = Bench_Clamp(current + correction, -GIMBAL_MAX_TARGET_DEG, GIMBAL_MAX_TARGET_DEG);
-        if (isfinite(correction) && correction != 0.0f && target != current &&
-            !Gimbal_MoveToRecordedPosition(-(target + yaw_turn_offset_deg) / BENCH_RAD_TO_DEG,
-                                           ARM_BENCH_YAW_DEG_S))
-        {
-            ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
-            return;
-        }
-    }
-    if (!Bench_Settled()) was_settled = 0U;
 }
 
 const ArmBenchStatus *ArmBench_GetStatus(void)

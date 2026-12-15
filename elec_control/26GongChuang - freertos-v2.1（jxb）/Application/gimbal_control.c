@@ -5,6 +5,7 @@
 #endif
 #include "FreeRTOS.h"
 #include "task.h"
+#include <math.h>
 #include <string.h>
 
 volatile Gimbal_CanState_t g_gimbal_can;

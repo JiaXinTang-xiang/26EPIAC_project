@@ -167,6 +167,7 @@ uint8_t Gimbal_MoveTo(float angle_deg, float speed_deg_s);
 /* 返回先前保存的驱动器目标位置（g_gimbal_motion.target_pos，单位rad）。
  * 保留原目标圈数，避免重复抓放时逐批向同一方向多转一圈。 */
 uint8_t Gimbal_MoveToRecordedPosition(float position_rad, float speed_deg_s);
+uint8_t Gimbal_TrackPosition(float position_rad, float speed_deg_s);
 
 /* 运动中的新鲜位置反馈进入给定角度范围时返回1，供其他轴提前接力。 */
 uint8_t Gimbal_IsApproachingTarget(float tolerance_deg);
