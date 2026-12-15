@@ -3,6 +3,7 @@ volatile uint32_t g_gimbal_motion_request;
 volatile Gimbal_HomeState_t g_gimbal_home;
 volatile Gimbal_TimeoutState_t g_gimbal_timeout;
 volatile Gimbal_MotionState_t g_gimbal_motion;
+volatile Gimbal_MotionCanFault_t g_gimbal_motion_can_fault;
 volatile Gimbal_MotionConfig_t g_gimbal_motion_config = {
     .angle_deg = GIMBAL_MOTION_TRAVEL_DEG,
     .speed_deg_s = GIMBAL_MOTION_SPEED_DEG_S,
@@ -32,7 +33,21 @@ static uint8_t motion_finite(float x)
 }
 static uint8_t motion_can_ok(void)
 {
-    return HAL_CAN_GetError(&hcan1) == 0U && (hcan1.Instance->ESR & 0xFFFF0077UL) == 0U;
+    uint32_t hal_error = HAL_CAN_GetError(&hcan1);
+    uint32_t esr = hcan1.Instance->ESR;
+    /* 错误计数和上一帧错误码用于诊断。总线告警、被动或关闭仍触发停机。 */
+    if (hal_error == HAL_CAN_ERROR_NONE && (esr & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF)) == 0U)
+        return 1U;
+
+    if (!g_gimbal_motion_can_fault.valid)
+    {
+        g_gimbal_motion_can_fault.tick_ms = HAL_GetTick();
+        g_gimbal_motion_can_fault.phase = g_gimbal_motion.phase;
+        g_gimbal_motion_can_fault.hal_error = hal_error;
+        g_gimbal_motion_can_fault.esr = esr;
+        g_gimbal_motion_can_fault.valid = 1U;
+    }
+    return 0U;
 }
 static uint8_t motion_fresh(const Gimbal_CanRx_t *rx, uint32_t now)
 {

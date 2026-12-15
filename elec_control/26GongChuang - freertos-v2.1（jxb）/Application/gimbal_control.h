@@ -126,6 +126,12 @@ typedef struct {
 extern volatile uint32_t g_gimbal_motion_request;
 extern volatile Gimbal_MotionState_t g_gimbal_motion;
 
+/* 保存本次启动后第一次触发云台CAN故障时的原始值，供烧录器只读查看。 */
+typedef struct {
+    uint32_t valid, tick_ms, phase, hal_error, esr;
+} Gimbal_MotionCanFault_t;
+extern volatile Gimbal_MotionCanFault_t g_gimbal_motion_can_fault;
+
 /* ISR单写的寄存器回复邮箱；任务在短PRIMASK区复制，sequence为偶数时完整。
  * request为本机pending序号；CAN协议无事务号，无法识别同RID极晚的旧回复。 */
 typedef struct {

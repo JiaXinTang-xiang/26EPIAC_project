@@ -708,10 +708,7 @@ static void ArmLink_HostPoll(void)
         host_parser.size = 0U;
         Vision_Invalidate();
         if (ArmBench_Tracking())
-        {
-            VisionTrackSample lost = {0U, 0U, 0, 0, VISION_CAMERA_ERROR};
-            ArmBench_Sample(&lost, now);
-        }
+            ArmBench_Sample(NULL, now);
         else
             ArmBench_Stop(ARM_BENCH_TIMEOUT);
     }

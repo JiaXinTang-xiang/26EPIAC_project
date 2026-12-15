@@ -32,6 +32,7 @@ uint8_t ArmBench_RequestZ(float down_mm, uint8_t grab, uint32_t now);
 uint8_t ArmBench_Release(uint32_t now);
 void ArmBench_Heartbeat(uint32_t now);
 void ArmBench_Stop(uint8_t reason);
+/* sample为空时通知本地接收异常，不更新串口收帧时间。 */
 void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now);
 void ArmBench_Poll(uint32_t now);
 const ArmBenchStatus *ArmBench_GetStatus(void);

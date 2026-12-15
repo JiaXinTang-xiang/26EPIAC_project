@@ -180,16 +180,20 @@
 /* 台架。XY 在观察高度跟随，确认抓取后保持 XY，再执行 Z 动作。 */
 #define ARM_BENCH_OUT_MM ARM_PICK_PLACE_OBSERVE_OUT_MM
 #define ARM_BENCH_DOWN_MM ARM_PICK_PLACE_OBSERVE_DOWN_MM
+#define ARM_BENCH_OBSERVE_ANGLE_DEG ARM_PICK_PLACE_KEY2_ANGLE_DEG /* 相对标定零点的绝对角度。 */
+#define ARM_BENCH_OBSERVE_SPEED_DEG_S ARM_PICK_PLACE_GIMBAL_DEG_S
 #define ARM_BENCH_LIFT_RPM 500U
-#define ARM_BENCH_EXTEND_RPM 75U
-#define ARM_BENCH_YAW_DEG_S 12.0f
+#define ARM_BENCH_EXTEND_RPM 100U
+#define ARM_BENCH_YAW_DEG_S 18.0f
+#define ARM_BENCH_OUT_STEP_MM 3.0f
+#define ARM_BENCH_YAW_STEP_DEG 0.9f
 
 /* 矫正图du向右、dv向下。两行分别投影到云台角和伸缩方向。
  * 这是随相机安装调整的台架初值，先单轴确认方向。正输出为顺时针、向外。 */
 #define ARM_BENCH_YAW_U 1.0f
 #define ARM_BENCH_YAW_V 0.0f
 #define ARM_BENCH_OUT_U 0.0f
-#define ARM_BENCH_OUT_V 1.0f
+#define ARM_BENCH_OUT_V (-1.0f) /* 台架实测，图像向下的偏差对应向内修正。 */
 #define ARM_BENCH_YAW_KP 0.030f    /* 度 / px */
 #define ARM_BENCH_YAW_KI 0.0f
 #define ARM_BENCH_YAW_KD 0.0f
