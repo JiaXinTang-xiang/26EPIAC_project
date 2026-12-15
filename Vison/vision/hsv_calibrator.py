@@ -21,7 +21,8 @@ from Vison.vision.camera import CameraFrame, CameraStream
 from Vison.vision.image_correction import ImageCorrection
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.material_hsv import (
-    DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, HsvRange, estimate_range, sample_patch,
+    DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, HsvRange, draw_material_shape,
+    estimate_range, sample_patch,
 )
 
 
@@ -168,15 +169,17 @@ class Calibrator(QMainWindow):
         side.addLayout(grid)
 
         form = QFormLayout()
-        self.area = []
-        for title, number in (("最小面积 (px²)", profile.min_area), ("最大面积 (px²)", profile.max_area)):
+        self.size_controls = []
+        for title, number in (("最小面积 (px²)", profile.min_area), ("最大面积 (px²)", profile.max_area),
+                              ("最小短轴直径 (px)", profile.min_minor_axis),
+                              ("最大长轴直径 (px)", profile.max_major_axis)):
             control = QSpinBox()
             control.setRange(1, max(profile.width * profile.height, number))
             control.setValue(number)
             control.setKeyboardTracking(False)
-            control.valueChanged.connect(self.update_area)
+            control.valueChanged.connect(self.update_sizes)
             form.addRow(title, control)
-            self.area.append(control)
+            self.size_controls.append(control)
         side.addLayout(form)
 
         for title, callback in (("撤销上次取样", self.undo_sample),
@@ -249,12 +252,13 @@ class Calibrator(QMainWindow):
         self.message.clear()
         self.dirty = True
 
-    def update_area(self, *_):
-        low, high = (widget.value() for widget in self.area)
-        if low > high:
-            self.message.setText("最小面积不能大于最大面积")
+    def update_sizes(self, *_):
+        low, high, short, long = (widget.value() for widget in self.size_controls)
+        if low > high or short > long:
+            self.message.setText("最小面积或直径不能大于对应上限")
             return
         self.profile.min_area, self.profile.max_area = low, high
+        self.profile.min_minor_axis, self.profile.max_major_axis = short, long
         self.message.clear()
         self.dirty = True
 
@@ -366,14 +370,24 @@ class Calibrator(QMainWindow):
         if self.profile.roi is not None:
             x0, y0, x1, y1 = self.profile.roi
             cv2.rectangle(display, (x0, y0), (x1 - 1, y1 - 1), (255, 210, 40), 1)
-        for blob in blobs:
-            x0, y0, x1, y1 = blob.bbox
+        points = []
+        for index, blob in enumerate(blobs):
+            x0, y0, _, _ = blob.bbox
             point = tuple(round(value) for value in blob.center)
             ink = (105, 255, 100) if blob.competition_id == color_id else (20, 205, 255)
-            cv2.rectangle(display, (x0, y0), (x1, y1), ink, 2)
+            draw_material_shape(display, blob.contour, blob.ellipse, ink)
             cv2.drawMarker(display, point, ink, cv2.MARKER_CROSS, 12, 2)
-            cv2.putText(display, str(blob.competition_id), (x0, max(15, y0 - 5)),
+            short, long = sorted(blob.ellipse[1])
+            label = f"{blob.competition_id}  {blob.area:.0f} px^2  {short:.1f}x{long:.1f} px"
+            text_width = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, .55, 1)[0][0]
+            label_x = min(x0, max(0, display.shape[1] - text_width - 1))
+            cv2.putText(display, label, (label_x, max(15, y0 - 5)),
                         cv2.FONT_HERSHEY_SIMPLEX, .55, ink, 1, cv2.LINE_AA)
+            if index < 8:
+                name = MATERIAL_COLORS[blob.competition_id][1]
+                u, v = blob.center
+                points.append(f"{name}  ({u:.1f}, {v:.1f}) px · 面积 {blob.area:.0f} px²\n"
+                              f"短轴 {short:.1f} px · 长轴 {long:.1f} px")
         self.preview.show_image(display)
         # QLabel 展示等比缩放的二值掩膜。
         mask_image = QImage(mask.data, mask.shape[1], mask.shape[0], mask.strides[0],
@@ -382,8 +396,6 @@ class Calibrator(QMainWindow):
             280, 158, Qt.AspectRatioMode.KeepAspectRatio,
         ))
         summary = f"识别 {len(blobs)} 件" + (f" · 排除 {conflicts} 个颜色冲突候选" if conflicts else "")
-        points = [f"{MATERIAL_COLORS[item.competition_id][1]}  ({item.center[0]:.1f}, {item.center[1]:.1f}) px"
-                  for item in blobs[:8]]
         self.detections.setText("\n".join([summary, *points]))
 
     def closeEvent(self, event):

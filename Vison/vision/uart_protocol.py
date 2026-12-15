@@ -167,6 +167,10 @@ def track_sample(result, reference, now, max_age_s):
     if timestamp is None or not 0 <= now - timestamp <= max_age_s or frame_id is None:
         return STALE, 0, 0, 0, 0
     red = [item for item in result.get("detections", []) if item["competition_id"] == 1]
+    if len(red) > 1 and result.get("point_method") == "hsv_ellipse_center":
+        red.sort(key=lambda item: item["shape_score"], reverse=True)
+        if red[0]["shape_score"] - red[1]["shape_score"] >= 0.15:
+            red = red[:1]
     if len(red) != 1:
         return (AMBIGUOUS if red else NOT_FOUND), 0, 0, 0, 0
     u, v = red[0]["center"]

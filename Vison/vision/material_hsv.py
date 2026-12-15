@@ -1,4 +1,4 @@
-"""OpenCV 物料取色与定位，输入 BGR 图，输出颜色编号和轮廓质心。"""
+"""OpenCV 物料取色与定位，输入 BGR 图，输出颜色编号和顶面椭圆中心。"""
 
 from dataclasses import dataclass, fields
 import json
@@ -63,8 +63,10 @@ class HsvProfile:
     coordinate_space: str
     colors: dict[int, HsvRange]
     roi: tuple[int, int, int, int] | None = None
-    min_area: int = 150
-    max_area: int = 30000
+    min_area: int = 1800
+    max_area: int = 15000
+    min_minor_axis: int = 12
+    max_major_axis: int = 220
 
     def __post_init__(self):
         if any(type(size) is not int or size <= 0 for size in (self.width, self.height)):
@@ -75,6 +77,10 @@ class HsvProfile:
             0 < self.min_area <= self.max_area
         ):
             raise ValueError("面积范围非法")
+        if any(type(axis) is not int for axis in (self.min_minor_axis, self.max_major_axis)) or not (
+            0 < self.min_minor_axis <= self.max_major_axis
+        ):
+            raise ValueError("椭圆直径范围非法")
         if self.roi is not None:
             x0, y0, x1, y1 = self.roi
             if any(type(value) is not int for value in self.roi) or not (
@@ -95,6 +101,8 @@ class HsvProfile:
                 {int(key): HsvRange(**value) for key, value in data["colors"].items()},
                 tuple(data["roi"]) if data.get("roi") is not None else None,
                 data["min_area"], data["max_area"],
+                data.get("min_minor_axis", data.get("min_box_side", 12)),
+                data.get("max_major_axis", data.get("max_box_side", 220)),
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"HSV 阈值配置无效：{exc}") from exc
@@ -108,6 +116,7 @@ class HsvProfile:
             "version": 1, "width": self.width, "height": self.height,
             "coordinate_space": self.coordinate_space, "roi": self.roi,
             "min_area": self.min_area, "max_area": self.max_area,
+            "min_minor_axis": self.min_minor_axis, "max_major_axis": self.max_major_axis,
             "colors": {str(key): vars(bounds) for key, bounds in sorted(self.colors.items())},
         }
         tmp = None
@@ -232,10 +241,62 @@ class MaterialBlob:
     bbox: tuple[int, int, int, int]
     center: tuple[float, float]
     area: float
-    point_method: str = "hsv_contour_centroid"
+    contour: tuple[tuple[int, int], ...]
+    ellipse: tuple[tuple[float, float], tuple[float, float], float]
+    circularity: float
+    fill_ratio: float
+    edge_support: float
+    shape_score: float
 
     def to_dict(self):
         return vars(self).copy()
+
+
+ELLIPSE_ANGLES = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+ELLIPSE_X, ELLIPSE_Y = np.cos(ELLIPSE_ANGLES), np.sin(ELLIPSE_ANGLES)
+
+
+def measure_ellipse(contour, mask, valid, area, profile):
+    if len(contour) < 5:
+        return None
+    try:
+        ellipse = cv2.fitEllipse(contour)
+    except cv2.error:
+        return None
+    (cx, cy), (da, db), angle = ellipse
+    if not all(map(math.isfinite, (cx, cy, da, db, angle))):
+        return None
+    if min(da, db) < profile.min_minor_axis or max(da, db) > profile.max_major_axis:
+        return None
+    if cv2.pointPolygonTest(contour, (cx, cy), False) < 0:
+        return None
+
+    ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    a, b = da / 2, db / 2
+    rx, ry = math.hypot(a * ca, b * sa), math.hypot(a * sa, b * ca)
+    height, width = mask.shape
+    if not (0 <= cx - rx and cx + rx <= width - 1 and 0 <= cy - ry and cy + ry <= height - 1):
+        return None
+    x0, y0 = max(0, math.floor(cx - rx) - 2), max(0, math.floor(cy - ry) - 2)
+    x1, y1 = min(width, math.ceil(cx + rx) + 3), min(height, math.ceil(cy + ry) + 3)
+    ellipse_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.ellipse(ellipse_mask, ((cx - x0, cy - y0), (da, db), angle), 255, cv2.FILLED)
+    inside = ellipse_mask > 0
+    if valid is not None and not valid[y0:y1, x0:x1][inside].all():
+        return None
+    fill_ratio = float(np.mean(mask[y0:y1, x0:x1][inside] > 0))
+    boundary = np.zeros_like(ellipse_mask)
+    cv2.drawContours(boundary, [contour], -1, 255, 5, offset=(-x0, -y0))
+    u = np.rint(cx - x0 + a * ELLIPSE_X * ca - b * ELLIPSE_Y * sa).astype(int)
+    v = np.rint(cy - y0 + a * ELLIPSE_X * sa + b * ELLIPSE_Y * ca).astype(int)
+    edge_support = float(np.mean(boundary[v, u] > 0))
+    circularity = min(1.0, 4 * math.pi * area / cv2.arcLength(contour, True)**2)
+    return ellipse, circularity, fill_ratio, edge_support
+
+
+def draw_material_shape(image, contour, ellipse, color):
+    cv2.polylines(image, [np.asarray(contour, dtype=np.int32)], True, (40, 195, 255), 1)
+    cv2.ellipse(image, ellipse, color, 2, cv2.LINE_AA)
 
 
 class HsvMaterialDetector:
@@ -268,10 +329,8 @@ class HsvMaterialDetector:
                 x, y, w, h = cv2.boundingRect(contour)
                 if x == 0 or y == 0 or x + w == x1 - x0 or y + h == y1 - y0:
                     continue
-                if min(w, h) / max(w, h) < .45 or area / (w * h) < .35:
-                    continue
-                hull_area = cv2.contourArea(cv2.convexHull(contour))
-                if area < .72 * hull_area:
+                measured = measure_ellipse(contour, mask, valid, area, profile)
+                if measured is None:
                     continue
                 filled = np.zeros((h, w), dtype=np.uint8)
                 cv2.drawContours(filled, [contour], -1, 255, cv2.FILLED, offset=(-x, -y))
@@ -283,12 +342,16 @@ class HsvMaterialDetector:
                        for key, other in masks.items() if key != color_id):
                     conflicts += 1
                     continue
-                moments = cv2.moments(contour)
-                center = (x0 + moments["m10"] / moments["m00"],
-                          y0 + moments["m01"] / moments["m00"])
-                blobs.append(MaterialBlob(MATERIAL_COLORS[color_id][0], color_id,
-                                          (x0 + x, y0 + y, x0 + x + w - 1, y0 + y + h - 1),
-                                          center, area))
+                ((cx, cy), diameters, angle), circularity, fill_ratio, edge_support = measured
+                center = (cx + x0, cy + y0)
+                shape_score = .15 * circularity + .35 * fill_ratio + .50 * edge_support
+                points = tuple((int(u) + x0, int(v) + y0) for u, v in contour[:, 0])
+                blobs.append(MaterialBlob(
+                    MATERIAL_COLORS[color_id][0], color_id,
+                    (x0 + x, y0 + y, x0 + x + w - 1, y0 + y + h - 1),
+                    center, area, points, (center, diameters, angle),
+                    circularity, fill_ratio, edge_support, shape_score,
+                ))
         preview = None
         if preview_color is not None:
             preview = np.zeros(frame.shape[:2], dtype=np.uint8)

@@ -4,8 +4,8 @@
   "height": 480,
   "coordinate_space": "undistorted_image_px",
   "roi": null,
-  "min_area": 150,
-  "max_area": 30000,
+  "min_area": 1800,
+  "max_area": 15000,
   "colors": {
     "1": {
       "h_min": 172,

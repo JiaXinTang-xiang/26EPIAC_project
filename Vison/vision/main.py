@@ -12,7 +12,7 @@ import numpy as np
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
-from Vison.vision.material_hsv import DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile
+from Vison.vision.material_hsv import DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, draw_material_shape
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
@@ -134,7 +134,7 @@ def process_frame(packet, mode, yolo, qr, hsv=None):
         result.update(
             detections=[item.to_dict() for item in detections],
             status="detected_coarse" if detections else "ambiguous" if conflicts else "not_found",
-            valid=bool(detections), point_method="hsv_contour_centroid",
+            valid=bool(detections), point_method="hsv_ellipse_center",
             detail=f"排除 {conflicts} 个颜色冲突候选" if conflicts else "",
         )
     else:
@@ -177,7 +177,10 @@ def annotate_frame(image, result):
         x1, y1, x2, y2 = (int(round(value)) for value in item["bbox"])
         u, v = (int(round(value)) for value in item["center"])
         color = (0, 220, 255) if item["competition_id"] is None else (80, 240, 80)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        if "ellipse" in item:
+            draw_material_shape(frame, item["contour"], item["ellipse"], color)
+        else:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.drawMarker(frame, (u, v), color, cv2.MARKER_CROSS, 14, 2)
         score = f" {item['confidence']:.2f}" if "confidence" in item else ""
         label = f"{item['name']}{score} ({u},{v})"
@@ -202,7 +205,7 @@ def draw_view(image, result, fps, size):
         f"Processing FPS: {fps:.1f}",
         f"Age: {result.get('data_age_ms')} ms  Infer: {result.get('processing_ms')} ms",
         f"{'UNDISTORTED' if result['coordinate_space'] == 'undistorted_image_px' else 'RAW'} pixels: u right, v down",
-        "HSV CONTOUR CENTROID" if result.get("point_method") == "hsv_contour_centroid"
+        "HSV ELLIPSE CENTER" if result.get("point_method") == "hsv_ellipse_center"
         else "BBOX CENTER = COARSE, NOT calibrated grasp",
         "Coarse pixels only / No motion control",
     ]

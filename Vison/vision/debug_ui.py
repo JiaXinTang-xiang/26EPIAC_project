@@ -635,23 +635,33 @@ class DebugWindow(QMainWindow):
         detections = result["detections"]
         hsv = self.mode == "material" and self.hsv is not None
         if hsv:
-            detections = sorted(detections, key=lambda item: item["competition_id"])
+            detections = sorted(detections, key=lambda item: (item["competition_id"], -item["shape_score"]))
         elif self.mode == "material":
             # 调试表按权重类别顺序展示，不改变识别结果里的目标顺序。
             detections = sorted(detections, key=lambda item: item["class_id"])
-        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 轮廓质心' if hsv else '框中心'}像素")
-        self.target_table.horizontalHeaderItem(3).setText("面积 (px²)" if hsv else "置信度")
+        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 椭圆中心' if hsv else '框中心'}像素")
+        self.target_table.horizontalHeaderItem(3).setText("形状指标" if hsv else "置信度")
+        self.target_table.setColumnWidth(0, 52 if hsv else 69)
+        self.target_table.setColumnWidth(1, 38 if hsv else 50)
+        self.target_table.setColumnWidth(3, 126 if hsv else 65)
         self.target_table.setRowCount(len(detections))
         for row, item in enumerate(detections):
             identity = item["competition_id"]
             u, v = item["center"]
             label = COLORS.get(identity, item["name"]) if self.mode == "material" else item["name"]
-            measure = f"{item['area']:.0f}" if hsv else f"{item['confidence']:.2f}"
+            if hsv:
+                short, long = sorted(item["ellipse"][1])
+                measure = (f"{short:.0f}×{long:.0f} px · {item['area']:.0f} px²\n"
+                           f"圆 {item['circularity']:.2f}  填 {item['fill_ratio']:.2f}\n"
+                           f"贴 {item['edge_support']:.2f}  分 {item['shape_score']:.2f}")
+            else:
+                measure = f"{item['confidence']:.2f}"
+            self.target_table.setRowHeight(row, 62 if hsv else self.target_table.verticalHeader().defaultSectionSize())
             values = (label, str(identity or "—"), f"{u:.1f}, {v:.1f}", measure)
             for col, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                cell.setToolTip(value)
+                cell.setToolTip(f"{value}（短轴 × 长轴）" if hsv and col == 3 else value)
                 self.target_table.setItem(row, col, cell)
 
     def closeEvent(self, event):

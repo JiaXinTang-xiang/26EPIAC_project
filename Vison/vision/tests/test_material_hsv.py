@@ -10,7 +10,7 @@ import numpy as np
 from Vison.vision.camera import CameraFrame
 from Vison.vision.main import process_frame
 from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile, HsvRange, estimate_range, sample_patch
-from Vison.vision.uart_protocol import CMD_MATERIAL, SOF_HOST, FrameParser, encode_result
+from Vison.vision.uart_protocol import AMBIGUOUS, CMD_MATERIAL, OK, SOF_HOST, FrameParser, encode_result, track_sample
 
 
 class HsvTests(unittest.TestCase):
@@ -45,20 +45,38 @@ class HsvTests(unittest.TestCase):
         bounds, middle = estimate_range(samples, 1)
         self.assertGreater(bounds.h_min, bounds.h_max)
         self.assertIn(middle[0], (0, 179))
-        profile = HsvProfile(320, 240, "undistorted_image_px", {1: bounds}, (40, 40, 220, 140))
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: bounds}, (40, 40, 220, 140), min_area=150)
         packet = CameraFrame(frame, 10, 4., profile.coordinate_space)
         result = process_frame(packet, "material", None, None, HsvMaterialDetector(profile))
-        self.assertEqual([item["center"] for item in result["detections"]], [(80., 90.), (160., 90.)])
-        self.assertEqual(result["point_method"], "hsv_contour_centroid")
+        np.testing.assert_allclose([item["center"] for item in result["detections"]],
+                                   [(80., 90.), (160., 90.)], atol=.2)
+        self.assertEqual(result["point_method"], "hsv_ellipse_center")
         command, data = FrameParser(SOF_HOST).feed(encode_result("material", 1, result, 4.1, .5))[0]
         self.assertEqual(command, CMD_MATERIAL)
         self.assertEqual(data, bytes((1, 0, 0, 2, 1, 80, 0, 90, 0, 1, 160, 0, 90, 0)))
+
+    def test_ellipse_area_and_tracking_selection(self):
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: HsvRange(175, 8, 100, 255, 80, 255)})
+        self.assertEqual((profile.min_area, profile.max_area), (1800, 15000))
+        image = np.full((240, 320, 3), 200, dtype=np.uint8)
+        cv2.ellipse(image, (62, 70), (39, 23), 25, 0, 360, (0, 0, 220), -1)
+        cv2.circle(image, (155, 70), 29, (0, 0, 220), 5)
+        cv2.circle(image, (212, 25), 12, (0, 0, 220), -1)
+        cv2.circle(image, (242, 154), 73, (0, 0, 220), -1)
+        packet = CameraFrame(image, 2, 4., profile.coordinate_space)
+        result = process_frame(packet, "material", None, None, HsvMaterialDetector(profile))
+        solid, hollow = result["detections"]
+        np.testing.assert_allclose(solid["center"], (62, 70), atol=.5)
+        self.assertGreater(solid["fill_ratio"], hollow["fill_ratio"])
+        self.assertEqual(track_sample(result, (62, 70), 4.1, .5)[0], OK)
+        hollow["shape_score"] = solid["shape_score"]
+        self.assertEqual(track_sample(result, (62, 70), 4.1, .5)[0], AMBIGUOUS)
 
     def test_overlap_rejects_ambiguous_color_and_profile_can_be_reloaded(self):
         profile = HsvProfile(160, 160, "raw_image_px", {
             3: HsvRange(105, 125, 150, 255, 120, 255),
             6: HsvRange(108, 120, 150, 255, 120, 255),
-        })
+        }, min_area=150, min_minor_axis=15, max_major_axis=90)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             profile.save(path)
