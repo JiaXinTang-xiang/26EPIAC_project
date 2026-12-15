@@ -18,6 +18,7 @@ import cv2
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.material_hsv import MaterialConfirmation
 from Vison.vision.main import (
     add_material_options, annotate_frame, empty_result, expire_result, load_config,
     load_hsv_detector, material_profile_path, process_frame,
@@ -88,6 +89,7 @@ class VisionWorker(QThread):
 
     def run(self):
         capture = self.config["capture"]
+        material_confirmation = MaterialConfirmation(capture["max_frame_age_s"])
         size = capture["width"], capture["height"]
         camera = correction = None
         yolo = qr = None
@@ -97,6 +99,7 @@ class VisionWorker(QThread):
                 with self.lock:
                     generation, mode, raw, started = self.request
                 if generation != active:
+                    material_confirmation.reset()
                     if camera is not None and not camera.close():
                         self.publish(generation, None, empty_result(mode, "camera_error", "等待上一台相机释放"))
                         continue
@@ -117,6 +120,7 @@ class VisionWorker(QThread):
                         camera.start()
                     packet, error = camera.snapshot()
                     if packet is None or monotonic() - packet.timestamp > capture["max_frame_age_s"]:
+                        material_confirmation.reset()
                         if qr is not None:
                             qr.reset()
                         status = "camera_error" if packet is None else "stale"
@@ -134,11 +138,12 @@ class VisionWorker(QThread):
                             qr = QrDetector(self.config["qr"])
                         if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
-                        result = process_frame(packet, mode, yolo, qr, self.hsv)
+                        result = process_frame(packet, mode, yolo, qr, self.hsv, material_confirmation)
                         now = monotonic()
                         result["processing_ms"] = round((now - began) * 1000, 1)
                         _, current_error = camera.snapshot()
                         if current_error:
+                            material_confirmation.reset()
                             if qr is not None:
                                 qr.reset()
                             self.publish(generation, None,
@@ -639,7 +644,7 @@ class DebugWindow(QMainWindow):
         elif self.mode == "material":
             # 调试表按权重类别顺序展示，不改变识别结果里的目标顺序。
             detections = sorted(detections, key=lambda item: item["class_id"])
-        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 椭圆中心' if hsv else '框中心'}像素")
+        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 定位' if hsv else '框中心'}像素")
         self.target_table.horizontalHeaderItem(3).setText("形状指标" if hsv else "置信度")
         self.target_table.setColumnWidth(0, 52 if hsv else 69)
         self.target_table.setColumnWidth(1, 38 if hsv else 50)
@@ -649,7 +654,9 @@ class DebugWindow(QMainWindow):
             identity = item["competition_id"]
             u, v = item["center"]
             label = COLORS.get(identity, item["name"]) if self.mode == "material" else item["name"]
-            if hsv:
+            if hsv and item["ellipse"] is None:
+                measure = f'{item["area"]:.0f} px²\n轮廓质心'
+            elif hsv:
                 short, long = sorted(item["ellipse"][1])
                 measure = (f"{short:.0f}×{long:.0f} px · {item['area']:.0f} px²\n"
                            f"圆 {item['circularity']:.2f}  填 {item['fill_ratio']:.2f}\n"

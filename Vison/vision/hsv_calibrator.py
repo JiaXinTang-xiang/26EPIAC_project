@@ -22,7 +22,7 @@ from Vison.vision.image_correction import ImageCorrection
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.material_hsv import (
     DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, HsvRange, draw_material_shape,
-    estimate_range, sample_patch,
+    MaterialConfirmation, estimate_range, sample_patch,
 )
 
 
@@ -110,6 +110,7 @@ class Preview(QWidget):
 class Calibrator(QMainWindow):
     def __init__(self, profile, path, stream, correction, picture, max_age):
         super().__init__()
+        self.confirmation = MaterialConfirmation(max_age)
         self.setWindowTitle("物料 HSV 取色")
         self.resize(1190, 730)
         self.profile, self.path, self.stream, self.correction = profile, path, stream, correction
@@ -350,12 +351,14 @@ class Calibrator(QMainWindow):
         else:
             packet, error = self.stream.snapshot()
             if packet is None or monotonic() - packet.timestamp > self.max_age:
+                self.confirmation.reset()
                 self.packet, self.sequence = None, None
                 self.preview.show_image(None)
                 self.mask.clear()
                 self.detections.setText(error or "等待相机新帧")
                 return
-        if packet is not None and packet.sequence != self.sequence:
+        new_frame = packet is not None and packet.sequence != self.sequence
+        if new_frame:
             self.packet = self.correction.apply(packet) if self.correction else packet
             self.sequence = packet.sequence
             self.dirty = True
@@ -366,6 +369,12 @@ class Calibrator(QMainWindow):
         color_id = self.color.currentData()
         blobs, mask, conflicts = self.detector.detect(packet.image, packet.coordinate_space,
                                                        packet.valid_mask, color_id)
+        if self.stream is not None:
+            if not new_frame:
+                self.confirmation.reset()
+                blobs = []
+            else:
+                blobs = self.confirmation.update(blobs, packet.sequence, packet.timestamp)
         display = packet.image.copy()
         if self.profile.roi is not None:
             x0, y0, x1, y1 = self.profile.roi
@@ -377,8 +386,14 @@ class Calibrator(QMainWindow):
             ink = (105, 255, 100) if blob.competition_id == color_id else (20, 205, 255)
             draw_material_shape(display, blob.contour, blob.ellipse, ink)
             cv2.drawMarker(display, point, ink, cv2.MARKER_CROSS, 12, 2)
-            short, long = sorted(blob.ellipse[1])
-            label = f"{blob.competition_id}  {blob.area:.0f} px^2  {short:.1f}x{long:.1f} px"
+            if blob.ellipse is None:
+                dimensions = "轮廓质心"
+                axes_label = "CONTOUR"
+            else:
+                short, long = sorted(blob.ellipse[1])
+                dimensions = f"短轴 {short:.1f} px · 长轴 {long:.1f} px"
+                axes_label = f"{short:.1f}x{long:.1f} px"
+            label = f"{blob.competition_id}  {blob.area:.0f} px^2  {axes_label}"
             text_width = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, .55, 1)[0][0]
             label_x = min(x0, max(0, display.shape[1] - text_width - 1))
             cv2.putText(display, label, (label_x, max(15, y0 - 5)),
@@ -387,7 +402,7 @@ class Calibrator(QMainWindow):
                 name = MATERIAL_COLORS[blob.competition_id][1]
                 u, v = blob.center
                 points.append(f"{name}  ({u:.1f}, {v:.1f}) px · 面积 {blob.area:.0f} px²\n"
-                              f"短轴 {short:.1f} px · 长轴 {long:.1f} px")
+                              f"{dimensions}")
         self.preview.show_image(display)
         # QLabel 展示等比缩放的二值掩膜。
         mask_image = QImage(mask.data, mask.shape[1], mask.shape[0], mask.strides[0],

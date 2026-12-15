@@ -12,7 +12,9 @@ import numpy as np
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
-from Vison.vision.material_hsv import DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, draw_material_shape
+from Vison.vision.material_hsv import (
+    DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, MaterialConfirmation, draw_material_shape,
+)
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
@@ -119,7 +121,7 @@ def expire_result(result, now, max_age_s):
     return result
 
 
-def process_frame(packet, mode, yolo, qr, hsv=None):
+def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None):
     """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
     started = time.monotonic()
     result = empty_result(mode, "not_found", coordinate_space=packet.coordinate_space)
@@ -131,6 +133,8 @@ def process_frame(packet, mode, yolo, qr, hsv=None):
         result["valid"] = qr_result["confirmed"]
     elif hsv is not None and mode in ("material", "track"):
         detections, _, conflicts = hsv.detect(packet.image, packet.coordinate_space, packet.valid_mask)
+        if material_confirmation is not None:
+            detections = material_confirmation.update(detections, packet.sequence, packet.timestamp)
         result.update(
             detections=[item.to_dict() for item in detections],
             status="detected_coarse" if detections else "ambiguous" if conflicts else "not_found",
@@ -274,6 +278,7 @@ def run(args):
     capture = config["capture"]
     coordinate_space = "raw_image_px" if args.raw else "undistorted_image_px"
     hsv = load_hsv_detector(hsv_path, capture, coordinate_space) if hsv_path is not None else None
+    material_confirmation = MaterialConfirmation(capture["max_frame_age_s"])
     yolo = YoloDetector(config["models"], config["inference"])
     qr = QrDetector(config["qr"])
     arm_link = getattr(args, "arm_link", False)
@@ -318,6 +323,7 @@ def run(args):
                 break
             request = session.take_request()
             if request is not None:
+                material_confirmation.reset()
                 mode, generation = request.mode, request.generation
                 if camera is not None:
                     if not camera.close():
@@ -357,7 +363,7 @@ def run(args):
                                                          capture["width"], capture["height"],
                                                          camera.device)
                         packet = correction.apply(packet)
-                    result = process_frame(packet, mode, yolo, qr, hsv)
+                    result = process_frame(packet, mode, yolo, qr, hsv, material_confirmation)
                     result["processing_ms"] = round((time.monotonic() - preparation_started) * 1000, 1)
                     view_image = packet.image
                     processed += 1
@@ -374,6 +380,7 @@ def run(args):
                     view_image = None
                 if result["status"] in ("stale", "camera_error"):
                     qr.reset()
+                    material_confirmation.reset()
                 result["coordinate_space"] = coordinate_space
                 last_problem = report_camera_problem(result, last_problem)
                 session.publish(generation, result)

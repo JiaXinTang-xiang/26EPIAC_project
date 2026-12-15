@@ -14,7 +14,7 @@ from Vison.vision.material_colors import MATERIAL_COLORS
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[2] / "runs" / "material_hsv.json"
 OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
 
 @dataclass(frozen=True)
@@ -242,7 +242,7 @@ class MaterialBlob:
     center: tuple[float, float]
     area: float
     contour: tuple[tuple[int, int], ...]
-    ellipse: tuple[tuple[float, float], tuple[float, float], float]
+    ellipse: tuple[tuple[float, float], tuple[float, float], float] | None
     circularity: float
     fill_ratio: float
     edge_support: float
@@ -252,15 +252,57 @@ class MaterialBlob:
         return vars(self).copy()
 
 
+class MaterialConfirmation:
+    """同色轮廓中心在连续三张新帧内对应上才输出。"""
+
+    def __init__(self, max_gap_s):
+        self.max_gap_s = max_gap_s
+        self.reset()
+
+    def reset(self):
+        self.previous = []
+        self.last_frame = None
+        self.confirmed = []
+
+    def update(self, blobs, sequence, timestamp):
+        frame = sequence, timestamp
+        if frame == self.last_frame:
+            return self.confirmed
+        if self.last_frame is not None and not 0 < timestamp - self.last_frame[1] <= self.max_gap_s:
+            self.reset()
+        self.last_frame = frame
+        pairs = []
+        for index, blob in enumerate(blobs):
+            for previous_index, (old, _) in enumerate(self.previous):
+                if blob.competition_id != old.competition_id:
+                    continue
+                distance = math.dist(blob.center, old.center)
+                if distance <= 30:
+                    pairs.append((distance, index, previous_index))
+        counts = [1] * len(blobs)
+        used = set()
+        for _, index, previous_index in sorted(pairs):
+            if counts[index] == 1 and previous_index not in used:
+                counts[index] = min(self.previous[previous_index][1] + 1, 3)
+                used.add(previous_index)
+        self.previous = list(zip(blobs, counts))
+        self.confirmed = [blob for blob, count in self.previous if count == 3]
+        return self.confirmed
+
+
 ELLIPSE_ANGLES = np.linspace(0, 2 * np.pi, 36, endpoint=False)
 ELLIPSE_X, ELLIPSE_Y = np.cos(ELLIPSE_ANGLES), np.sin(ELLIPSE_ANGLES)
 
 
 def measure_ellipse(contour, mask, valid, area, profile):
-    if len(contour) < 5:
+    height, width = mask.shape
+    u, v = contour[:, 0].T
+    # 裁切造成的直边不参与椭圆拟合。
+    arc = contour[(u > 0) & (u < width - 1) & (v > 0) & (v < height - 1)]
+    if len(arc) < 5:
         return None
     try:
-        ellipse = cv2.fitEllipse(contour)
+        ellipse = cv2.fitEllipse(arc)
     except cv2.error:
         return None
     (cx, cy), (da, db), angle = ellipse
@@ -274,8 +316,7 @@ def measure_ellipse(contour, mask, valid, area, profile):
     ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
     a, b = da / 2, db / 2
     rx, ry = math.hypot(a * ca, b * sa), math.hypot(a * sa, b * ca)
-    height, width = mask.shape
-    if not (0 <= cx - rx and cx + rx <= width - 1 and 0 <= cy - ry and cy + ry <= height - 1):
+    if not (0 <= cx < width and 0 <= cy < height):
         return None
     x0, y0 = max(0, math.floor(cx - rx) - 2), max(0, math.floor(cy - ry) - 2)
     x1, y1 = min(width, math.ceil(cx + rx) + 3), min(height, math.ceil(cy + ry) + 3)
@@ -289,14 +330,20 @@ def measure_ellipse(contour, mask, valid, area, profile):
     cv2.drawContours(boundary, [contour], -1, 255, 5, offset=(-x0, -y0))
     u = np.rint(cx - x0 + a * ELLIPSE_X * ca - b * ELLIPSE_Y * sa).astype(int)
     v = np.rint(cy - y0 + a * ELLIPSE_X * sa + b * ELLIPSE_Y * ca).astype(int)
-    edge_support = float(np.mean(boundary[v, u] > 0))
+    visible = (u >= 0) & (u < boundary.shape[1]) & (v >= 0) & (v < boundary.shape[0])
+    if np.count_nonzero(visible) < len(ELLIPSE_ANGLES) // 2:
+        return None
+    edge_support = float(np.mean(boundary[v[visible], u[visible]] > 0))
+    if fill_ratio < .45 or edge_support < .4:
+        return None
     circularity = min(1.0, 4 * math.pi * area / cv2.arcLength(contour, True)**2)
     return ellipse, circularity, fill_ratio, edge_support
 
 
 def draw_material_shape(image, contour, ellipse, color):
-    cv2.polylines(image, [np.asarray(contour, dtype=np.int32)], True, (40, 195, 255), 1)
-    cv2.ellipse(image, ellipse, color, 2, cv2.LINE_AA)
+    cv2.polylines(image, [np.asarray(contour, dtype=np.int32)], True, (40, 195, 255), 2)
+    if ellipse is not None:
+        cv2.ellipse(image, ellipse, color, 2, cv2.LINE_AA)
 
 
 class HsvMaterialDetector:
@@ -321,17 +368,12 @@ class HsvMaterialDetector:
         blobs = []
         conflicts = 0
         for color_id, mask in masks.items():
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
             for contour in contours:
                 area = cv2.contourArea(contour)
                 if not profile.min_area <= area <= profile.max_area:
                     continue
                 x, y, w, h = cv2.boundingRect(contour)
-                if x == 0 or y == 0 or x + w == x1 - x0 or y + h == y1 - y0:
-                    continue
-                measured = measure_ellipse(contour, mask, valid, area, profile)
-                if measured is None:
-                    continue
                 filled = np.zeros((h, w), dtype=np.uint8)
                 cv2.drawContours(filled, [contour], -1, 255, cv2.FILLED, offset=(-x, -y))
                 inside = filled > 0
@@ -342,14 +384,28 @@ class HsvMaterialDetector:
                        for key, other in masks.items() if key != color_id):
                     conflicts += 1
                     continue
-                ((cx, cy), diameters, angle), circularity, fill_ratio, edge_support = measured
-                center = (cx + x0, cy + y0)
-                shape_score = .15 * circularity + .35 * fill_ratio + .50 * edge_support
+                measured = measure_ellipse(contour, mask, valid, area, profile)
+                if measured is None:
+                    short, long = sorted(cv2.minAreaRect(contour)[1])
+                    if (short < profile.min_minor_axis or long > profile.max_major_axis or
+                            long > 4 * short or area < .55 * short * long or
+                            area < .75 * cv2.contourArea(cv2.convexHull(contour)) or
+                            np.count_nonzero(mask[y:y+h, x:x+w][inside]) < .6 * np.count_nonzero(inside)):
+                        continue
+                    moments = cv2.moments(contour)
+                    center = (x0 + moments["m10"] / moments["m00"], y0 + moments["m01"] / moments["m00"])
+                    ellipse = None
+                    circularity = fill_ratio = edge_support = shape_score = 0.0
+                else:
+                    ((cx, cy), diameters, angle), circularity, fill_ratio, edge_support = measured
+                    center = (cx + x0, cy + y0)
+                    ellipse = (center, diameters, angle)
+                    shape_score = .15 * circularity + .35 * fill_ratio + .50 * edge_support
                 points = tuple((int(u) + x0, int(v) + y0) for u, v in contour[:, 0])
                 blobs.append(MaterialBlob(
                     MATERIAL_COLORS[color_id][0], color_id,
                     (x0 + x, y0 + y, x0 + x + w - 1, y0 + y + h - 1),
-                    center, area, points, (center, diameters, angle),
+                    center, area, points, ellipse,
                     circularity, fill_ratio, edge_support, shape_score,
                 ))
         preview = None

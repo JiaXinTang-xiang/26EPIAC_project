@@ -65,12 +65,37 @@ class HsvTests(unittest.TestCase):
         cv2.circle(image, (242, 154), 73, (0, 0, 220), -1)
         packet = CameraFrame(image, 2, 4., profile.coordinate_space)
         result = process_frame(packet, "material", None, None, HsvMaterialDetector(profile))
-        solid, hollow = result["detections"]
+        solid, = result["detections"]
         np.testing.assert_allclose(solid["center"], (62, 70), atol=.5)
-        self.assertGreater(solid["fill_ratio"], hollow["fill_ratio"])
+        self.assertGreater(solid["fill_ratio"], .85)
         self.assertEqual(track_sample(result, (62, 70), 4.1, .5)[0], OK)
-        hollow["shape_score"] = solid["shape_score"]
+        result["detections"].append(dict(solid, center=(155, 70)))
         self.assertEqual(track_sample(result, (62, 70), 4.1, .5)[0], AMBIGUOUS)
+
+    def test_full_frame_edge_material_can_still_feed_tracking(self):
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: HsvRange(175, 8, 100, 255, 80, 255)})
+        image = np.full((240, 320, 3), 200, dtype=np.uint8)
+        cv2.ellipse(image, (305, 120), (40, 25), 0, 0, 360, (0, 0, 220), -1)
+        packet = CameraFrame(image, 2, 4., profile.coordinate_space)
+        result = process_frame(packet, "material", None, None, HsvMaterialDetector(profile))
+        blob, = result["detections"]
+        self.assertIsNotNone(blob["ellipse"])
+        np.testing.assert_allclose(blob["center"], (305, 120), atol=2)
+        self.assertGreater(blob["center"][0], 260)
+        self.assertEqual(track_sample(result, (160, 120), 4.1, .5)[0], OK)
+
+    def test_broken_edge_uses_visible_shape_and_rejects_thin_noise(self):
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: HsvRange(175, 8, 100, 255, 80, 255)})
+        image = np.full((240, 320, 3), 200, dtype=np.uint8)
+        cv2.ellipse(image, (90, 110), (44, 29), 12, 0, 360, (0, 0, 220), -1)
+        cv2.rectangle(image, (112, 97), (138, 105), (200, 200, 200), -1)
+        cv2.rectangle(image, (70, 126), (74, 145), (200, 200, 200), -1)
+        cv2.rectangle(image, (36, 180), (241, 190), (0, 0, 220), -1)
+        packet = CameraFrame(image, 2, 4., profile.coordinate_space)
+        result = process_frame(packet, "material", None, None, HsvMaterialDetector(profile))
+        blob, = result["detections"]
+        np.testing.assert_allclose(blob["center"], (90, 110), atol=6)
+        self.assertEqual(track_sample(result, (160, 120), 4.1, .5)[0], OK)
 
     def test_overlap_rejects_ambiguous_color_and_profile_can_be_reloaded(self):
         profile = HsvProfile(160, 160, "raw_image_px", {
