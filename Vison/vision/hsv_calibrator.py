@@ -332,8 +332,9 @@ class Calibrator(QMainWindow):
         try:
             if self.color.currentData() in self.profile.colors:
                 HsvRange(*(widget.value() for widget in self.bounds))
-            if self.area[0].value() > self.area[1].value():
-                raise ValueError("最小面积不能大于最大面积")
+            low, high, short, long = (widget.value() for widget in self.size_controls)
+            if low > high or short > long:
+                raise ValueError("最小面积或直径不能大于对应上限")
             self.profile.save(self.path)
         except (OSError, ValueError) as exc:
             self.message.setText(f"保存失败：{exc}")

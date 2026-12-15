@@ -78,6 +78,13 @@ void Runmap_RequestArmFinish(void);
 /* 收到当前任务的扫码放行后调用；只有在扫码点停车时才接受。 */
 void Runmap_RequestQrFinish(void);
 void Runmap_RequestStop(void);         // 串口STOP请求停车，优先于开始
+/* 台架一次低速点动，方向1~6为前、后、左、右、逆时针、顺时针。
+ * ticks 单位40ms。例如 Runmap_RequestNudge(id, 1, 4) 前移一个视觉采样步。
+ * 状态 0运行、1已停、2拒绝、3故障、4停止；Runmap_Update 独占轮速。 */
+void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks);
+void Runmap_StopNudge(uint32_t id);
+uint32_t Runmap_NudgeStatus(uint8_t *result);
+uint8_t Runmap_CanNudge(void);
 void Runmap_Update(void);              // 按RUNMAP_CONTROL_PERIOD_MS周期调用，流程只在这里编排
 void Runmap_GetStatus(RunmapStatus *status); // OLED/Watch只读，不参与控制
 /* 调用示例：串口任务收到路线1请求后调用Runmap_RequestArmStart(RUNMAP_ROUTE_START1)。

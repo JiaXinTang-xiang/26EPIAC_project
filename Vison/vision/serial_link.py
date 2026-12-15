@@ -7,8 +7,10 @@ import time
 
 from Vison.vision.uart_protocol import (
     ARM_STATUS, BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
-    CMD_QUERY, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP, DEBUG_TRY_Z, MODE_TASKS, OK, TASK_MODES,
+    CMD_QUERY, CMD_RING_MEASURE, CMD_RING_MEASURE_ACK, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP,
+    DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
+    CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_STATUS, SETUP_STOP,
 )
 
 
@@ -35,6 +37,12 @@ class VisionSession:
         self.arm_status = None
         self.arm_poll_next = 0.0
         self.reference = None
+        self.ring_request_id = 0
+        self.ring_pending = None
+        self.ring_ack = None
+        self.setup_status = None
+        self.setup_id = 0
+        self.setup_stop = None
 
     def set_reference(self, point):
         with self.lock:
@@ -43,6 +51,37 @@ class VisionSession:
     def status_snapshot(self):
         with self.lock:
             return self.arm_status, self.request
+
+    def send_ring_measurement(self, timestamp, frame_id, kind, target, du, dv, angle):
+        """提交一次测量；串口线程发送前按原采集时间复核新鲜度。"""
+        with self.lock:
+            self.ring_request_id = self.ring_request_id % 65535 + 1
+            self.ring_ack = None
+            self.ring_pending = (self.ring_request_id, timestamp, frame_id, kind, target, du, dv, angle)
+            return self.ring_request_id
+
+    def ring_measurement_ack(self):
+        with self.lock:
+            return self.ring_ack
+
+    def cancel_ring_measurement(self):
+        with self.lock:
+            self.ring_pending = self.ring_ack = None
+
+    def setup_command(self, action, yaw=0, out=0, down=0):
+        """放置台架下发单次动作，停止帧优先并撤销还未发送的动作。"""
+        with self.lock:
+            if action == SETUP_STOP:
+                self.controls.clear()
+                self.setup_stop = pack_frame(CMD_SETUP, SETUP_COMMAND.pack(self.setup_id, action, 0, 0, 0))
+            else:
+                self.setup_id = self.setup_id % 65535 + 1
+                self.controls.append(pack_frame(CMD_SETUP, SETUP_COMMAND.pack(self.setup_id, action, yaw, out, down)))
+            return self.setup_id
+
+    def setup_snapshot(self):
+        with self.lock:
+            return self.setup_status
 
     def bench_command(self, command, token, option=0, *, down_cmm=None):
         with self.lock:
@@ -96,6 +135,15 @@ class VisionSession:
                 self.controls.append(pack_frame(CMD_ECHO, payload))
             elif command == CMD_ARM_STATUS and len(payload) == ARM_STATUS.size:
                 self.arm_status = now, ArmStatus(*ARM_STATUS.unpack(payload))
+            elif command == CMD_RING_MEASURE_ACK and len(payload) == RING_MEASUREMENT_ACK.size:
+                request_id, result = RING_MEASUREMENT_ACK.unpack(payload)
+                if request_id == self.ring_request_id:
+                    self.ring_ack = request_id, result
+            elif command == CMD_SETUP_STATUS and len(payload) == SETUP_STATUS.size:
+                reported = SETUP_STATUS.unpack(payload)
+                if self.setup_status is None and self.setup_id == 0:
+                    self.setup_id = reported[0]
+                self.setup_status = now, reported
 
     def take_request(self):
         """主循环取得最新模式请求；快速连发时只观察最终模式，ACK仍逐条回传。"""
@@ -114,9 +162,11 @@ class VisionSession:
         with self.lock:
             self.controls.clear()
             self.stop_frame = None
+            self.setup_stop = self.setup_status = None
             self.arm_status = None
             self.arm_poll_next = 0.0
             self.reference = None
+            self.cancel_ring_measurement()
             if self.request.source != "disconnect" or self.request.mode is not None:
                 self._switch(None, 0, "disconnect")
 
@@ -124,6 +174,16 @@ class VisionSession:
         """控制应答优先，视觉跟随与普通识别分别限频。"""
         if self.controls:
             return self.controls.popleft()
+        if self.ring_pending is not None:
+            request, stamp, frame, kind, target, du, dv, angle = self.ring_pending
+            self.ring_pending = None
+            age_ms = round((now - stamp) * 1000)
+            if 0 <= age_ms <= min(500, self.max_age_s * 1000):
+                payload = RING_MEASUREMENT.pack(
+                    request, frame & 0xFFFFFFFF, kind, target, int(angle is not None),
+                    age_ms, round(du * 10), round(dv * 10), round((angle or 0) * 100),
+                )
+                return pack_frame(CMD_RING_MEASURE, payload)
         if self.poll_arm and now >= self.arm_poll_next:
             self.arm_poll_next = now + 0.2
             return pack_frame(CMD_DEBUG, struct.pack("<HBB", 0, DEBUG_STATUS, int(self.formal)))
@@ -161,7 +221,11 @@ class VisionSession:
         不在新连接上接着发送旧半包。
         """
         with self.lock:
-            packet, self.stop_frame = self.stop_frame, None
+            packet = self.setup_stop
+            if packet is not None:
+                self.setup_stop = None
+            else:
+                packet, self.stop_frame = self.stop_frame, None
             if packet is None and not stop_only:
                 packet = self._next_packet(now)
             if packet is None:
@@ -220,7 +284,8 @@ class SerialLink:
                         self.session.handle(command, payload, now)
                     self.session.transmit(write_packet, now)
                     self.stop_event.wait(0.005)
-                self.session.transmit(write_packet, time.monotonic(), stop_only=True)
+                while self.session.transmit(write_packet, time.monotonic(), stop_only=True):
+                    pass
             except (self.serial_module.SerialException, OSError) as exc:
                 detail = str(exc)
                 if detail != last_error:

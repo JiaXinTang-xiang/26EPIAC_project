@@ -154,8 +154,8 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(result["status"], "not_found")
 
     def test_config_paths_resolved_relative_to_config(self):
-        config = load_config(Path(__file__).resolve().parents[1] / "config.json")
-        self.assertTrue(config["models"]["material"]["weights"].is_absolute())
+        config = load_config(Path(__file__).resolve().parents[1] / "config.json", material_hsv=True)
+        self.assertTrue(config["models"]["ring"]["weights"].is_absolute())
 
 
 if __name__ == "__main__":

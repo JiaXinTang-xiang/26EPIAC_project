@@ -10,7 +10,7 @@ from PySide6.QtCore import QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, S
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel,
-    QMainWindow, QPushButton, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
+    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -24,6 +24,8 @@ from Vison.vision.main import (
     load_hsv_detector, material_profile_path, process_frame,
 )
 from Vison.vision.recognition import QrDetector, YoloDetector
+from Vison.vision.ring_alignment import RingConfirmation
+from Vison.vision.ring_debug import RingDebugPanel
 from Vison.vision.serial_debug import HexTrace
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.uart_protocol import (
@@ -90,6 +92,7 @@ class VisionWorker(QThread):
     def run(self):
         capture = self.config["capture"]
         material_confirmation = MaterialConfirmation(capture["max_frame_age_s"])
+        ring_confirmation = RingConfirmation(capture["max_frame_age_s"])
         size = capture["width"], capture["height"]
         camera = correction = None
         yolo = qr = None
@@ -100,6 +103,7 @@ class VisionWorker(QThread):
                     generation, mode, raw, started = self.request
                 if generation != active:
                     material_confirmation.reset()
+                    ring_confirmation.reset()
                     if camera is not None and not camera.close():
                         self.publish(generation, None, empty_result(mode, "camera_error", "等待上一台相机释放"))
                         continue
@@ -121,6 +125,7 @@ class VisionWorker(QThread):
                     packet, error = camera.snapshot()
                     if packet is None or monotonic() - packet.timestamp > capture["max_frame_age_s"]:
                         material_confirmation.reset()
+                        ring_confirmation.reset()
                         if qr is not None:
                             qr.reset()
                         status = "camera_error" if packet is None else "stale"
@@ -139,11 +144,14 @@ class VisionWorker(QThread):
                         if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
                         result = process_frame(packet, mode, yolo, qr, self.hsv, material_confirmation)
+                        if mode == "ring" and not raw:
+                            result["ring_centers"] = ring_confirmation.update(packet, result["detections"])
                         now = monotonic()
                         result["processing_ms"] = round((now - began) * 1000, 1)
                         _, current_error = camera.snapshot()
                         if current_error:
                             material_confirmation.reset()
+                            ring_confirmation.reset()
                             if qr is not None:
                                 qr.reset()
                             self.publish(generation, None,
@@ -300,7 +308,7 @@ class DebugWindow(QMainWindow):
         results_card.setMaximumWidth(390)
         results = QVBoxLayout(results_card)
         results.setContentsMargins(16, 14, 16, 14)
-        results.setSpacing(11)
+        results.setSpacing(6)
         self.results_title = self.label("", "section")
         self.material_profile = self.label("", "muted")
         self.material_profile.setWordWrap(True)
@@ -318,6 +326,8 @@ class DebugWindow(QMainWindow):
         workspace.addWidget(results_card, 1)
         layout.addLayout(workspace, 1)
 
+        if serial_port:
+            self.tabs.setCurrentIndex(1)  # 串口联调直接进入抓取页，只启动作业相机。
         self.tabs.currentChanged.connect(self.start_observation)
         self.raw.toggled.connect(self.start_observation)
         self.toggle.clicked.connect(self.toggle_observation)
@@ -362,6 +372,7 @@ class DebugWindow(QMainWindow):
         panel = QWidget()
         box = QVBoxLayout(panel)
         box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(4)
         self.count = self.label("", "muted")
         self.target_table = QTableWidget(0, 4)
         self.target_table.setHorizontalHeaderLabels(("类别", "编号", "中心 (px)", "置信度"))
@@ -386,7 +397,8 @@ class DebugWindow(QMainWindow):
         self.clear_reference = clear
         self.bench_panel = QWidget()
         arm = QVBoxLayout(self.bench_panel)
-        arm.setContentsMargins(0, 8, 0, 0)
+        arm.setContentsMargins(0, 4, 0, 0)
+        arm.setSpacing(4)
         self.bench_state = self.label("等待 STM32 状态", "status")
         self.bench_state.setWordWrap(True)
         self.bench_values = self.label("", "muted")
@@ -434,7 +446,10 @@ class DebugWindow(QMainWindow):
         z_buttons.addWidget(self.bench_release)
         z_layout.addLayout(z_buttons)
         arm.addWidget(self.bench_z_panel)
-        self.bench_z_panel.hide()
+        self.bench_z_panel.setEnabled(False)
+        if self.serial_session is None:
+            self.bench_state.setText("串口未启用 · 启动时添加 --serial-port 和端口路径")
+            self.bench_axes.setEnabled(False)
         self.bench_prepare.clicked.connect(lambda: self.command_bench(DEBUG_PREPARE))
         self.bench_start.clicked.connect(lambda: self.command_bench(DEBUG_START, self.bench_axes.currentIndex()))
         self.bench_stop.clicked.connect(lambda: self.stop_bench(force=True))
@@ -444,6 +459,13 @@ class DebugWindow(QMainWindow):
         for widget in (self.bench_prepare, self.bench_start, self.bench_stop):
             widget.setEnabled(False)
         box.addWidget(self.bench_panel)
+        self.ring_panel = RingDebugPanel(self.config, self.serial_session)
+        self.ring_panel.changed.connect(self.redraw_ring)
+        self.ring_scroll = QScrollArea()
+        self.ring_scroll.setWidgetResizable(True)
+        self.ring_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.ring_scroll.setWidget(self.ring_panel)
+        box.addWidget(self.ring_scroll, 3)
         self.show_reference(None)
         return panel
 
@@ -454,8 +476,10 @@ class DebugWindow(QMainWindow):
 
     def start_observation(self, *_):
         self.stop_bench()
+        self.ring_panel.clear_measurement()
         mode, _, device, title = PAGES[self.tabs.currentIndex()]
         self.mode = mode
+        self.ring_panel.active = mode == "ring" and self.observing
         hsv_active = mode == "material" and self.hsv is not None
         if hsv_active:
             self.raw.blockSignals(True)
@@ -471,7 +495,7 @@ class DebugWindow(QMainWindow):
             self.material_profile.setToolTip(str(self.hsv_path) if self.hsv_path else "")
         self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked())
         self.last_render = None
-        self.preview.allow_reference = mode != "qr"
+        self.preview.allow_reference = mode == "material"
         capture = self.config["capture"]
         self.preview.default_reference = (
             (capture["width"] // 2, capture["height"] // 2) if mode == "material" else None
@@ -481,10 +505,20 @@ class DebugWindow(QMainWindow):
         self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
         if mode == "material":
             title = "传统 HSV 物料识别" if hsv_active else "YOLO 物料识别"
+            if self.serial_link is not None:
+                title += " · STM32 抓取联调"
         self.results_title.setText(title)
         self.result_pages.setCurrentIndex(0 if mode == "qr" else 1)
-        self.bench_panel.setVisible(mode == "material" and self.serial_link is not None)
+        self.bench_panel.setVisible(mode == "material")
+        self.ring_scroll.setVisible(mode == "ring")
+        self.reference_label.setVisible(mode == "material")
+        self.clear_reference.setVisible(mode == "material")
         self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
+
+    def redraw_ring(self):
+        if self.mode == "ring":
+            self.last_render = None
+            self.refresh()
 
     def show_reference(self, point):
         reference = self.preview.reference
@@ -519,7 +553,7 @@ class DebugWindow(QMainWindow):
         if self.serial_session is None:
             return
         token = self.bench_token
-        if token is None and force and self.arm_status is not None:
+        if token is None and force and self.mode == "material" and self.arm_status is not None:
             token = self.arm_status.token
         if token is not None:
             self.serial_session.bench_command(DEBUG_STOP, token)
@@ -550,7 +584,7 @@ class DebugWindow(QMainWindow):
                               min(self.serial_session.max_age_s, TRACK_MAX_AGE_S))
         available = enabled and now >= self.bench_command_until
         reference_locked = tracking or moving_z or (enabled and not available)
-        self.preview.allow_reference = self.mode != "qr" and not reference_locked
+        self.preview.allow_reference = self.mode == "material" and not reference_locked
         self.clear_reference.setEnabled(not reference_locked)
         can_prepare = (state in (BENCH_OFF, BENCH_ARMED, BENCH_STOPPED) and bool(status.flags & 1)
                        if qt_direct else state == BENCH_ARMED)
@@ -561,7 +595,7 @@ class DebugWindow(QMainWindow):
                                    moving_z or state == BENCH_PICK_DONE)
         self.bench_axes.setEnabled(not tracking and not moving_z and state != BENCH_PREPARING and
                                    now >= self.bench_command_until)
-        self.bench_z_panel.setVisible(has_z)
+        self.bench_z_panel.setEnabled(has_z)
         z_ready = available and has_z and status.token != 0 and bool(status.flags & 1)
         self.bench_default_depth.setEnabled(z_ready and not moving_z and not pick_pending)
         self.bench_depth.setEnabled(self.bench_default_depth.isEnabled() and not self.bench_default_depth.isChecked())
@@ -571,7 +605,8 @@ class DebugWindow(QMainWindow):
                                    self.bench_token == status.token)
         self.bench_release.setEnabled(z_ready and not claw_open and state in (BENCH_PICK_DONE, BENCH_READY))
         if status is None:
-            self.bench_state.setText("等待 STM32 状态")
+            self.bench_state.setText("等待 STM32 应答")
+            self.bench_state.setToolTip(self.serial_link.port)
             self.bench_values.clear()
         else:
             message = BENCH_STATES[state] if 0 <= state < len(BENCH_STATES) else "未知状态"
@@ -594,6 +629,14 @@ class DebugWindow(QMainWindow):
                 pose += f"\n32 收到帧 {status.frame_id}   ({status.du:+d}, {status.dv:+d}) px"
             if self.bench_z_target and (moving_z or pick_pending or state == BENCH_PICK_DONE):
                 pose += f"\nZ 目标 {self.bench_z_target}"
+            if not has_z:
+                pose += "\nSTM32 未报告 Z 轴支持，请检查固件版本。"
+            elif state == BENCH_READY and claw_open:
+                pose += "\n可试降 Z，抓取前请开启 XY 双轴跟随。"
+            elif tracking and self.bench_axes.currentIndex() != 0:
+                pose += "\n单轴调试中，抓取需要 XY 双轴跟随。"
+            elif tracking and sample[0] != OK and not pick_pending:
+                pose += "\n等待稳定识别红块。"
             self.bench_values.setText(pose)
         if request.mode == "track":
             active = enabled and tracking and self.bench_token == status.token
@@ -605,10 +648,14 @@ class DebugWindow(QMainWindow):
         now = monotonic()
         if snapshot is None or snapshot[0] != self.generation:
             self.refresh_bench(now, None)
+            if self.mode == "ring":
+                self.ring_panel.refresh(None)
             return
         _, image, result, fps = snapshot
         current = expire_result(result.copy(), now, self.config["capture"]["max_frame_age_s"])
         self.refresh_bench(now, current)
+        if self.mode == "ring":
+            self.ring_panel.refresh(current)
         key = current["frame_id"], current["status"], current["detail"]
         if key != self.last_render:
             self.last_render = key
@@ -619,6 +666,13 @@ class DebugWindow(QMainWindow):
         self.status_label.setText(status)
         self.detail.setText(result.get("detail", ""))
         self.detail.setVisible(bool(result.get("detail")))
+        if image is not None and self.mode == "ring":
+            image = self.ring_panel.draw(image)
+            centers = result.get("ring_centers", {})
+            result = dict(result, detections=[
+                dict(item, center=centers.get(item["competition_id"], item["center"]))
+                for item in result["detections"]
+            ])
         self.preview.set_frame(image, result, status)
         if image is None:
             self.frame_stats.setText("—")
@@ -644,7 +698,10 @@ class DebugWindow(QMainWindow):
         elif self.mode == "material":
             # 调试表按权重类别顺序展示，不改变识别结果里的目标顺序。
             detections = sorted(detections, key=lambda item: item["class_id"])
-        self.count.setText(f"{len(detections)} 个目标   ·   {'HSV 定位' if hsv else '框中心'}像素")
+        center_label = "HSV 定位像素" if hsv else "框中心像素"
+        if self.mode == "ring":
+            center_label = f"{len(result.get('ring_centers', {}))} 个圆心已确认"
+        self.count.setText(f"{len(detections)} 个目标   ·   {center_label}")
         self.target_table.horizontalHeaderItem(3).setText("形状指标" if hsv else "置信度")
         self.target_table.setColumnWidth(0, 52 if hsv else 69)
         self.target_table.setColumnWidth(1, 38 if hsv else 50)
@@ -674,6 +731,7 @@ class DebugWindow(QMainWindow):
     def closeEvent(self, event):
         if not self.closing:
             self.closing = True
+            self.ring_panel.clear_measurement()
             self.stop_bench(force=True)
             self.timer.stop()
             self.centralWidget().setEnabled(False)
@@ -705,6 +763,7 @@ QTabBar::tab { background: #1a2534; color: #b2c2d6; padding: 11px 24px; margin-r
 QTabBar::tab:selected { color: #b9ecff; background: #233f54; border-bottom: 2px solid #64d8ff; }
 QTabBar::tab:hover, QPushButton:hover { background: #2a4358; }
 QPushButton { border: 1px solid #466079; border-radius: 5px; padding: 7px 14px; background: #233346; }
+QPushButton:disabled, QDoubleSpinBox:disabled, QCheckBox:disabled, QComboBox:disabled { color: #8999ac; background: #1b2634; }
 QTableWidget { background: #141d29; alternate-background-color: #202d3d; border: 1px solid #2d3a4c; }
 QHeaderView::section { background: #233346; color: #d0deee; border: 0; padding: 7px 1px; }
 QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #6d889f; border-radius: 3px; background: #172230; }

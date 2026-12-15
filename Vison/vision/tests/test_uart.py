@@ -16,6 +16,7 @@ from Vison.vision.serial_debug import HexTrace
 from Vison.vision.uart_protocol import (
     ARM_STATUS, TRACK_SAMPLE, SOF_HOST, SOF_MCU, CMD_MODE, CMD_QUERY, CMD_ACK, CMD_ECHO,
     CMD_ARM_STATUS, CMD_DEBUG, CMD_MATERIAL, CMD_RING, CMD_QR, CMD_TRACK, DEBUG_PICK, DEBUG_START,
+    CMD_RING_MEASURE, CMD_RING_MEASURE_ACK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, RING_PARKING,
     DEBUG_STOP, DEBUG_TRY_Z, FrameParser, AMBIGUOUS, OK, NOT_FOUND, STALE, WAITING, INVALID, OVERFLOW,
     crc16, encode_result, pack_frame, track_sample,
 )
@@ -227,6 +228,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(TRACK_SAMPLE.unpack(transmit(session, 10.034)[1])[2], 9)
         self.assertIsNone(transmit(session, 10.080))
         self.assertEqual(TRACK_SAMPLE.unpack(transmit(session, 10.51)[1])[1], STALE)
+
+    def test_ring_measurement_sends_once_with_frame_age_and_correlates_ack(self):
+        session = VisionSession()
+        request_id = session.send_ring_measurement(10, 42, RING_PARKING, 2, 11.5, -3, -2.25)
+        cmd, payload = transmit(session, 10.125)
+        self.assertEqual(cmd, CMD_RING_MEASURE)
+        self.assertEqual(RING_MEASUREMENT.unpack(payload),
+                         (request_id, 42, RING_PARKING, 2, 1, 125, 115, -30, -225))
+        self.assertIsNone(transmit(session, 10.126))
+        session.handle(CMD_RING_MEASURE_ACK, RING_MEASUREMENT_ACK.pack(request_id + 1, 0), 10.2)
+        self.assertIsNone(session.ring_measurement_ack())
+        session.handle(CMD_RING_MEASURE_ACK, RING_MEASUREMENT_ACK.pack(request_id, 0), 10.2)
+        self.assertEqual(session.ring_measurement_ack(), (request_id, 0))
+        session.send_ring_measurement(10, 42, RING_PARKING, 2, 11, -3, None)
+        self.assertIsNone(transmit(session, 10.501))
+        session.send_ring_measurement(11, 43, RING_PARKING, 2, 10, -3, None)
+        session.disconnected()
+        self.assertIsNone(transmit(session, 11.01))
 
     def test_serial_shutdown_flushes_stop_without_other_writes(self):
         session = VisionSession(poll_arm=True)

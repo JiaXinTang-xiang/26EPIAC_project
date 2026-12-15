@@ -12,12 +12,23 @@ SOF_HOST, SOF_MCU, TAIL = 0xA5, 0xA6, 0x5A
 CMD_MODE, CMD_ACK, CMD_QUERY = 0x01, 0x02, 0x03
 CMD_DEBUG, CMD_TRACK, CMD_ARM_STATUS, CMD_ECHO_REPORT, CMD_MCU_ECHO = 0x04, 0x14, 0x22, 0x23, 0x7E
 CMD_QR, CMD_MATERIAL, CMD_RING, CMD_ECHO = 0x10, 0x12, 0x13, 0x7F
+CMD_RING_MEASURE, CMD_RING_MEASURE_ACK = 0x15, 0x24
+CMD_SETUP, CMD_SETUP_STATUS = 0x05, 0x25
+SETUP_COMMAND = struct.Struct("<HBhHH")
+SETUP_STATUS = struct.Struct("<HBB")
+SETUP_STOP, SETUP_VIEW, SETUP_ABOVE, SETUP_JOG, SETUP_TRY, SETUP_PLACE, SETUP_PICK, SETUP_CLAW, SETUP_NUDGE = range(9)
+SETUP_BUSY, SETUP_DONE, SETUP_REJECTED, SETUP_FAULT, SETUP_STOPPED = range(5)
+SETUP_ARM_READY, SETUP_BASE_READY = 1, 2
 TASK_MODES = {0x00: None, 0x09: "qr", 0x02: "material", 0x03: "ring", 0x0B: "track"}
 MODE_TASKS = {value: key for key, value in TASK_MODES.items()}
 RESULT_COMMANDS = {"qr": CMD_QR, "material": CMD_MATERIAL, "ring": CMD_RING}
 TRACK_SAMPLE = struct.Struct("<HBIHhh")
 TRACK_MAX_AGE_S = 0.5
 ARM_STATUS = struct.Struct("<HBBHIBBIBBhHHhhBB")
+RING_MEASUREMENT = struct.Struct("<HIBBBHhhh")
+RING_MEASUREMENT_ACK = struct.Struct("<HB")
+RING_PARKING, RING_PLACEMENT = 1, 2
+ARM_HAS_RING_MEASURE = 1 << 7
 DEBUG_STATUS, DEBUG_PREPARE, DEBUG_START, DEBUG_STOP, DEBUG_ECHO = range(5)
 DEBUG_TRY_Z, DEBUG_PICK, DEBUG_RELEASE = 5, 6, 7
 BENCH_OFF, BENCH_ARMED, BENCH_PREPARING, BENCH_READY, BENCH_FOLLOW, BENCH_ALIGNED, BENCH_STOPPED, BENCH_FAULT = range(8)
@@ -122,7 +133,9 @@ class FrameParser:
             size = self.buffer[1] + 6
             command = self.buffer[2]
             # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
-            expected = {CMD_MODE: 4, CMD_QUERY: 2, CMD_ARM_STATUS: ARM_STATUS.size, CMD_ECHO_REPORT: 3}
+            expected = {CMD_MODE: 4, CMD_QUERY: 2, CMD_ARM_STATUS: ARM_STATUS.size,
+                        CMD_ECHO_REPORT: 3, CMD_RING_MEASURE_ACK: RING_MEASUREMENT_ACK.size,
+                        CMD_SETUP_STATUS: SETUP_STATUS.size}
             if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
                 if self.on_error is not None:
                     self.on_error("载荷长度错误", bytes(self.buffer[:3]))

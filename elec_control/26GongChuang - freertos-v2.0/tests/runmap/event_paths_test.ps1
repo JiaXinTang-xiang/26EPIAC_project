@@ -56,10 +56,21 @@ static uint32_t task_id;
 static uint8_t idle_seen, route_started, completed;
 static volatile uint32_t arm_idle_tick;
 static volatile uint8_t arm_idle_current;
+static volatile uint32_t setup_still_tick;
+static volatile uint8_t setup_still_seen;
 static uint32_t fake_tick;
 static uint32_t HAL_GetTick(void) { return fake_tick; }
 static unsigned checks, failures, starts, stops, qr_releases, station_releases, can_start;
 static RunmapRouteId last_route;
+static uint32_t nudge_id, stopped_nudge;
+static uint8_t nudge_direction, nudge_ticks;
+static void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks)
+{
+    nudge_id = id;
+    nudge_direction = direction;
+    nudge_ticks = ticks;
+}
+static void Runmap_StopNudge(uint32_t id) { stopped_nudge = id; }
 
 static uint8_t Runmap_RequestArmStart(RunmapRouteId route)
 {
@@ -84,6 +95,12 @@ int main(void)
     ChassisArmLink_Receive(LINK_START_ROUTE1,10,1,&status);
     check(!task_id && !starts,"start waits for arm idle handshake");
     check(!ChassisArmLink_IsArmReady(),"no heartbeat cannot start IMU calibration");
+    ChassisArmLink_Receive(LINK_SETUP_STILL,0,0,&status);
+    check(ChassisArmLink_IsArmReady() && !idle_seen,"setup heartbeat allows IMU calibration only");
+    ChassisArmLink_Receive(LINK_SETUP_MOVE,20,0x43,&status);
+    check(nudge_id == 20 && nudge_direction == 3 && nudge_ticks == 4,"setup direction and duration decoded");
+    ChassisArmLink_Receive(LINK_SETUP_STOP,20,0,&status);
+    check(stopped_nudge == 20,"setup stop targets the requested nudge");
     ChassisArmLink_Receive(LINK_IDLE,0,0,&status);
     check(ChassisArmLink_IsArmReady(),"fresh arm idle opens calibration gate");
     fake_tick += LINK_FRESH_MS + 1U;

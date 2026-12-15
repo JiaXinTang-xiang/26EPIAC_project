@@ -10,11 +10,13 @@
 #define VISION_MAX_TARGETS 50U
 #define VISION_TRACK_LEN 13U
 #define VISION_STATUS_LEN 30U
+#define VISION_RING_MEASURE_LEN 17U
 
 enum {
-    VISION_MODE = 0x01, VISION_ACK, VISION_QUERY, VISION_DEBUG,
+    VISION_MODE = 0x01, VISION_ACK, VISION_QUERY, VISION_DEBUG, VISION_SETUP,
     VISION_QR = 0x10, VISION_MATERIAL = 0x12, VISION_RING, VISION_TRACK,
-    VISION_ARM_STATUS = 0x22, VISION_ECHO_REPORT,
+    VISION_RING_MEASURE = 0x15, VISION_ARM_STATUS = 0x22, VISION_ECHO_REPORT,
+    VISION_RING_MEASURE_ACK, VISION_SETUP_STATUS,
     VISION_MCU_ECHO = 0x7E, VISION_ECHO
 };
 enum {
@@ -31,6 +33,15 @@ enum {
 #define VISION_STATUS_PICK_PENDING (1U << 4)
 #define VISION_STATUS_CLAW_OPEN (1U << 5)
 #define VISION_STATUS_QT_BENCH (1U << 6)
+#define VISION_STATUS_RING_MEASURE (1U << 7)
+enum { VISION_RING_PARKING = 1, VISION_RING_PLACEMENT };
+enum { VISION_MEASURE_OK, VISION_MEASURE_INVALID, VISION_MEASURE_STALE, VISION_MEASURE_BUSY };
+#define VISION_SETUP_LEN 9U
+enum {
+    SETUP_STOP, SETUP_VIEW, SETUP_ABOVE, SETUP_JOG, SETUP_TRY, SETUP_PLACE,
+    SETUP_PICK, SETUP_CLAW, SETUP_NUDGE
+};
+enum { SETUP_BUSY, SETUP_DONE, SETUP_REJECTED, SETUP_FAULT, SETUP_STOPPED };
 enum { VISION_OK, VISION_NOT_FOUND, VISION_WAITING, VISION_CAMERA_ERROR,
        VISION_STALE, VISION_INVALID, VISION_AMBIGUOUS, VISION_OVERFLOW };
 
@@ -58,6 +69,14 @@ typedef struct {
     int16_t du, dv;
     uint8_t status;
 } VisionTrackSample;
+
+/* 放置页的单次测量。偏差使用矫正图坐标，不能作为底盘或机械臂运动指令。 */
+typedef struct {
+    uint16_t request_id, age_ms;
+    uint32_t frame_id;
+    uint8_t kind, target, angle_valid;
+    int16_t du_tenth_px, dv_tenth_px, image_angle_cdeg;
+} VisionRingMeasurement;
 
 typedef void (*VisionFrameHandler)(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now);
 typedef uint8_t (*VisionSend)(uint8_t cmd, const uint8_t *data, uint8_t len);
@@ -98,6 +117,12 @@ void Vision_Poll(uint32_t now, VisionSend send);
 uint16_t Vision_RequestId(void);
 void Vision_Invalidate(void);
 const VisionObservation *Vision_GetObservation(uint32_t now);
+/* 供机械臂通信任务调用。now 为 HAL_GetTick()，返回有效期内的最近测量。
+ * 例如：const VisionRingMeasurement *sample = Vision_GetRingMeasurement(now);
+ * 结果由通信任务持有，读者需在同一任务中使用或复制。 */
+const VisionRingMeasurement *Vision_GetRingMeasurement(uint32_t now);
+uint8_t Vision_ReceiveRingMeasurement(const uint8_t *data, uint8_t len, uint32_t now);
+void Vision_ClearRingMeasurement(void);
 uint8_t Vision_Receive(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now,
                        VisionTrackSample *track);
 

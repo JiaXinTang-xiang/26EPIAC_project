@@ -39,6 +39,10 @@ static LinkDecoder chassis_decoder;
 static VisionParser host_parser;
 static uint8_t host_binary, formal_seen, vision_job, echo_pending, debug_error;
 static uint16_t bench_token, echo_token;
+static uint16_t setup_id;
+static uint8_t setup_result = SETUP_DONE, setup_base_active, setup_base_stopping;
+static uint32_t setup_base_id, setup_base_ready_ms, setup_base_started_ms;
+static uint8_t setup_base_seen;
 static uint32_t tray_startup_tick;
 static uint32_t host_binary_ms, formal_ms, echo_ms;
 /* 仅通信任务写入，供Watch查看。 */
@@ -558,7 +562,7 @@ static void ArmLink_SendVisionStatus(uint32_t now)
     Vision_PutU16(payload + 24, (uint16_t)bench->vision.du);
     Vision_PutU16(payload + 26, (uint16_t)bench->vision.dv);
     payload[28] = bench->pose_valid | (ArmLink_PeerFresh(now) << 1) | (vision_job << 2) |
-                  VISION_STATUS_HAS_BENCH_Z;
+                  VISION_STATUS_HAS_BENCH_Z | VISION_STATUS_RING_MEASURE;
     if (bench->pick_pending) payload[28] |= VISION_STATUS_PICK_PENDING;
     if (Claw_GetState() == CLAW_STATE_OPEN) payload[28] |= VISION_STATUS_CLAW_OPEN;
     if (ARM_QT_BENCH_MODE) payload[28] |= VISION_STATUS_QT_BENCH;
@@ -574,9 +578,97 @@ static void ArmLink_EchoReport(uint8_t result)
     (void)ArmLink_SendVision(VISION_ECHO_REPORT, payload, sizeof(payload));
 }
 
+/* 调试点动要求空爪、两轴收起、云台静止，底盘准备后才转发。 */
+static uint8_t ArmLink_SetupBaseReady(uint32_t now)
+{
+    return setup_base_seen && now - setup_base_ready_ms <= LINK_FRESH_MS &&
+           ArmLink_CanTravel() && ArmLink_GimbalAt(ARM_BENCH_OBSERVE_ANGLE_DEG) &&
+           Claw_GetState() == CLAW_STATE_OPEN && !tray_startup_pending &&
+           HAL_GetTick() - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS;
+}
+
+static void ArmLink_SendSetupStatus(uint32_t now)
+{
+    uint8_t payload[4];
+    Vision_PutU16(payload, setup_id);
+    payload[2] = setup_result;
+    payload[3] = 0U;
+    if (ARM_QT_BENCH_MODE && job == JOB_IDLE && setup_result != SETUP_BUSY &&
+        ArmBench_SetupReady())
+    {
+        payload[3] = 1U;
+        if (ArmLink_SetupBaseReady(now)) payload[3] |= 2U;
+    }
+    (void)ArmLink_SendVision(VISION_SETUP_STATUS, payload, sizeof(payload));
+}
+
+static void ArmLink_StopSetup(void)
+{
+    if (setup_base_active)
+    {
+        Link_Send(&huart5, LINK_SETUP_STOP, setup_base_id, 0U);
+        setup_base_stopping = 1U;
+        return;
+    }
+    ArmBench_SetupStop();
+    setup_result = SETUP_STOPPED;
+}
+
+static void ArmLink_SetupCommand(const uint8_t *data, uint32_t now)
+{
+    uint16_t request = Vision_GetU16(data);
+    uint8_t action = data[2];
+    if (action == SETUP_STOP)
+        ArmLink_StopSetup();
+    else if (request != 0U && request != setup_id && setup_result != SETUP_BUSY)
+    {
+        setup_id = request;
+        setup_result = SETUP_REJECTED;
+        if (ARM_QT_BENCH_MODE && job == JOB_IDLE && ArmBench_SetupReady())
+        {
+            if (action == SETUP_NUDGE)
+            {
+                uint16_t direction = Vision_GetU16(data + 3);
+                uint16_t ticks = Vision_GetU16(data + 5);
+                if (ArmLink_SetupBaseReady(now) && 1U <= direction && direction <= 6U &&
+                    1U <= ticks && ticks <= LINK_SETUP_MAX_TICKS)
+                {
+                    if (++setup_base_id == 0U) ++setup_base_id;
+                    setup_base_active = 1U;
+                    setup_base_stopping = 0U;
+                    setup_base_started_ms = now;
+                    setup_result = SETUP_BUSY;
+                    Link_Send(&huart5, LINK_SETUP_MOVE, setup_base_id, (uint8_t)(direction | (ticks << 4)));
+                }
+            }
+            else
+                setup_result = ArmBench_SetupStart(action, Vision_GetI16(data + 3) / 100.0f,
+                                                   Vision_GetU16(data + 5) / 100.0f,
+                                                   Vision_GetU16(data + 7) / 100.0f, now);
+        }
+    }
+    ArmLink_SendSetupStatus(now);
+}
+
 static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now)
 {
     if (host_rx_lost) return;
+    if (cmd == VISION_SETUP && len == VISION_SETUP_LEN)
+    {
+        ArmLink_SetupCommand(data, now);
+        return;
+    }
+    if (cmd == VISION_RING_MEASURE && len == VISION_RING_MEASURE_LEN)
+    {
+        /* 单次像素测量只缓存并回执。整车动作或抓取跟随中不接受本地调试测量。 */
+        uint8_t reply[3] = {data[0], data[1], VISION_MEASURE_BUSY};
+        if (job == JOB_IDLE && !ArmBench_Tracking() && !Arm_IsBusy())
+            reply[2] = Vision_ReceiveRingMeasurement(data, len, now);
+        else
+            Vision_ClearRingMeasurement();
+        (void)ArmLink_SendVision(VISION_RING_MEASURE_ACK, reply, sizeof(reply));
+        return;
+    }
     if (cmd == VISION_MCU_ECHO && job == JOB_IDLE && !ArmBench_Active())
     {
         (void)ArmLink_SendVision(cmd, data, len);
@@ -609,6 +701,7 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
         if (data[2] == VISION_DEBUG_STATUS)
         {
             ArmBench_Heartbeat(now);
+            if (data[3] == 0U && ARM_QT_BENCH_MODE) ArmLink_SendSetupStatus(now);
             if (data[3] == 1U && !ArmBench_Active())
             {
                 formal_seen = 1U;
@@ -625,7 +718,7 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
             if (!echo_pending) ArmLink_EchoReport(1U);
             return;
         }
-        else
+        else if (!setup_base_active && ArmBench_SetupStatus() != SETUP_BUSY)
         {
             debug_error = 0U;
             if (ARM_QT_BENCH_MODE && token == 0U && job == JOB_IDLE &&
@@ -666,6 +759,21 @@ static void ArmLink_VisionPoll(uint32_t now)
 {
     if (echo_pending && now - echo_ms >= 700U) ArmLink_EchoReport(1U);
     ArmBench_Poll(now);
+    if (setup_result == SETUP_BUSY)
+    {
+        if (!setup_base_active)
+            setup_result = ArmBench_SetupStatus();
+        else if (now - setup_base_started_ms > 2U * LINK_FRESH_MS)
+        {
+            ArmLink_StopSetup();
+            setup_base_active = 0U;
+            setup_base_seen = 0U;
+            setup_result = SETUP_FAULT;
+        }
+        else if (!setup_base_stopping &&
+                 (now - host_binary_ms > ARM_BENCH_Z_HEARTBEAT_MS || !ArmLink_CanTravel()))
+            ArmLink_StopSetup();
+    }
     uint8_t task = VISION_IDLE;
     if (ArmBench_Tracking()) task = VISION_TASK_TRACK;
     else if (vision_job && ArmLink_PeerFresh(now) && !stop_pending)
@@ -707,6 +815,8 @@ static void ArmLink_HostPoll(void)
         host_discard = 1U;
         host_parser.size = 0U;
         Vision_Invalidate();
+        Vision_ClearRingMeasurement();
+        if (setup_result == SETUP_BUSY) ArmLink_StopSetup();
         if (ArmBench_Tracking())
             ArmBench_Sample(NULL, now);
         else
@@ -868,6 +978,8 @@ static void ArmLink_HandleScreen(void)
         job = JOB_STARTING;
         ArmLink_ActionReply("STARTING");
     }
+    else if (strcmp(command, "STOP") == 0 && setup_result == SETUP_BUSY)
+        ArmLink_StopSetup();
     else if (strcmp(command, "STOP") == 0 && job != JOB_IDLE && job != JOB_RETURNING)
     {
         panel_mode = from_panel;
@@ -928,6 +1040,23 @@ static void ArmLink_ScreenPoll(void)
 
 static void ArmLink_Receive(uint8_t type, uint32_t id, uint8_t received_station)
 {
+    if (type == LINK_SETUP_READY && received_station == 0U)
+    {
+        setup_base_seen = 1U;
+        setup_base_ready_ms = HAL_GetTick();
+        if (!setup_base_active && (int32_t)(id - setup_base_id) > 0)
+            setup_base_id = id;
+        return;
+    }
+    if (type == LINK_SETUP_STATUS && setup_base_active && id == setup_base_id)
+    {
+        if (received_station >= SETUP_DONE && received_station <= SETUP_STOPPED)
+        {
+            setup_result = received_station;
+            setup_base_active = 0U;
+        }
+        return;
+    }
     if (id == 0U && job == JOB_IDLE && (type == LINK_IDLE || type == LINK_NOT_READY))
     {
         const uint8_t imu_stage = received_station <= LINK_IMU_WAIT_ARM ? received_station : LINK_IMU_UNREPORTED;
@@ -1120,6 +1249,9 @@ void Communication_task(void *pvParameters)
             else if (job == JOB_FAULT) type = LINK_ARM_FAULT;
             Link_Send(&huart5, type, job == JOB_IDLE ? 0U : job_id,
                       job == JOB_IDLE || type == LINK_QR_READY ? 0U : station);
+            if (ARM_QT_BENCH_MODE && job == JOB_IDLE && !tray_startup_pending &&
+                last_tx - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS && ArmLink_CanTravel())
+                Link_Send(&huart5, LINK_SETUP_STILL, 0U, 0U);
             /* 串口屏无需先按键，空闲时跟随底盘每次状态广播刷新。 */
             if (job == JOB_IDLE && chassis_imu_stage != LINK_IMU_UNREPORTED)
                 (void)ArmLink_PanelUpdate();

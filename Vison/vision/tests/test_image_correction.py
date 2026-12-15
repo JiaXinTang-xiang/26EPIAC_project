@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class CorrectionTests(unittest.TestCase):
     def setUp(self):
-        self.config = load_config(ROOT / "config.json")
+        self.config = load_config(ROOT / "config.json", material_hsv=True)
 
     def correction(self, name="work", width=640, device=None):
         return ImageCorrection(self.config["correction"][name], width, 480,

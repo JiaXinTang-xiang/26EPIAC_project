@@ -478,6 +478,31 @@ static void origin_and_feedback_tests(void)
     stop_route();
 }
 
+static void nudge_tests(void)
+{
+    uint8_t result;
+    Runmap_RequestStop();
+    update();
+    Runmap_RequestNudge(21, 1, 4);
+    update();
+    check(!stopped() && Runmap_NudgeStatus(&result) == 21 && result == 0,
+          "stationary chassis executes a bounded forward nudge");
+    tick += 160; update();
+    check(stopped() && Runmap_NudgeStatus(&result) == 21 && result == 0,
+          "wheel stop precedes the nudge completion acknowledgement");
+    tick += RUNMAP_POST_TURN_PAUSE_MS; update();
+    check(Runmap_NudgeStatus(&result) == 21 && result == 1, "settled nudge reports completion");
+    Runmap_RequestNudge(21, 2, 4);
+    update();
+    check(stopped(), "a duplicate nudge does not move the chassis");
+    Runmap_RequestNudge(22, 3, 4);
+    update();
+    Runmap_StopNudge(22);
+    update();
+    tick += RUNMAP_POST_TURN_PAUSE_MS; update();
+    check(stopped() && Runmap_NudgeStatus(&result) == 22 && result == 4, "matching stop cancels a nudge");
+}
+
 int main(void)
 {
     set_test_legs(500,70); // 用地图段验证基础功能；正式19段地图在独立用例验证
@@ -511,7 +536,7 @@ int main(void)
     driver_and_collection_tests();heading_regression();route_tests();xy_correction_tests();wrap_and_stop_tests();
     set_test_legs(1000000,70);start_route();advance(1000000);screen();
     check(strstr(lines[1],"---")!=NULL,"map coordinate overflow uses dashes, not clipped digits");
-    stop_route();origin_and_feedback_tests();if(frames)fclose(frames);
+    stop_route();origin_and_feedback_tests();nudge_tests();if(frames)fclose(frames);
     printf("%u checks, %u failures; software only, hardware accuracy not verified\n",checks,failures);
     return failures?1:0;
 }

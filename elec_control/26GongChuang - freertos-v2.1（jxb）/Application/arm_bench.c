@@ -24,6 +24,10 @@ static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
 static int16_t still_du, still_dv;
 static uint8_t z_grab, still_started;
 static enum { BENCH_PREP_STOW, BENCH_PREP_TURN, BENCH_PREP_AXES } prepare_step;
+static enum { SETUP_IDLE, SETUP_STOW, SETUP_TURN, SETUP_MOVE, SETUP_LOWER, SETUP_WAIT, SETUP_RAISE } setup_step;
+static uint8_t setup_action, setup_result = SETUP_DONE;
+static float setup_yaw, setup_out, setup_down;
+static uint32_t setup_tick;
 
 static float Bench_Clamp(float value, float low, float high)
 {
@@ -85,7 +89,8 @@ static uint8_t Bench_MovingZ(void)
 
 uint8_t ArmBench_Active(void)
 {
-    return (status.state >= ARM_BENCH_ARMED && status.state <= ARM_BENCH_ALIGNED) ||
+    return setup_result == SETUP_BUSY ||
+           (status.state >= ARM_BENCH_ARMED && status.state <= ARM_BENCH_ALIGNED) ||
            Bench_MovingZ() || status.state == ARM_BENCH_PICK_DONE;
 }
 
@@ -270,8 +275,145 @@ void ArmBench_Heartbeat(uint32_t now)
         host_ms = now;
 }
 
+/* 固定点位台架使用原运动接口。每次转云台前收起两轴，抓放的最后一程只动 Z。 */
+uint8_t ArmBench_SetupReady(void)
+{
+    return setup_result != SETUP_BUSY && !ArmBench_Tracking() && !Bench_MovingZ() &&
+           status.state != ARM_BENCH_PREPARING && status.pose_valid && Bench_Settled();
+}
+
+uint8_t ArmBench_SetupStatus(void)
+{
+    return setup_result;
+}
+
+void ArmBench_SetupStop(void)
+{
+    if (setup_result != SETUP_BUSY) return;
+    if (Arm_IsBusy()) Arm_RequestMotionStop();
+    if (!Bench_YawReady()) Gimbal_RequestMotionStop();
+    setup_step = SETUP_IDLE;
+    setup_result = SETUP_STOPPED;
+}
+
+uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, uint32_t now)
+{
+    Bench_ReadPose();
+    if (!ArmBench_SetupReady() || action < SETUP_VIEW || action > SETUP_CLAW)
+        return SETUP_REJECTED;
+    if (action == SETUP_VIEW)
+    {
+        yaw = ARM_BENCH_OBSERVE_ANGLE_DEG;
+        out = down = 0.0f;
+    }
+    else if (action == SETUP_ABOVE)
+        down = ARM_BENCH_DOWN_MM;
+    if (action == SETUP_CLAW)
+    {
+        if (Claw_Toggle() != HAL_OK) return SETUP_FAULT;
+        setup_step = SETUP_WAIT;
+    }
+    else
+    {
+        if (fabsf(yaw) > GIMBAL_MAX_TARGET_DEG || !Arm_PositionValid(out, down) ||
+            (action >= SETUP_TRY && (down <= ARM_BENCH_DOWN_MM ||
+                                    !Arm_PositionValid(out, ARM_BENCH_DOWN_MM))) ||
+            (action == SETUP_PLACE && Claw_GetState() != CLAW_STATE_CLOSED) ||
+            (action == SETUP_PICK && Claw_GetState() != CLAW_STATE_OPEN))
+            return SETUP_REJECTED;
+        setup_step = SETUP_MOVE;
+        if (fabsf(remainderf(yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
+            setup_step = SETUP_STOW;
+    }
+    status.state = ARM_BENCH_STOPPED;
+    status.pick_pending = status.reason = status.z_error = 0U;
+    setup_action = action;
+    setup_yaw = yaw;
+    setup_out = out;
+    setup_down = down;
+    setup_tick = host_ms = now;
+    setup_result = SETUP_BUSY;
+    return setup_result;
+}
+
+static void Bench_PollSetup(uint32_t now)
+{
+    if (!status.pose_valid || arm_motion_state == ARM_MOTION_ERROR ||
+        now - host_ms > ARM_BENCH_Z_HEARTBEAT_MS || now - setup_tick > ARM_BENCH_Z_TIMEOUT_MS)
+    {
+        ArmBench_SetupStop();
+        setup_result = SETUP_FAULT;
+        return;
+    }
+    if (!Bench_Settled()) return;
+    float above = setup_action >= SETUP_TRY ? ARM_BENCH_DOWN_MM : setup_down;
+    HAL_StatusTypeDef result = HAL_OK;
+    switch (setup_step)
+    {
+    case SETUP_STOW:
+        result = Arm_MoveBothToMm(0, 0, ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM);
+        setup_step = SETUP_TURN;
+        break;
+    case SETUP_TURN:
+        result = Bench_AxesStowed() && Gimbal_MoveTo(setup_yaw, ARM_BENCH_OBSERVE_SPEED_DEG_S)
+            ? HAL_OK : HAL_ERROR;
+        setup_step = SETUP_MOVE;
+        break;
+    case SETUP_MOVE:
+        if (fabsf(remainderf(setup_yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
+            result = HAL_ERROR;
+        else
+            result = Arm_MoveBothToMm(above, setup_out, ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM);
+        setup_step = setup_action >= SETUP_TRY ? SETUP_LOWER : SETUP_RAISE;
+        break;
+    case SETUP_LOWER:
+        if (fabsf(status.out_mm - setup_out) > 1.0f || fabsf(status.down_mm - above) > 0.2f)
+            result = HAL_ERROR;
+        else
+            result = Arm_LiftOnlyToMm(setup_down, ARM_BENCH_LIFT_RPM);
+        setup_step = SETUP_WAIT;
+        break;
+    case SETUP_WAIT:
+        if (setup_action == SETUP_CLAW)
+        {
+            if (now - setup_tick >= ARM_PICK_PLACE_CLAW_WAIT_MS) setup_result = SETUP_DONE;
+            return;
+        }
+        if (fabsf(status.down_mm - setup_down) > 0.2f)
+            result = HAL_ERROR;
+        else if (setup_action == SETUP_PLACE)
+            result = Claw_Open();
+        else if (setup_action == SETUP_PICK)
+            result = Claw_Close();
+        setup_step = SETUP_IDLE;
+        setup_tick = now;
+        break;
+    case SETUP_IDLE:
+        if (now - setup_tick < ARM_PICK_PLACE_CLAW_WAIT_MS) return;
+        result = Arm_LiftOnlyToMm(above, ARM_BENCH_LIFT_RPM);
+        setup_step = SETUP_RAISE;
+        break;
+    case SETUP_RAISE:
+        if (fabsf(status.down_mm - above) > 0.2f || fabsf(status.out_mm - setup_out) > 1.0f)
+            result = HAL_ERROR;
+        else
+            setup_result = SETUP_DONE;
+        break;
+    }
+    if (result != HAL_OK)
+    {
+        ArmBench_SetupStop();
+        setup_result = SETUP_FAULT;
+    }
+}
+
 void ArmBench_Stop(uint8_t reason)
 {
+    if (setup_result == SETUP_BUSY)
+    {
+        ArmBench_SetupStop();
+        return;
+    }
     if (!ArmBench_Active()) return;
     const uint8_t axes_busy = Arm_IsBusy();
     const uint8_t gimbal_moving = g_gimbal_motion.phase != GIMBAL_MOTION_KEEP_POSITION ||
@@ -384,6 +526,11 @@ static uint8_t Bench_UpdateTargets(float yaw_delta, float out_delta)
 void ArmBench_Poll(uint32_t now)
 {
     Bench_ReadPose();
+    if (setup_result == SETUP_BUSY)
+    {
+        Bench_PollSetup(now);
+        return;
+    }
     if (ArmBench_Active() &&
         (arm_motion_state == ARM_MOTION_ERROR || g_gimbal_motion.error != GIMBAL_MOTION_OK))
     {

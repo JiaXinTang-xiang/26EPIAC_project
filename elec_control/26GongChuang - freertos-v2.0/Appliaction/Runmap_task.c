@@ -126,6 +126,11 @@ volatile uint32_t runmap_overrun_count = 0U;
 static RunmapStatus route; // 静态区默认清零，state=RUNMAP_READY
 /* 按键和串口只投递请求；1按键启动、2停轮、3协作启动、4工位放行、5扫码放行。 */
 static volatile uint8_t command;
+static volatile struct {
+    uint32_t id, started_ms;
+    uint16_t duration_ms;
+    uint8_t direction, result, phase, cancel;
+} nudge;
 /* 复核样本来自零速之后的完整轮反馈和新航向。 */
 static ChassisPose settle_pose;
 static uint32_t settle_batch, settle_position_tick, settle_angle_sequence, settle_angle_tick;
@@ -156,7 +161,7 @@ void Runmap_RequestStartRoute(RunmapRouteId route_id)
     if (route_id != RUNMAP_ROUTE_START2 && route_id != RUNMAP_ROUTE_START1) return;
     if (IMU_GetBootCalState() != IMU_BOOT_READY) return;
     taskENTER_CRITICAL();
-    if (command != 2U && command != 3U && !route.arm_coordinated)
+    if (command != 2U && command != 3U && !route.arm_coordinated && !nudge.phase)
     {
         requested_route_id = route_id;
         command = 1U;
@@ -181,7 +186,7 @@ uint8_t Runmap_RequestArmStart(RunmapRouteId route_id)
     if (IMU_GetBootCalState() != IMU_BOOT_READY) return 0U;
 
     taskENTER_CRITICAL();
-    if (command == 0U && !stop_retry && !route.arm_coordinated &&
+    if (command == 0U && !stop_retry && !route.arm_coordinated && !nudge.phase &&
         (route.state == RUNMAP_READY || route.state == RUNMAP_DONE || route.state == RUNMAP_STOPPED))
     {
         requested_route_id = route_id;
@@ -222,6 +227,116 @@ void Runmap_RequestStop(void)
     taskENTER_CRITICAL();
     command = 2U;
     taskEXIT_CRITICAL();
+}
+
+/* 点动只占用空闲底盘，正式路线的运动入口保持唯一。 */
+static uint8_t Runmap_NudgeIdle(void)
+{
+    return IMU_GetBootCalState() == IMU_BOOT_READY && command == 0U && !stop_retry &&
+           !route.arm_coordinated && !nudge.phase &&
+           (route.state == RUNMAP_READY || route.state == RUNMAP_DONE || route.state == RUNMAP_STOPPED);
+}
+
+uint8_t Runmap_CanNudge(void)
+{
+    taskENTER_CRITICAL();
+    uint8_t ready = Runmap_NudgeIdle();
+    taskEXIT_CRITICAL();
+    return ready;
+}
+
+void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks)
+{
+    taskENTER_CRITICAL();
+    if (id != 0U && (nudge.id == 0U || (int32_t)(id - nudge.id) > 0) && !nudge.phase)
+    {
+        nudge.id = id;
+        nudge.result = 2U;
+        if (Runmap_NudgeIdle() && direction >= 1U && direction <= 6U &&
+            ticks > 0U && ticks <= RUNMAP_NUDGE_MAX_TICKS)
+        {
+            nudge.direction = direction;
+            nudge.duration_ms = ticks * RUNMAP_NUDGE_TICK_MS;
+            nudge.cancel = 0U;
+            nudge.result = 0U;
+            nudge.phase = 1U;
+        }
+    }
+    taskEXIT_CRITICAL();
+}
+
+void Runmap_StopNudge(uint32_t id)
+{
+    taskENTER_CRITICAL();
+    if (nudge.phase && id == nudge.id) nudge.cancel = 1U;
+    taskEXIT_CRITICAL();
+}
+
+uint32_t Runmap_NudgeStatus(uint8_t *result)
+{
+    taskENTER_CRITICAL();
+    *result = nudge.result;
+    uint32_t id = nudge.id;
+    taskEXIT_CRITICAL();
+    return id;
+}
+
+/* 每次发一段低速短脉冲，零速后再通过视觉判断是否到位。 */
+static void Runmap_PollNudge(uint32_t now, const IMUFeedback *imu, uint8_t angle_fresh, uint8_t stop)
+{
+    if (nudge.phase == 3U)
+    {
+        if (stop) nudge.cancel = 1U;
+        if (now - nudge.started_ms >= RUNMAP_POST_TURN_PAUSE_MS && angle_fresh &&
+            imu->rate_sequence && now - imu->rate_tick_ms <= HEADING_HOLD_IMU_TIMEOUT_MS &&
+            fabsf(imu->rate_deg_s) <= RUNMAP_SETTLE_MAX_DEG_S)
+        {
+            taskENTER_CRITICAL();
+            if (nudge.result == 0U) nudge.result = nudge.cancel || stop ? 4U : 1U;
+            nudge.phase = 0U;
+            taskEXIT_CRITICAL();
+        }
+        else if (now - nudge.started_ms >= HEADING_HOLD_IMU_TIMEOUT_MS * 4U)
+        {
+            taskENTER_CRITICAL();
+            nudge.result = 3U;
+            nudge.phase = 0U;
+            taskEXIT_CRITICAL();
+        }
+        return;
+    }
+    HAL_StatusTypeDef sent = HAL_OK;
+    uint8_t cancel = nudge.cancel || stop;
+    if (nudge.phase == 1U)
+    {
+        nudge.started_ms = now;
+        nudge.phase = 2U;
+        if (nudge.direction <= 4U && !cancel && angle_fresh)
+            sent = HeadingHold_Start(imu->yaw_deg);
+    }
+    if (!cancel && angle_fresh && sent == HAL_OK && now - nudge.started_ms < nudge.duration_ms)
+    {
+        const float rpm = RUNMAP_APPROACH_RPM;
+        switch (nudge.direction)
+        {
+        case 1U: sent = HeadingHold_UpdatePlanar(rpm, 0); break;
+        case 2U: sent = HeadingHold_UpdatePlanar(-rpm, 0); break;
+        case 3U: sent = HeadingHold_UpdatePlanar(0, rpm); break;
+        case 4U: sent = HeadingHold_UpdatePlanar(0, -rpm); break;
+        default: sent = Motor_TrimHeading(nudge.direction == 5U); break;
+        }
+        if (sent == HAL_OK) return;
+    }
+    if (cancel) nudge.result = 4U;
+    else if (!angle_fresh || sent != HAL_OK) nudge.result = 3U;
+    if (HeadingHold_Stop() != HAL_OK)
+    {
+        nudge.result = 3U;
+        nudge.cancel = 1U;
+        return; /* 下一周期继续发零速。 */
+    }
+    nudge.started_ms = HAL_GetTick();
+    nudge.phase = 3U;
 }
 
 /* 角差统一到正负180度，只用于目标和显示，不改变原角度环。 */
@@ -741,6 +856,11 @@ void Runmap_Update(void)
         taskENTER_CRITICAL();
         route.heading_deg = ChassisOdometry_MapHeading(&odometry, imu.yaw_deg);
         taskEXIT_CRITICAL();
+    }
+    if (nudge.phase)
+    {
+        Runmap_PollNudge(now, &imu, angle_fresh, request == 2U);
+        return;
     }
     if (request == 2U)
     {

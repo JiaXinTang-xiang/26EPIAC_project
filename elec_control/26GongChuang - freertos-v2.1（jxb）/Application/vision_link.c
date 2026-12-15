@@ -13,6 +13,9 @@ static struct {
     uint8_t task, ack, have_result;
 } vision;
 
+static VisionRingMeasurement ring_measurement;
+static uint32_t ring_measurement_ms;
+
 /* 与 UART_YC F407 模板一致，初值 FFFF，反射多项式 A001。 */
 static uint16_t Vision_Crc(const uint8_t *data, uint16_t size)
 {
@@ -43,9 +46,11 @@ static uint8_t Vision_LengthValid(uint8_t cmd, uint8_t len)
     {
     case VISION_ACK: return len == 4U;
     case VISION_DEBUG: return len == 4U || len == 6U;
+    case VISION_SETUP: return len == VISION_SETUP_LEN;
     case VISION_QR: return len == 15U;
     case VISION_MATERIAL: case VISION_RING: return len >= 4U && (len - 4U) % 5U == 0U;
     case VISION_TRACK: return len == VISION_TRACK_LEN;
+    case VISION_RING_MEASURE: return len == VISION_RING_MEASURE_LEN;
     default: return 1U;
     }
 }
@@ -140,6 +145,52 @@ const VisionObservation *Vision_GetObservation(uint32_t now)
 {
     return vision.have_result && now - vision.observation.received_ms <= RESULT_AGE_MS
          ? &vision.observation : NULL;
+}
+
+/* 请求号 0 保留作无效，收到链路错误或新坏数据时撤销快照。 */
+void Vision_ClearRingMeasurement(void)
+{
+    ring_measurement.request_id = 0U;
+}
+
+const VisionRingMeasurement *Vision_GetRingMeasurement(uint32_t now)
+{
+    return ring_measurement.request_id != 0U &&
+           now - ring_measurement_ms <= RESULT_AGE_MS - ring_measurement.age_ms
+         ? &ring_measurement : NULL;
+}
+
+/* 解码 Qt 台架单次测量并保留剩余有效时间，单位与 UART 文档一致。 */
+uint8_t Vision_ReceiveRingMeasurement(const uint8_t *data, uint8_t len, uint32_t now)
+{
+    Vision_ClearRingMeasurement();
+    if (len != VISION_RING_MEASURE_LEN) return VISION_MEASURE_INVALID;
+
+    VisionRingMeasurement sample;
+    sample.request_id = Vision_GetU16(data);
+    sample.frame_id = Vision_GetU32(data + 2);
+    sample.kind = data[6];
+    sample.target = data[7];
+    sample.angle_valid = data[8];
+    sample.age_ms = Vision_GetU16(data + 9);
+    sample.du_tenth_px = Vision_GetI16(data + 11);
+    sample.dv_tenth_px = Vision_GetI16(data + 13);
+    sample.image_angle_cdeg = Vision_GetI16(data + 15);
+    if (sample.request_id == 0U || sample.angle_valid > 1U ||
+        (sample.kind != VISION_RING_PARKING && sample.kind != VISION_RING_PLACEMENT) ||
+        (sample.kind == VISION_RING_PARKING && sample.target != 2U) ||
+        (sample.kind == VISION_RING_PLACEMENT &&
+         (sample.target < 1U || sample.target > 3U || sample.angle_valid)) ||
+        (!sample.angle_valid && sample.image_angle_cdeg != 0) ||
+        sample.image_angle_cdeg < -18000 || sample.image_angle_cdeg > 18000 ||
+        sample.du_tenth_px < -6400 || sample.du_tenth_px > 6400 ||
+        sample.dv_tenth_px < -4800 || sample.dv_tenth_px > 4800)
+        return VISION_MEASURE_INVALID;
+    if (sample.age_ms > RESULT_AGE_MS) return VISION_MEASURE_STALE;
+
+    ring_measurement = sample;
+    ring_measurement_ms = now;
+    return VISION_MEASURE_OK;
 }
 
 /* 返回1表示收到了当前跟随采样。其他识别模式通过 Vision_GetObservation 读取。 */

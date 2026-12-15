@@ -11,10 +11,14 @@ static uint8_t idle_seen, route_started, completed;
 /* 通信任务写，IMU任务只读。先保存心跳时刻，再发布就绪标志。 */
 static volatile uint32_t arm_idle_tick;
 static volatile uint8_t arm_idle_current;
+static volatile uint32_t setup_still_tick;
+static volatile uint8_t setup_still_seen;
 
 uint8_t ChassisArmLink_IsArmReady(void)
 {
-    return arm_idle_current && HAL_GetTick() - arm_idle_tick <= LINK_FRESH_MS;
+    uint32_t now = HAL_GetTick();
+    return (arm_idle_current && now - arm_idle_tick <= LINK_FRESH_MS) ||
+           (setup_still_seen && now - setup_still_tick <= LINK_FRESH_MS);
 }
 
 /* ID=0的空闲帧通知机械臂刷新串口屏。工作中的工位号仍用原含义。 */
@@ -39,6 +43,25 @@ void ChassisArmLink_Rx(uint8_t *buffer, uint16_t size)
 /* 收到相同任务号的重发只响应已有进度，绝不再次发车。 */
 static void ChassisArmLink_Receive(uint8_t type, uint32_t id, uint8_t station, const RunmapStatus *status)
 {
+    if (type == LINK_SETUP_STILL && id == 0U)
+    {
+        /* 空闲校准可等待台架机械臂归位，正式发车仍只接受 LINK_IDLE。 */
+        setup_still_tick = HAL_GetTick();
+        setup_still_seen = 1U;
+        return;
+    }
+    if (type == LINK_SETUP_MOVE)
+    {
+        if ((!task_id || completed) && setup_still_seen &&
+            HAL_GetTick() - setup_still_tick <= LINK_FRESH_MS)
+            Runmap_RequestNudge(id, station & 0x0FU, station >> 4);
+        return;
+    }
+    if (type == LINK_SETUP_STOP)
+    {
+        Runmap_StopNudge(id);
+        return;
+    }
     if (id == 0U && (type == LINK_IDLE || type == LINK_NOT_READY))
     {
         if (type == LINK_IDLE)
@@ -130,6 +153,11 @@ void ChassisArmLink_Task(void *argument)
             if (id == 0U) station = ChassisArmLink_ImuStage(imu_state);
             else if (type == LINK_QR_WAIT) station = 0U;
             Link_Send(&huart1, type, id, station);
+            uint8_t setup_result;
+            uint32_t setup_id = Runmap_NudgeStatus(&setup_result);
+            if (setup_id) Link_Send(&huart1, LINK_SETUP_STATUS, setup_id, setup_result);
+            if ((!task_id || completed) && Runmap_CanNudge())
+                Link_Send(&huart1, LINK_SETUP_READY, setup_id, 0U);
             if (id == 0U && station >= LINK_IMU_CHECK && station <= LINK_IMU_ERR)
             {
                 /* 单独发显示数据，保留原空闲握手和任务工位字段；链路重连后会收到同一结果。 */
