@@ -70,10 +70,11 @@
     {(uint32_t)(-STEP_MOTOR1_RIGHT_LIMIT_COUNTS), ARM_LIFT_MAX_DOWN_MM}
 
 /* 2号同步带仍按实测点分段插值，毫米接口的上限为最后一个实测点158毫米。 */
+#define ARM_EXTEND_MAX_OUT_MM 158.0f
 #define ARM_EXTEND_DISTANCE_POINTS \
     {0U, 0.0f}, \
     {50000U, 111.0f}, \
-    {70000U, 158.0f}
+    {70000U, ARM_EXTEND_MAX_OUT_MM}
 
 /* 五、3号云台启动和运动边界。
  * AUTO_HOME=1：使用驱动器已保存的零点回零，不把每次当前位置重新设为零。
@@ -168,18 +169,20 @@
 #endif
 #define ARM_PICK_PLACE_KEY2_ANGLE_DEG (GIMBAL_INITIAL_ANGLE_DEG - 135.0f)
 
+/* 1：Qt 直接启动台架；0：恢复原整车/KEY2 入口。 */
+#ifndef ARM_QT_BENCH_MODE
+#define ARM_QT_BENCH_MODE 1U
+#endif
+#if ARM_QT_BENCH_MODE && ARM_PICK_PLACE_KEY2_MODE
+#error ARM_QT_BENCH_MODE and ARM_PICK_PLACE_KEY2_MODE cannot both be enabled
+#endif
+
 /* 台架。XY 在观察高度跟随，确认抓取后保持 XY，再执行 Z 动作。 */
-#define ARM_BENCH_OBSERVE_ANGLE_DEG ARM_PICK_PLACE_KEY2_ANGLE_DEG
-#define ARM_BENCH_OBSERVE_SPEED_DEG_S ARM_PICK_PLACE_GIMBAL_DEG_S
 #define ARM_BENCH_OUT_MM ARM_PICK_PLACE_OBSERVE_OUT_MM
 #define ARM_BENCH_DOWN_MM ARM_PICK_PLACE_OBSERVE_DOWN_MM
 #define ARM_BENCH_LIFT_RPM 500U
 #define ARM_BENCH_EXTEND_RPM 75U
 #define ARM_BENCH_YAW_DEG_S 12.0f
-#define ARM_BENCH_OUT_RANGE_MM 15.0f
-#define ARM_BENCH_YAW_RANGE_DEG 10.0f
-#define ARM_BENCH_OUT_STEP_MM 2.0f
-#define ARM_BENCH_YAW_STEP_DEG 0.6f
 
 /* 矫正图du向右、dv向下。两行分别投影到云台角和伸缩方向。
  * 这是随相机安装调整的台架初值，先单轴确认方向。正输出为顺时针、向外。 */
@@ -193,10 +196,11 @@
 #define ARM_BENCH_OUT_KP 0.065f    /* mm / px */
 #define ARM_BENCH_OUT_KI 0.0f
 #define ARM_BENCH_OUT_KD 0.0f
+#define ARM_BENCH_YAW_I_MAX_DEG 0.3f
+#define ARM_BENCH_OUT_I_MAX_MM 1.0f
 #define ARM_BENCH_DEADBAND_PX 4.0f
-#define ARM_BENCH_SAMPLE_MAX_AGE_MS 200U
-#define ARM_BENCH_STREAM_TIMEOUT_MS 650U
-#define ARM_BENCH_STEP_TIMEOUT_MS 1200U
+#define ARM_BENCH_SAMPLE_MAX_AGE_MS 500U
+#define ARM_BENCH_Z_HEARTBEAT_MS 650U
 #define ARM_BENCH_Z_TIMEOUT_MS 8000U
 #define ARM_BENCH_STILL_PX 2
 #define ARM_BENCH_STILL_MS 250U

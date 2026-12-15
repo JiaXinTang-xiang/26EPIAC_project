@@ -39,6 +39,7 @@ static LinkDecoder chassis_decoder;
 static VisionParser host_parser;
 static uint8_t host_binary, formal_seen, vision_job, echo_pending, debug_error;
 static uint16_t bench_token, echo_token;
+static uint32_t tray_startup_tick;
 static uint32_t host_binary_ms, formal_ms, echo_ms;
 /* 仅通信任务写入，供Watch查看。 */
 static ArmJob job;
@@ -152,7 +153,7 @@ static uint8_t ArmLink_PeerFresh(uint32_t now)
 
 static uint8_t ArmLink_CanStart(uint32_t now)
 {
-    return !ARM_PICK_PLACE_KEY2_MODE && !ArmBench_Active() &&
+    return !ARM_QT_BENCH_MODE && !ARM_PICK_PLACE_KEY2_MODE && !ArmBench_Active() &&
            job == JOB_IDLE && peer == LINK_IDLE && ArmLink_PeerFresh(now) && ArmLink_CanTravel();
 }
 
@@ -560,6 +561,7 @@ static void ArmLink_SendVisionStatus(uint32_t now)
                   VISION_STATUS_HAS_BENCH_Z;
     if (bench->pick_pending) payload[28] |= VISION_STATUS_PICK_PENDING;
     if (Claw_GetState() == CLAW_STATE_OPEN) payload[28] |= VISION_STATUS_CLAW_OPEN;
+    if (ARM_QT_BENCH_MODE) payload[28] |= VISION_STATUS_QT_BENCH;
     payload[29] = debug_error ? debug_error : bench->z_error;
     (void)ArmLink_SendVision(VISION_ARM_STATUS, payload, sizeof(payload));
 }
@@ -626,10 +628,24 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
         else
         {
             debug_error = 0U;
-            if (token == 0U || token != bench_token || job != JOB_IDLE)
+            if (ARM_QT_BENCH_MODE && token == 0U && job == JOB_IDLE &&
+                data[2] == VISION_DEBUG_PREPARE && data[3] == 0U)
+            {
+                if (tray_startup_pending || now - tray_startup_tick < TRAY_STARTUP_SETTLE_MS ||
+                    (ArmLink_PeerFresh(now) && peer != LINK_IDLE && peer != LINK_NOT_READY &&
+                     peer != LINK_STOPPED) ||
+                    (!ArmBench_Active() && !ArmBench_Arm()) || !ArmBench_Prepare())
+                    debug_error = ARM_BENCH_NOT_READY;
+                else if (++bench_token == 0U)
+                    ++bench_token;
+            }
+            else if (ARM_QT_BENCH_MODE && token == 0U && job == JOB_IDLE &&
+                     data[2] == VISION_DEBUG_STOP && data[3] == 0U)
+                ArmBench_Stop(ARM_BENCH_NO_REASON);
+            else if (token == 0U || token != bench_token || job != JOB_IDLE)
                 debug_error = ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_PREPARE && data[3] == 0U)
-                debug_error = ArmBench_Prepare(now) ? 0U : ARM_BENCH_NOT_READY;
+                debug_error = ArmBench_Prepare() ? 0U : ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_START)
                 debug_error = ArmBench_Start(data[3], now) ? 0U : ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_RELEASE && data[3] == 0U)
@@ -1016,7 +1032,7 @@ static void ArmLink_Receive(uint8_t type, uint32_t id, uint8_t received_station)
 /* UART5同一任务收发，状态每200ms重报，恢复通信时沿用同一任务号。 */
 void Communication_task(void *pvParameters)
 {
-    uint32_t tray_startup_tick = HAL_GetTick();
+    tray_startup_tick = HAL_GetTick();
     uint32_t last_tx = tray_startup_tick - LINK_PERIOD_MS;
     (void)pvParameters;
     for (;;)
@@ -1038,7 +1054,7 @@ void Communication_task(void *pvParameters)
 #if ARM_PICK_PLACE_KEY2_MODE
         if (Key2_PollPress(HAL_GetTick()) && ArmLink_Key2Ready())
             key2_parameter_error = ArmPickPlace_StartKey2Cycle() == HAL_ERROR;
-#else
+#elif !ARM_QT_BENCH_MODE
         if (Key2_PollPress(HAL_GetTick()) && job == JOB_IDLE)
         {
             if (ArmBench_Active())
@@ -1090,7 +1106,7 @@ void Communication_task(void *pvParameters)
             {
                 type = LINK_NOT_READY;
                 /* 上电转盘也可能带动车身。发就绪前等转盘命令发出并走完原舵机预留时间。 */
-                if (!ARM_PICK_PLACE_KEY2_MODE && !ArmBench_Active() && !tray_startup_pending &&
+                if (!ARM_QT_BENCH_MODE && !ARM_PICK_PLACE_KEY2_MODE && !ArmBench_Active() && !tray_startup_pending &&
                     last_tx - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS && ArmLink_CanTravel())
                     type = LINK_IDLE;
             }

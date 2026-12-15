@@ -8,7 +8,7 @@ import time
 from Vison.vision.uart_protocol import (
     ARM_STATUS, BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
     CMD_QUERY, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP, DEBUG_TRY_Z, MODE_TASKS, TASK_MODES,
-    TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
+    TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
 )
 
 
@@ -132,7 +132,7 @@ class VisionSession:
             return None
         result = self.latest or {"mode": request.mode, "status": "waiting", "valid": False}
         if request.mode == "track":
-            sample = track_sample(result, self.reference, now, min(self.max_age_s, 0.2))
+            sample = track_sample(result, self.reference, now, min(self.max_age_s, TRACK_MAX_AGE_S))
             packet = pack_frame(CMD_TRACK, TRACK_SAMPLE.pack(request.request_id, *sample))
         else:
             packet = encode_result(request.mode, request.request_id, result, now, self.max_age_s)
