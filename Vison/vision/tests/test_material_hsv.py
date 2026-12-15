@@ -9,11 +9,27 @@ import numpy as np
 
 from Vison.vision.camera import CameraFrame
 from Vison.vision.main import process_frame
-from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile, HsvRange, estimate_range, sample_patch
+from Vison.vision.material_hsv import (
+    HsvMaterialDetector, HsvProfile, HsvRange, MaterialConfirmation, estimate_range, sample_patch,
+)
 from Vison.vision.uart_protocol import AMBIGUOUS, CMD_MATERIAL, OK, SOF_HOST, FrameParser, encode_result, track_sample
 
 
 class HsvTests(unittest.TestCase):
+    def test_material_confirmation_requires_three_distinct_matching_frames(self):
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: HsvRange(175, 8, 100, 255, 80, 255)})
+        detector = HsvMaterialDetector(profile)
+        confirmation = MaterialConfirmation(.5)
+        for frame_id, u in enumerate((80, 95, 110, None, 125), 1):
+            image = np.full((240, 320, 3), 200, dtype=np.uint8)
+            if u is not None:
+                cv2.circle(image, (u, 120), 28, (0, 0, 220), -1)
+            frame = CameraFrame(image, frame_id, frame_id * .05, profile.coordinate_space)
+            result = process_frame(frame, "material", None, None, detector, confirmation)
+            self.assertEqual(result["valid"], frame_id == 3)
+            repeat = process_frame(frame, "material", None, None, detector, confirmation)
+            self.assertEqual(repeat["valid"], result["valid"])
+
     def test_seeded_take_color_rejects_background_and_keeps_light_variations(self):
         hsv = np.full((120, 160, 3), (27, 170, 180), dtype=np.uint8)
         hsv[30:90, 45:110] = (178, 185, 156)

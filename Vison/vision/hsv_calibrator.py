@@ -369,12 +369,10 @@ class Calibrator(QMainWindow):
         color_id = self.color.currentData()
         blobs, mask, conflicts = self.detector.detect(packet.image, packet.coordinate_space,
                                                        packet.valid_mask, color_id)
-        if self.stream is not None:
-            if not new_frame:
-                self.confirmation.reset()
-                blobs = []
-            else:
-                blobs = self.confirmation.update(blobs, packet.sequence, packet.timestamp)
+        if self.stream is not None and not self.freeze.isChecked():
+            blobs = self.confirmation.update(blobs, packet.sequence, packet.timestamp)
+        else:
+            self.confirmation.reset()
         display = packet.image.copy()
         if self.profile.roi is not None:
             x0, y0, x1, y1 = self.profile.roi
