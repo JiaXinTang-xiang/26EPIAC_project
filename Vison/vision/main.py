@@ -248,7 +248,7 @@ def parse_args():
 
 
 def run(args):
-    """双路采集、单路识别；模式切换清历史，关闭窗口也可正常退出。"""
+    """当前模式独占采集和识别；模式切换清历史。"""
     hsv_path = getattr(args, "material_hsv", None)
     config = load_config(args.config, material_hsv=hsv_path is not None)
     if args.device is not None:
@@ -256,14 +256,6 @@ def run(args):
     capture = config["capture"]
     coordinate_space = "raw_image_px" if args.raw else "undistorted_image_px"
     hsv = load_hsv_detector(hsv_path, capture, coordinate_space) if hsv_path is not None else None
-    corrections = {} if args.raw else {
-        name: ImageCorrection(config["correction"][name], capture["width"], capture["height"], device)
-        for name, device in config["cameras"].items()
-    }
-    cameras = {
-        name: CameraStream(device, capture["width"], capture["height"], capture["fps"])
-        for name, device in config["cameras"].items()
-    }
     yolo = YoloDetector(config["models"], config["inference"])
     qr = QrDetector(config["qr"])
     arm_link = getattr(args, "arm_link", False)
@@ -279,6 +271,7 @@ def run(args):
     last_problem, last_processed = None, None
     arm_online = False
     fps, processed = 0.0, 0
+    camera = correction = None
     started = time.monotonic()
     mode_started = started
     print("按图像窗口中的 1 扫码 / 2 物料 / 3 空靶 / Esc 退出。", flush=True)
@@ -293,8 +286,6 @@ def run(args):
             if font_dir and not Path(font_dir).is_dir() and system_fonts.is_dir():
                 os.environ["QT_QPA_FONTDIR"] = str(system_fonts)
             cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
-        for camera in cameras.values():
-            camera.start()
         if link is not None:
             link.start()
         while True:
@@ -310,6 +301,12 @@ def run(args):
             request = session.take_request()
             if request is not None:
                 mode, generation = request.mode, request.generation
+                if camera is not None:
+                    if not camera.close():
+                        raise RuntimeError(f"等待相机释放超时：{camera.device}")
+                    camera = None
+                correction = None
+                yolo = YoloDetector(config["models"], config["inference"])
                 qr.reset()
                 result = empty_result(mode, "waiting")
                 view_image, last_sequence, last_processed = None, None, None
@@ -319,7 +316,11 @@ def run(args):
                     source = "串口断开" if request.source == "disconnect" else "主控指令"
                     print(f"{source}：{MODE_NAMES[mode]}。", flush=True)
             if mode is not None:
-                camera = cameras["qr" if mode == "qr" else "work"]
+                camera_name = "qr" if mode == "qr" else "work"
+                if camera is None:
+                    camera = CameraStream(config["cameras"][camera_name],
+                                          capture["width"], capture["height"], capture["fps"])
+                    camera.start()
                 packet, error = camera.snapshot()
                 if packet is None:
                     result = empty_result(mode, "camera_error", error)
@@ -332,8 +333,12 @@ def run(args):
                 elif packet.sequence != last_sequence and packet.timestamp >= mode_started:
                     last_sequence = packet.sequence
                     preparation_started = time.monotonic()
-                    if corrections:
-                        packet = corrections["qr" if mode == "qr" else "work"].apply(packet)
+                    if not args.raw:
+                        if correction is None:
+                            correction = ImageCorrection(config["correction"][camera_name],
+                                                         capture["width"], capture["height"],
+                                                         camera.device)
+                        packet = correction.apply(packet)
                     result = process_frame(packet, mode, yolo, qr, hsv)
                     result["processing_ms"] = round((time.monotonic() - preparation_started) * 1000, 1)
                     view_image = packet.image
@@ -373,7 +378,7 @@ def run(args):
     finally:
         if link is not None:
             link.close()
-        for camera in cameras.values():
+        if camera is not None:
             camera.close()
         if not args.headless:
             cv2.destroyAllWindows()

@@ -26,7 +26,7 @@ typedef struct {
 uint8_t ArmBench_Active(void);
 uint8_t ArmBench_Tracking(void);
 uint8_t ArmBench_Arm(void);
-uint8_t ArmBench_Prepare(uint32_t now);
+uint8_t ArmBench_Prepare(void);
 uint8_t ArmBench_Start(uint8_t axes, uint32_t now);
 uint8_t ArmBench_RequestZ(float down_mm, uint8_t grab, uint32_t now);
 uint8_t ArmBench_Release(uint32_t now);

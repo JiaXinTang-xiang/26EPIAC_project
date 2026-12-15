@@ -27,8 +27,8 @@ from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.uart_protocol import (
     BENCH_ALIGNED, BENCH_ARMED, BENCH_AT_DEPTH, BENCH_CLAW_OPEN, BENCH_DESCENDING,
     BENCH_FOLLOW, BENCH_HAS_Z, BENCH_PICK_DONE, BENCH_PICK_PENDING, BENCH_PREPARING,
-    BENCH_RAISING, BENCH_READY, BENCH_RELEASING,
-    DEBUG_PICK, DEBUG_PREPARE, DEBUG_RELEASE, DEBUG_START, DEBUG_STOP, DEBUG_TRY_Z, OK, track_sample,
+    BENCH_OFF, BENCH_QT_DIRECT, BENCH_RAISING, BENCH_READY, BENCH_RELEASING, BENCH_STOPPED,
+    DEBUG_PICK, DEBUG_PREPARE, DEBUG_RELEASE, DEBUG_START, DEBUG_STOP, DEBUG_TRY_Z, OK, TRACK_MAX_AGE_S, track_sample,
 )
 
 
@@ -88,30 +88,32 @@ class VisionWorker(QThread):
     def run(self):
         capture = self.config["capture"]
         size = capture["width"], capture["height"]
-        cameras, corrections = {}, {}
-        yolo, qr = None, None
+        camera = correction = None
+        yolo = qr = None
         active = -1
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
                     generation, mode, raw, started = self.request
                 if generation != active:
+                    if camera is not None and not camera.close():
+                        self.publish(generation, None, empty_result(mode, "camera_error", "等待上一台相机释放"))
+                        continue
+                    camera = None
                     active = generation
+                    correction = None
+                    yolo = qr = None
                     sequence, processed_at = None, None
                     failed = False
-                    if qr is not None:
-                        qr.reset()
                 if mode is None or failed:
                     self.msleep(20)
                     continue
                 name = "qr" if mode == "qr" else "work"
                 space = "raw_image_px" if raw else "undistorted_image_px"
                 try:
-                    if name not in cameras:
+                    if camera is None:
                         camera = CameraStream(self.config["cameras"][name], *size, capture["fps"])
-                        cameras[name] = camera
                         camera.start()
-                    camera = cameras[name]
                     packet, error = camera.snapshot()
                     if packet is None or monotonic() - packet.timestamp > capture["max_frame_age_s"]:
                         if qr is not None:
@@ -122,11 +124,11 @@ class VisionWorker(QThread):
                         sequence = packet.sequence
                         began = monotonic()
                         if not raw:
-                            if name not in corrections:
-                                corrections[name] = ImageCorrection(
+                            if correction is None:
+                                correction = ImageCorrection(
                                     self.config["correction"][name], *size, camera.device,
                                 )
-                            packet = corrections[name].apply(packet)
+                            packet = correction.apply(packet)
                         if mode == "qr" and qr is None:
                             qr = QrDetector(self.config["qr"])
                         if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
@@ -144,13 +146,14 @@ class VisionWorker(QThread):
                             fps = 1 / max(now - processed_at, 1e-6) if processed_at else 0
                             self.publish(generation, packet.image, result, fps)
                             processed_at = now
+                        continue
                 except (OSError, ValueError, KeyError, ImportError, RuntimeError, cv2.error) as exc:
                     self.publish(generation, None, empty_result(mode, "error", str(exc), space))
                     # 切页、切换原图或重新开始时允许重试。
                     failed = True
-                self.msleep(15)
+                self.msleep(5)
         finally:
-            for camera in cameras.values():
+            if camera is not None:
                 camera.close()
 
 
@@ -237,7 +240,8 @@ class DebugWindow(QMainWindow):
         self.observing, self.closing = True, False
         self.last_render = None
         self.worker = VisionWorker(config, self, hsv)
-        self.serial_session = VisionSession(poll_arm=True) if serial_port else None
+        self.serial_session = (VisionSession(max_age_s=config["capture"]["max_frame_age_s"], poll_arm=True)
+                               if serial_port else None)
         trace = HexTrace() if serial_debug else None
         self.serial_link = SerialLink(serial_port, self.serial_session, trace=trace) if serial_port else None
         self.arm_status = None
@@ -481,6 +485,8 @@ class DebugWindow(QMainWindow):
         if self.arm_status is None or self.serial_session is None:
             return
         self.bench_token = self.arm_status.token
+        if command == DEBUG_PREPARE and self.arm_status.flags & BENCH_QT_DIRECT:
+            self.bench_token = 0
         self.bench_command_until = monotonic() + 0.5
         if command == DEBUG_START:
             self.serial_session.set_reference(self.preview.reference)
@@ -492,7 +498,7 @@ class DebugWindow(QMainWindow):
         token = self.bench_token
         if token is None and force and self.arm_status is not None:
             token = self.arm_status.token
-        if token:
+        if token is not None:
             self.serial_session.bench_command(DEBUG_STOP, token)
             self.preview.clear_reference()
         self.bench_token = None
@@ -508,21 +514,28 @@ class DebugWindow(QMainWindow):
             self.stop_bench()
         status = self.arm_status
         state = status.state if status is not None else -1
+        qt_direct = status is not None and bool(status.flags & BENCH_QT_DIRECT)
+        if qt_direct and self.bench_token == 0 and state in (BENCH_PREPARING, BENCH_READY):
+            self.bench_token = status.token
         tracking = state in (BENCH_FOLLOW, BENCH_ALIGNED)
         moving_z = state in (BENCH_DESCENDING, BENCH_AT_DEPTH, BENCH_RAISING, BENCH_RELEASING)
         has_z = status is not None and bool(status.flags & BENCH_HAS_Z)
         pick_pending = has_z and bool(status.flags & BENCH_PICK_PENDING)
         claw_open = has_z and bool(status.flags & BENCH_CLAW_OPEN)
         enabled = self.observing and not self.raw.isChecked() and self.mode == "material"
-        sample = track_sample(current or {}, self.preview.reference, now, 0.2)
+        sample = track_sample(current or {}, self.preview.reference, now,
+                              min(self.serial_session.max_age_s, TRACK_MAX_AGE_S))
         available = enabled and now >= self.bench_command_until
         reference_locked = tracking or moving_z or (enabled and not available)
         self.preview.allow_reference = self.mode != "qr" and not reference_locked
         self.clear_reference.setEnabled(not reference_locked)
-        self.bench_prepare.setEnabled(available and state == BENCH_ARMED)
+        can_prepare = (state in (BENCH_OFF, BENCH_ARMED, BENCH_STOPPED) and bool(status.flags & 1)
+                       if qt_direct else state == BENCH_ARMED)
+        self.bench_prepare.setEnabled(available and can_prepare)
         self.bench_start.setEnabled(available and state == BENCH_READY and sample[0] == OK and
                                     (not has_z or claw_open))
-        self.bench_stop.setEnabled(BENCH_ARMED <= state <= BENCH_ALIGNED or moving_z or state == BENCH_PICK_DONE)
+        self.bench_stop.setEnabled(self.bench_token == 0 or BENCH_ARMED <= state <= BENCH_ALIGNED or
+                                   moving_z or state == BENCH_PICK_DONE)
         self.bench_axes.setEnabled(not tracking and not moving_z and state != BENCH_PREPARING and
                                    now >= self.bench_command_until)
         self.bench_z_panel.setVisible(has_z)
@@ -539,6 +552,8 @@ class DebugWindow(QMainWindow):
             self.bench_values.clear()
         else:
             message = BENCH_STATES[state] if 0 <= state < len(BENCH_STATES) else "未知状态"
+            if qt_direct and state in (BENCH_OFF, BENCH_ARMED, BENCH_STOPPED):
+                message = "点击「到观察位」" if status.flags & 1 else "等待回零和位置反馈"
             reason = BENCH_REASONS[status.reason] if status.reason < len(BENCH_REASONS) else ""
             if status.command_error:
                 reason = (BENCH_REASONS[status.command_error]

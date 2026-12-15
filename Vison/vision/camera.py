@@ -1,4 +1,4 @@
-"""双 USB 相机独立采集，始终只保留最新帧，不在推理后积压队列。"""
+"""USB 相机后台采集，始终只保留最新帧，不在推理后积压队列。"""
 
 from dataclasses import dataclass
 import threading
@@ -58,7 +58,8 @@ class CameraStream:
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
                 cap.set(cv2.CAP_PROP_FPS, self.fps)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                # HJ 用单缓冲实测约 15 FPS，三个缓冲可持续采集；应用侧仍只缓存最新帧。
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 3)
                 while not self._stop.is_set():
                     ok, frame = cap.read()
                     timestamp = time.monotonic()
@@ -77,9 +78,9 @@ class CameraStream:
             self._stop.wait(1.0)
 
     def close(self):
-        """请求停止；不从其他线程强制 release 正在读帧的相机。"""
+        """等待采集线程释放设备，返回本次是否已释放。"""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-            if self._thread.is_alive():
-                print(f"相机驱动仍在等待读帧，进程退出时释放: {self.device}", flush=True)
+            return not self._thread.is_alive()
+        return True
