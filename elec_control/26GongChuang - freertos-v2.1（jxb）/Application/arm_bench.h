@@ -42,7 +42,12 @@ const ArmBenchStatus *ArmBench_GetStatus(void);
 /* 放置台架，同一通信任务调用。角度为度，伸出及从回零位下降为毫米。
  * 例如 SETUP_PLACE 使用指定水平点和放置下降量，抬起后报告 SETUP_DONE。 */
 uint8_t ArmBench_SetupReady(void);
-uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, uint32_t now);
+typedef struct {
+    float yaw, out, down;
+} ArmBenchPose;
+uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
+                           const ArmBenchPose *custom, uint32_t now);
+uint8_t ArmBench_SetClaw(uint8_t open);
 uint8_t ArmBench_SetupStatus(void);
 uint8_t ArmBench_FixedLoad(void);
 void ArmBench_SetupStop(void);

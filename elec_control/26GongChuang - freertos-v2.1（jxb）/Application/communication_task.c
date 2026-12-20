@@ -621,17 +621,23 @@ static void ArmLink_StopSetup(void)
     setup_result = SETUP_STOPPED;
 }
 
-static void ArmLink_SetupCommand(const uint8_t *data, uint32_t now)
+static void ArmLink_SetupCommand(const uint8_t *data, uint8_t len, uint32_t now)
 {
     uint16_t request = Vision_GetU16(data);
     uint8_t action = data[2];
+    if (len != VISION_SETUP_LEN &&
+        !(action == SETUP_FIXED_GRAB && len == VISION_SETUP_GRAB_LEN) &&
+        !(action == SETUP_FIXED_STORE && len == VISION_SETUP_STORE_LEN))
+        return;
     if (action == SETUP_STOP)
         ArmLink_StopSetup();
     else if (request != 0U && request != setup_id && setup_result != SETUP_BUSY)
     {
         setup_id = request;
         setup_result = SETUP_REJECTED;
-        if (ARM_QT_BENCH_MODE && job == JOB_IDLE && ArmBench_SetupReady() &&
+        if (ARM_QT_BENCH_MODE && job == JOB_IDLE && (action == SETUP_CLAW_OPEN || action == SETUP_CLAW_CLOSE))
+            setup_result = ArmBench_SetClaw(action == SETUP_CLAW_OPEN);
+        else if (ARM_QT_BENCH_MODE && job == JOB_IDLE && ArmBench_SetupReady() &&
             (action < SETUP_FIXED_VIEW ||
              (!tray_startup_pending && now - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS &&
               (!ArmLink_PeerFresh(now) || peer == LINK_IDLE || peer == LINK_NOT_READY || peer == LINK_STOPPED))))
@@ -652,9 +658,19 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint32_t now)
                 }
             }
             else
+            {
+                ArmBenchPose custom = {0};
+                if (len == VISION_SETUP_GRAB_LEN)
+                    custom.down = Vision_GetU16(data + 9) / 100.0f;
+                else if (len == VISION_SETUP_STORE_LEN)
+                    custom = (ArmBenchPose){Vision_GetI16(data + 9) / 100.0f,
+                                            Vision_GetU16(data + 11) / 100.0f,
+                                            Vision_GetU16(data + 13) / 100.0f};
                 setup_result = ArmBench_SetupStart(action, Vision_GetI16(data + 3) / 100.0f,
                                                    Vision_GetU16(data + 5) / 100.0f,
-                                                   Vision_GetU16(data + 7) / 100.0f, now);
+                                                   Vision_GetU16(data + 7) / 100.0f,
+                                                   len == VISION_SETUP_LEN ? NULL : &custom, now);
+            }
         }
     }
     ArmLink_SendSetupStatus(now);
@@ -680,9 +696,10 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
         (void)ArmLink_SendVision(VISION_LIGHT_ACK, reply, sizeof(reply));
         return;
     }
-    if (cmd == VISION_SETUP && len == VISION_SETUP_LEN)
+    if (cmd == VISION_SETUP && (len == VISION_SETUP_LEN || len == VISION_SETUP_GRAB_LEN ||
+                               len == VISION_SETUP_STORE_LEN))
     {
-        ArmLink_SetupCommand(data, now);
+        ArmLink_SetupCommand(data, len, now);
         return;
     }
     if (cmd == VISION_RING_MEASURE && len == VISION_RING_MEASURE_LEN)

@@ -207,6 +207,7 @@ class CameraView(QWidget):
 
     reference_changed = Signal(object)
     observation_selected = Signal(object)
+    image_clicked = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -217,6 +218,8 @@ class CameraView(QWidget):
         self.manual_reference = None
         self.allow_reference = False
         self.observation_roi = None
+        self.marking_point = False
+        self.pick_markers = {}
         self.selecting_observation = False
         self.drag_start = self.drag_end = None
         self.hint = ""
@@ -267,6 +270,12 @@ class CameraView(QWidget):
             painter.setPen(QPen(QColor("#60ddff"), 2, Qt.PenStyle.DashLine))
             painter.drawRect(QRectF(area.left() + x0 * sx, area.top() + y0 * sy,
                                     (x1 - x0) * sx, (y1 - y0) * sy))
+        for label, (u, v) in self.pick_markers.items():
+            sx, sy = area.width() / self.image.width(), area.height() / self.image.height()
+            point = QPointF(area.left() + (u + 0.5) * sx, area.top() + (v + 0.5) * sy)
+            painter.setPen(QPen(QColor("#60ddff"), 2))
+            painter.drawEllipse(point, 5 * sx, 5 * sy)
+            painter.drawText(point + QPointF(5 * sx + 4, 4), label)
         if self.reference is not None:
             u, v = self.reference
             point = QPointF(area.left() + (u + 0.5) * area.width() / self.image.width(),
@@ -282,6 +291,11 @@ class CameraView(QWidget):
         area = self.image_rect()
         point = event.position()
         if not area.contains(point):
+            return
+        if self.marking_point:
+            pixel = self.image_point(point, area)
+            self.image_clicked.emit((min(self.image.width() - 1, int(pixel.x())),
+                                    min(self.image.height() - 1, int(pixel.y()))))
             return
         if self.selecting_observation:
             self.drag_start = self.drag_end = self.image_point(point, area)
@@ -450,6 +464,7 @@ class DebugWindow(QMainWindow):
         self.toggle.clicked.connect(self.toggle_observation)
         self.preview.reference_changed.connect(self.show_reference)
         self.preview.observation_selected.connect(self.set_observation_roi)
+        self.preview.image_clicked.connect(self.fixed_panel.mark_image_point)
         self.select_roi.toggled.connect(self.toggle_roi_selection)
         self.clear_roi.clicked.connect(lambda: self.set_observation_roi(None))
         self.open_hsv_editor.toggled.connect(self.show_hsv_editor)
@@ -697,11 +712,23 @@ class DebugWindow(QMainWindow):
         panel = self.fixed_panel
         active = self.fixed_pick and self.observing
         roi = panel.observation_roi if active else None
-        can_edit = active and not panel.waiting_for_turn and panel.motion is None
+        marking = active and panel.marking
+        can_edit = active and not marking and not panel.waiting_for_turn and panel.motion is None and not panel.auto_running
         self.select_roi.setEnabled(can_edit)
         self.clear_roi.setEnabled(can_edit and roi is not None)
         if not can_edit:
             self.select_roi.setChecked(False)
+        if marking:
+            self.open_hsv_editor.setChecked(False)
+        if self.preview.marking_point != marking:
+            self.preview.marking_point = marking
+            self.preview.setCursor(Qt.CursorShape.CrossCursor if marking else Qt.CursorShape.ArrowCursor)
+        markers = {}
+        if active and panel.at_view:
+            markers = panel.marked_slots if panel.marking else panel.observation_anchors
+        if markers != self.preview.pick_markers:
+            self.preview.pick_markers = markers.copy()
+            self.preview.update()
         if self.select_roi.isChecked():
             self.roi_status.setText("按住左键拖框")
         elif active:

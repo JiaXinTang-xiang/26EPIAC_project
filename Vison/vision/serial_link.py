@@ -10,7 +10,8 @@ from Vison.vision.uart_protocol import (
     CMD_QUERY, CMD_RING_MEASURE, CMD_RING_MEASURE_ACK, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP,
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
-    CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_STATUS, SETUP_STOP,
+    CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_FIXED_GRAB, SETUP_FIXED_STORE, SETUP_GRAB_HEIGHT,
+    SETUP_STATUS, SETUP_STOP, SETUP_STORE_POSE,
     CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_BRIGHTNESS_COMMAND, LIGHT_ACK,
 )
 
@@ -73,7 +74,7 @@ class VisionSession:
         with self.lock:
             self.ring_pending = self.ring_ack = None
 
-    def setup_command(self, action, yaw=0, out=0, down=0):
+    def setup_command(self, action, yaw=0, out=0, down=0, *, lift_height=None, store_pose=None):
         """点位台架下发单次动作，停止帧优先并撤销还未发送的动作。"""
         with self.lock:
             if action == SETUP_STOP:
@@ -81,7 +82,12 @@ class VisionSession:
                 self.setup_stop = pack_frame(CMD_SETUP, SETUP_COMMAND.pack(self.setup_id, action, 0, 0, 0))
             else:
                 self.setup_id = self.setup_id % 65535 + 1
-                self.controls.append(pack_frame(CMD_SETUP, SETUP_COMMAND.pack(self.setup_id, action, yaw, out, down)))
+                payload = SETUP_COMMAND.pack(self.setup_id, action, yaw, out, down)
+                if action == SETUP_FIXED_GRAB and lift_height is not None:
+                    payload += SETUP_GRAB_HEIGHT.pack(lift_height)
+                elif action == SETUP_FIXED_STORE and store_pose is not None:
+                    payload += SETUP_STORE_POSE.pack(*store_pose)
+                self.controls.append(pack_frame(CMD_SETUP, payload))
             return self.setup_id
 
     def setup_snapshot(self):
