@@ -11,6 +11,7 @@ from Vison.vision.uart_protocol import (
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
     CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_STATUS, SETUP_STOP,
+    CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_ACK,
 )
 
 
@@ -44,6 +45,8 @@ class VisionSession:
         self.setup_status = None
         self.setup_id = 0
         self.setup_stop = None
+        self.light_request_id = 0
+        self.light_pending = self.light_ack = None
 
     def set_reference(self, point, *, color_id=1):
         with self.lock:
@@ -84,6 +87,17 @@ class VisionSession:
     def setup_snapshot(self):
         with self.lock:
             return self.setup_status
+
+    def set_light(self, enabled):
+        with self.lock:
+            self.light_request_id = self.light_request_id % 65535 + 1
+            self.light_pending = pack_frame(CMD_LIGHT, LIGHT_COMMAND.pack(self.light_request_id, int(enabled)))
+            self.light_ack = None
+            return self.light_request_id
+
+    def light_snapshot(self):
+        with self.lock:
+            return self.light_ack
 
     def bench_command(self, command, token, option=0, *, down_cmm=None):
         with self.lock:
@@ -146,6 +160,10 @@ class VisionSession:
                 if self.setup_status is None and self.setup_id == 0:
                     self.setup_id = reported[0]
                 self.setup_status = now, reported
+            elif command == CMD_LIGHT_ACK and len(payload) == LIGHT_ACK.size:
+                result = LIGHT_ACK.unpack(payload)
+                if result[0] == self.light_request_id:
+                    self.light_ack = result
 
     def take_request(self):
         """主循环取得最新模式请求；快速连发时只观察最终模式，ACK仍逐条回传。"""
@@ -165,6 +183,7 @@ class VisionSession:
             self.controls.clear()
             self.stop_frame = None
             self.setup_stop = self.setup_status = None
+            self.light_pending = self.light_ack = None
             self.arm_status = None
             self.arm_poll_next = 0.0
             self.reference = None
@@ -176,6 +195,9 @@ class VisionSession:
         """控制应答优先，视觉跟随与普通识别分别限频。"""
         if self.controls:
             return self.controls.popleft()
+        if self.light_pending is not None:
+            packet, self.light_pending = self.light_pending, None
+            return packet
         if self.ring_pending is not None:
             request, stamp, frame, kind, target, du, dv, angle = self.ring_pending
             self.ring_pending = None

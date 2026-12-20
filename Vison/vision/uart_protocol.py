@@ -14,6 +14,9 @@ CMD_DEBUG, CMD_TRACK, CMD_ARM_STATUS, CMD_ECHO_REPORT, CMD_MCU_ECHO = 0x04, 0x14
 CMD_QR, CMD_MATERIAL, CMD_RING, CMD_ECHO = 0x10, 0x12, 0x13, 0x7F
 CMD_RING_MEASURE, CMD_RING_MEASURE_ACK = 0x15, 0x24
 CMD_SETUP, CMD_SETUP_STATUS = 0x05, 0x25
+CMD_LIGHT, CMD_LIGHT_ACK = 0x06, 0x26
+LIGHT_COMMAND = struct.Struct("<HB")
+LIGHT_ACK = struct.Struct("<HBB")
 SETUP_COMMAND = struct.Struct("<HBhHH")
 SETUP_STATUS = struct.Struct("<HBB")
 SETUP_STOP, SETUP_VIEW, SETUP_ABOVE, SETUP_JOG, SETUP_TRY, SETUP_PLACE, SETUP_PICK, SETUP_CLAW, SETUP_NUDGE = range(9)
@@ -140,7 +143,7 @@ class FrameParser:
             # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
             expected = {CMD_MODE: 4, CMD_QUERY: 2, CMD_ARM_STATUS: ARM_STATUS.size,
                         CMD_ECHO_REPORT: 3, CMD_RING_MEASURE_ACK: RING_MEASUREMENT_ACK.size,
-                        CMD_SETUP_STATUS: SETUP_STATUS.size}
+                        CMD_SETUP_STATUS: SETUP_STATUS.size, CMD_LIGHT_ACK: LIGHT_ACK.size}
             if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
                 if self.on_error is not None:
                     self.on_error("载荷长度错误", bytes(self.buffer[:3]))

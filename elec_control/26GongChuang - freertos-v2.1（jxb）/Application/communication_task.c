@@ -5,6 +5,7 @@
 #include "arm_motion.h"
 #include "arm_pick_place.h"
 #include "bsp_key.h"
+#include "fill_light.h"
 #include "gimbal_control.h"
 #include "servo_control.h"
 #include <math.h>
@@ -658,6 +659,17 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint32_t now)
 static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now)
 {
     if (host_rx_lost) return;
+    if (cmd == VISION_LIGHT && len == VISION_LIGHT_LEN)
+    {
+        uint8_t reply[4] = {data[0], data[1], data[2], 1U};
+        if (data[2] <= 1U)
+        {
+            HAL_StatusTypeDef result = data[2] ? FillLight_On() : FillLight_Off();
+            reply[3] = result == HAL_OK ? 0U : 2U;
+        }
+        (void)ArmLink_SendVision(VISION_LIGHT_ACK, reply, sizeof(reply));
+        return;
+    }
     if (cmd == VISION_SETUP && len == VISION_SETUP_LEN)
     {
         ArmLink_SetupCommand(data, now);

@@ -346,6 +346,7 @@ class DebugWindow(QMainWindow):
         self.bench_token = None
         self.bench_command_until = 0.0
         self.bench_z_target = None
+        self.light_request = None
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -355,6 +356,17 @@ class DebugWindow(QMainWindow):
         header = QHBoxLayout()
         header.addWidget(self.label(title, "title"))
         header.addStretch()
+        self.light_status = self.label("", "muted")
+        self.light_on = QPushButton("开灯")
+        self.light_off = QPushButton("关灯")
+        self.light_on.clicked.connect(lambda: self.command_light(True))
+        self.light_off.clicked.connect(lambda: self.command_light(False))
+        for widget in (self.light_status, self.light_on, self.light_off):
+            header.addWidget(widget)
+        if self.serial_session is None:
+            self.light_on.setEnabled(False)
+            self.light_off.setEnabled(False)
+            self.light_status.setText("补光灯需连接串口")
         self.raw = QCheckBox("显示原图")
         self.raw.setChecked(raw)
         self.toggle = QPushButton("暂停识别")
@@ -845,9 +857,30 @@ class DebugWindow(QMainWindow):
             result = dict(current, mode="track") if active and current else empty_result("track", "waiting")
             self.serial_session.publish(request.generation, result)
 
+    def command_light(self, enabled):
+        if self.serial_session is not None:
+            request = self.serial_session.set_light(enabled)
+            self.light_request = request, monotonic() + 1.0
+            self.light_status.setText("等待灯光回执")
+
+    def refresh_light(self, now):
+        if self.light_request is None:
+            return
+        request, deadline = self.light_request
+        reply = self.serial_session.light_snapshot()
+        if reply is not None and reply[0] == request:
+            _, enabled, status = reply
+            self.light_status.setText(("灯已开" if enabled else "灯已关") if status == 0 else "灯光控制失败")
+        elif now >= deadline:
+            self.light_status.setText("灯光指令无回执")
+        else:
+            return
+        self.light_request = None
+
     def refresh(self):
         snapshot = self.worker.snapshot()
         now = monotonic()
+        self.refresh_light(now)
         if snapshot is None or snapshot[0] != self.generation:
             self.refresh_bench(now, None)
             if self.fixed_pick:
