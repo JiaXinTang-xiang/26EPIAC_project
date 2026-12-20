@@ -337,7 +337,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, ui
 {
     Bench_ReadPose();
     if (!ArmBench_SetupReady() || action < SETUP_VIEW || action == SETUP_NUDGE ||
-        action > SETUP_FIXED_STORE ||
+        action > SETUP_FIXED_VIEW_CUSTOM ||
         (fixed_load && action != SETUP_FIXED_STORE && action != SETUP_CLAW))
         return SETUP_REJECTED;
     if (action == SETUP_VIEW)
@@ -347,10 +347,10 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, ui
     }
     else if (action == SETUP_ABOVE)
         down = ARM_PICK_PLACE_OBSERVE_DOWN_MM;
-    else if (action == SETUP_FIXED_VIEW)
+    else if (action == SETUP_FIXED_VIEW || action == SETUP_FIXED_VIEW_CUSTOM)
     {
         yaw = ARM_BENCH_OBSERVE_ANGLE_DEG;
-        out = ARM_BENCH_OUT_MM;
+        if (action == SETUP_FIXED_VIEW) out = ARM_BENCH_OUT_MM;
     }
     if (action == SETUP_CLAW)
     {

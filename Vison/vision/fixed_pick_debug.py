@@ -13,13 +13,15 @@ from PySide6.QtWidgets import (
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.uart_protocol import (
     BENCH_CLAW_OPEN, SETUP_ARM_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FIXED,
-    SETUP_FIXED_GRAB, SETUP_FIXED_LOAD, SETUP_FIXED_POINT, SETUP_FIXED_STORE, SETUP_FIXED_VIEW,
+    SETUP_FIXED_GRAB, SETUP_FIXED_LOAD, SETUP_FIXED_POINT, SETUP_FIXED_STORE,
+    SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM,
     SETUP_JOG, SETUP_STOP,
 )
 
 POINTS = ("下", "左", "右")
 COLORS = {number: name for number, (_, name) in MATERIAL_COLORS.items()}
 POINT_FILE = Path(__file__).resolve().parents[2] / "runs" / "fixed_pick_debug.json"
+DEFAULT_VIEW_OUT_MM = 40
 STILL_PX = 2.0
 TURN_PX = 5.0
 
@@ -67,6 +69,7 @@ class FixedPickPanel(QWidget):
             sequence_row.addWidget(choice)
         self.restart = QPushButton("从第一件开始")
         self.view_z = self.spin(0, 171.87, 0)
+        self.view_out = self.spin(0, 158, DEFAULT_VIEW_OUT_MM)
         self.grab_z = self.spin(0, 171.87, 75)
         self.yaw, self.out = self.spin(-180, 180, 0), self.spin(0, 158, 0)
         self.jog_axis = QComboBox()
@@ -88,6 +91,7 @@ class FixedPickPanel(QWidget):
         layout.addRow(self.task_text, self.restart)
         layout.addRow(self.still_text)
         layout.addRow("观察位 Z", self.view_z)
+        layout.addRow("观察位伸出", self.view_out)
         layout.addRow("抓取 Z", self.grab_z)
         layout.addRow("当前抓取点", self.current_point)
         layout.addRow("入仓后去", self.next_point)
@@ -104,6 +108,7 @@ class FixedPickPanel(QWidget):
         layout.addRow(buttons)
         layout.addRow(self.message)
         self.view_z.setSuffix(" mm")
+        self.view_out.setSuffix(" mm")
         self.grab_z.setSuffix(" mm")
         self.grab_z.setToolTip("从最高点向下量。到抓取点与合爪使用同一个 Z。")
         self.current_point.currentTextChanged.connect(self.select_point)
@@ -114,7 +119,7 @@ class FixedPickPanel(QWidget):
         for field in (self.yaw, self.out, self.grab_z):
             field.valueChanged.connect(self.position_edited)
 
-        self.view.clicked.connect(lambda: self.command(SETUP_FIXED_VIEW, (0, 0, self.view_z.value())))
+        self.view.clicked.connect(self.go_to_view)
         self.wait_turn.clicked.connect(self.wait_for_turn)
         self.go.clicked.connect(self.go_to_point)
         self.capture.clicked.connect(self.capture_xy)
@@ -147,6 +152,7 @@ class FixedPickPanel(QWidget):
                 if key in POINTS and -180 <= yaw <= 180 and 0 <= out <= 158:
                     self.points[key] = (yaw, out)
             self.view_z.setValue(saved["view_z"])
+            self.view_out.setValue(saved.get("view_out", self.view_out.value()))
             self.grab_z.setValue(saved["grab_z"])
             if saved.get("observation_size") == list(self.frame_size):
                 self.observation_roi = self.valid_roi(saved.get("observation_roi"))
@@ -182,6 +188,7 @@ class FixedPickPanel(QWidget):
             pending = self.point_file.with_suffix(".tmp")
             pending.write_text(json.dumps({
                 "points": points, "view_z": self.view_z.value(), "grab_z": self.grab_z.value(),
+                "view_out": self.view_out.value(),
                 "observation_roi": roi, "observation_size": self.frame_size,
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             pending.replace(self.point_file)
@@ -244,6 +251,13 @@ class FixedPickPanel(QWidget):
     def target_pose(self):
         return self.yaw.value(), self.out.value(), self.grab_z.value()
 
+    def go_to_view(self):
+        out = self.view_out.value()
+        if out == DEFAULT_VIEW_OUT_MM:
+            self.command(SETUP_FIXED_VIEW, (0, 0, self.view_z.value()))
+        else:
+            self.command(SETUP_FIXED_VIEW_CUSTOM, (0, out, self.view_z.value()))
+
     def go_to_point(self):
         self.command(SETUP_FIXED_POINT, self.target_pose())
 
@@ -302,7 +316,7 @@ class FixedPickPanel(QWidget):
                 self.motion = None
                 if setup[1] == SETUP_DONE:
                     self.after = snapshot[0]
-                    self.at_view = action == SETUP_FIXED_VIEW
+                    self.at_view = action in (SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM)
                     self.at_point = action in (SETUP_FIXED_POINT, SETUP_FIXED_STORE)
                     if action == SETUP_FIXED_STORE:
                         self.current_point.setCurrentText(name)
@@ -313,6 +327,7 @@ class FixedPickPanel(QWidget):
                         self.show_target()
                     self.message.setText({
                         SETUP_FIXED_VIEW: "观察位就绪",
+                        SETUP_FIXED_VIEW_CUSTOM: "观察位就绪",
                         SETUP_FIXED_POINT: "已到抓取点 · 等物料停稳",
                         SETUP_FIXED_GRAB: "已合爪并抬升 · 可点入仓",
                         SETUP_FIXED_STORE: "已放料、换仓并到下一抓取点",
@@ -372,7 +387,7 @@ class FixedPickPanel(QWidget):
         saved = self.points.get(self.current_point.currentText()) == self.target_pose()[:2]
         next_saved = self.next_point.currentText() in self.points
         task_ready = self.task_index < len(self.selected_colors())
-        for widget in (self.view_z, self.grab_z, self.current_point, self.yaw, self.out):
+        for widget in (self.view_z, self.view_out, self.grab_z, self.current_point, self.yaw, self.out):
             widget.setEnabled(idle and not self.loaded)
         self.save.setEnabled(idle)
         self.next_point.setEnabled(idle)
