@@ -23,7 +23,7 @@ from Vison.vision.light_controls import LightControls
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.material_hsv import (
     DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, HsvRange, draw_material_shape,
-    MaterialConfirmation, PICK_PROFILE_LABELS, estimate_range, pick_profile_path, sample_patch,
+    MaterialConfirmation, estimate_range, sample_patch,
 )
 from Vison.vision.serial_link import SerialLink, VisionSession
 
@@ -110,21 +110,22 @@ class Preview(QWidget):
 
 
 class Calibrator(QMainWindow):
-    def __init__(self, profile, path, stream, correction, picture, max_age, *, stages=None, serial_port=None):
+    profile_saved = Signal(object, object)
+
+    def __init__(self, profile, path, stream, correction, picture, max_age, *,
+                 serial_port=None, shared_light=None):
         super().__init__()
         self.confirmation = MaterialConfirmation(max_age)
         self.setWindowTitle("物料 HSV 取色")
         self.resize(1190, 730)
         self.profile, self.path, self.stream, self.correction = profile, path, stream, correction
-        self.stages = stages
-        self.stage_key = "observation"
         session = VisionSession(poll_arm=False) if serial_port else None
         self.serial_link = SerialLink(serial_port, session) if session is not None else None
-        self.light = LightControls(session)
+        self.embedded = shared_light is not None
+        self.light = shared_light if self.embedded else LightControls(session)
         self.picture, self.max_age = picture, max_age
         self.samples = defaultdict(lambda: deque(maxlen=12))
         self.before_sampling = {}
-        self.stage_samples = {}
         self.detector = HsvMaterialDetector(profile)
         self.packet = None
         self.sequence = None
@@ -146,15 +147,10 @@ class Calibrator(QMainWindow):
 
         side = QVBoxLayout()
         layout.addLayout(side, 1)
-        if stages:
-            self.stage = QComboBox()
-            for key, label in PICK_PROFILE_LABELS.items():
-                self.stage.addItem(label, key)
-            self.stage.currentIndexChanged.connect(self.select_stage)
-            side.addWidget(self.stage)
-        side.addWidget(self.light)
-        if profile.light_percent is not None:
-            self.light.apply(profile.light_percent)
+        if not self.embedded:
+            side.addWidget(self.light)
+            if profile.light_percent is not None:
+                self.light.apply(profile.light_percent)
         self.color = QComboBox()
         for color_id, (_, name) in MATERIAL_COLORS.items():
             self.color.addItem(f"{color_id} · {name}", color_id)
@@ -162,7 +158,8 @@ class Calibrator(QMainWindow):
         self.freeze = QCheckBox("冻结画面")
         self.set_roi = QCheckBox("下一次拖框设为识别区")
         side.addWidget(self.freeze)
-        side.addWidget(self.set_roi)
+        if not self.embedded:
+            side.addWidget(self.set_roi)
         instruction = QLabel("选颜色，点物料内部。拖框取样时，把物料色块放在框中央。")
         instruction.setWordWrap(True)
         side.addWidget(instruction)
@@ -200,9 +197,11 @@ class Calibrator(QMainWindow):
             self.size_controls.append(control)
         side.addLayout(form)
 
-        for title, callback in (("撤销上次取样", self.undo_sample),
-                                ("清除当前颜色", self.clear_color), ("清除识别区", self.clear_roi),
-                                ("保存当前区阈值和亮度" if stages else "保存阈值", self.save)):
+        actions = [("撤销上次取样", self.undo_sample), ("清除当前颜色", self.clear_color)]
+        if not self.embedded:
+            actions.append(("清除识别区", self.clear_roi))
+        actions.append(("保存阈值", self.save))
+        for title, callback in actions:
             button = QPushButton(title)
             button.clicked.connect(callback)
             side.addWidget(button)
@@ -222,30 +221,16 @@ class Calibrator(QMainWindow):
             self.serial_link.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(33)
+        if not self.embedded:
+            self.timer.start(33)
 
-    def select_stage(self, *_):
-        if self.light.session is not None:
-            self.profile.light_percent = self.light.percent
-        self.stage_samples[self.stage_key] = self.samples, self.before_sampling
-        self.stage_key = self.stage.currentData()
-        self.profile, self.path = self.stages[self.stage_key]
-        self.detector = HsvMaterialDetector(self.profile)
-        self.samples, self.before_sampling = self.stage_samples.get(
-            self.stage_key, (defaultdict(lambda: deque(maxlen=12)), {}),
-        )
+    def clear_frame(self):
+        self.preview.drag = self.preview.cursor = None
+        self.packet = self.picture = self.sequence = None
         self.confirmation.reset()
-        self.set_roi.setChecked(False)
-        self.preview.region = None
-        for widget, value in zip(self.size_controls, (
-            self.profile.min_area, self.profile.max_area, self.profile.min_minor_axis, self.profile.max_major_axis,
-        )):
-            widget.blockSignals(True)
-            widget.setValue(value)
-            widget.blockSignals(False)
-        self.light.apply(self.profile.light_percent if self.profile.light_percent is not None else 50)
-        self.freeze.setChecked(False)
-        self.select_color()
+        self.preview.show_image(None)
+        self.mask.clear()
+        self.detections.clear()
 
     def select_color(self, *_):
         color_id = self.color.currentData()
@@ -377,20 +362,22 @@ class Calibrator(QMainWindow):
             low, high, short, long = (widget.value() for widget in self.size_controls)
             if low > high or short > long:
                 raise ValueError("最小面积或直径不能大于对应上限")
-            if self.light.session is not None:
+            if not self.embedded and self.light.session is not None:
                 self.profile.light_percent = self.light.percent
             self.profile.save(self.path)
         except (OSError, ValueError) as exc:
             self.message.setText(f"保存失败：{exc}")
         else:
             self.message.setText(f"已保存到 {self.path}")
+            self.profile_saved.emit(replace(self.profile, colors=dict(self.profile.colors)), self.path)
 
     def refresh(self):
-        self.light.refresh(monotonic())
+        if not self.embedded:
+            self.light.refresh(monotonic())
         # 拖框时保留按下鼠标前显示的帧，采样位置与画面对应。
         if self.preview.drag is not None:
             return
-        if self.stream is None:
+        if self.stream is None and not (self.embedded and self.freeze.isChecked() and self.packet is not None):
             packet, error = self.picture, ""
         elif self.freeze.isChecked() and self.packet is not None:
             packet, error = None, ""
@@ -471,7 +458,7 @@ def main():
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="HSV 阈值 JSON")
     parser.add_argument("--serial-port", help="机械臂 STM32 串口，用于控制补光灯")
-    parser.add_argument("--fixed-pick", action="store_true", help="标定固定抓取的观察区和等待区，使用原图")
+    parser.add_argument("--fixed-pick", action="store_true", help="标定固定抓取共用的阈值，使用原图")
     parser.add_argument("--raw", action="store_true", help="使用相机原图")
     parser.add_argument("--image", type=Path, help="从本地图像标定，默认按原图处理")
     parser.add_argument("--corrected-image", action="store_true", help="指定 --image 已做过畸变矫正")
@@ -500,22 +487,12 @@ def main():
             if not args.raw:
                 path = args.config.parent / cfg["correction"]["work"]
                 correction = ImageCorrection(path, width, height, device)
-        stages = None
         profile_path = args.profile
         default_source = Path(__file__).with_name("material_hsv_default.json")
         source = default_source if args.fixed_pick and profile_path == DEFAULT_PROFILE and not profile_path.exists() else profile_path
         profile = HsvProfile.load(source) if source.exists() else HsvProfile(width, height, space, {})
         if args.fixed_pick:
-            stages = {}
-            for key in PICK_PROFILE_LABELS:
-                path = pick_profile_path(args.profile, key)
-                picked = HsvProfile.load(path) if path.exists() else replace(
-                    profile, width=width, height=height, coordinate_space=space, colors=dict(profile.colors), roi=None,
-                )
-                if (picked.width, picked.height, picked.coordinate_space) != (width, height, space):
-                    raise ValueError(f"{path} 的尺寸或坐标空间不匹配")
-                stages[key] = picked, path
-            profile, profile_path = stages["observation"]
+            profile = replace(profile, coordinate_space=space)
         if (profile.width, profile.height, profile.coordinate_space) != (width, height, space):
             raise ValueError("阈值配置的分辨率或原图／矫正图类型不匹配，请指定对应的 --profile")
     except (OSError, KeyError, TypeError, ValueError, cv2.error) as exc:
@@ -529,7 +506,7 @@ def main():
         os.environ.pop("QT_QPA_FONTDIR")
     app = QApplication([])
     window = Calibrator(profile, profile_path, stream, correction, picture, capture["max_frame_age_s"],
-                        stages=stages, serial_port=args.serial_port)
+                        serial_port=args.serial_port)
     window.show()
     return app.exec()
 

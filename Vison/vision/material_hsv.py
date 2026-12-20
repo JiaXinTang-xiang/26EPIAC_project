@@ -13,14 +13,6 @@ from Vison.vision.material_colors import MATERIAL_COLORS
 
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[2] / "runs" / "material_hsv.json"
-PICK_PROFILE_LABELS = {"observation": "观察区", "waiting": "等待区"}
-
-
-def pick_profile_path(base, stage):
-    base = Path(base)
-    return base.with_name(f"{base.stem}_{stage}{base.suffix}")
-
-
 OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 

@@ -26,7 +26,7 @@ static int16_t still_du, still_dv;
 static uint8_t z_grab, still_started;
 static enum { BENCH_PREP_STOW, BENCH_PREP_TURN, BENCH_PREP_AXES } prepare_step;
 static enum { SETUP_IDLE, SETUP_STOW, SETUP_TURN, SETUP_MOVE, SETUP_LOWER, SETUP_WAIT, SETUP_RAISE,
-              SETUP_GRAB_RETRACT, SETUP_STORE_TRAY, SETUP_STORE_NEXT } setup_step;
+              SETUP_POINT_EXTEND, SETUP_POINT_LOWER, SETUP_GRAB_RETRACT, SETUP_STORE_TRAY, SETUP_STORE_NEXT } setup_step;
 static uint8_t setup_action, setup_result = SETUP_DONE;
 static float setup_yaw, setup_out, setup_down;
 static float next_yaw, next_out, next_down;
@@ -431,9 +431,41 @@ static void Bench_PollSetup(uint32_t now)
     case SETUP_MOVE:
         if (fabsf(remainderf(setup_yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
             result = HAL_ERROR;
+        else if (setup_action == SETUP_FIXED_POINT)
+        {
+            /* 水平坐标变化时在高位先做伸缩，XY 到位后才下降。 */
+            if (!Bench_AtSetupXY(setup_yaw, setup_out) && status.down_mm > 0.2f)
+            {
+                result = Arm_LiftOnlyToMm(0.0f, ARM_BENCH_LIFT_RPM);
+                setup_step = SETUP_POINT_EXTEND;
+            }
+            else
+                setup_step = SETUP_POINT_EXTEND;
+            setup_tick = now;
+            break;
+        }
         else
             result = Arm_MoveBothToMm(above, setup_out, ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM);
         setup_step = table_action ? SETUP_LOWER : (storing ? SETUP_WAIT : SETUP_RAISE);
+        break;
+    case SETUP_POINT_EXTEND:
+        if (!Bench_AtSetupXY(setup_yaw, setup_out))
+        {
+            if (status.down_mm > 0.2f)
+                result = HAL_ERROR;
+            else
+                result = Arm_ExtendToMm(setup_out, ARM_BENCH_EXTEND_RPM);
+        }
+        setup_step = SETUP_POINT_LOWER;
+        setup_tick = now;
+        break;
+    case SETUP_POINT_LOWER:
+        if (!Bench_AtSetupXY(setup_yaw, setup_out))
+            result = HAL_ERROR;
+        else if (fabsf(status.down_mm - setup_down) > 0.2f)
+            result = Arm_LiftOnlyToMm(setup_down, ARM_BENCH_LIFT_RPM);
+        setup_step = SETUP_RAISE;
+        setup_tick = now;
         break;
     case SETUP_LOWER:
         if (grabbing)
