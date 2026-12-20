@@ -7,6 +7,7 @@
     "width": 640,
     "height": 480,
     "fps": 30,
+    "work_exposure_ms": 10,
     "max_frame_age_s": 0.5
   },
   "correction": {

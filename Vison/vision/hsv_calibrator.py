@@ -443,7 +443,7 @@ def main():
             picture = CameraFrame(image, 0, monotonic(), space)
         else:
             device = cfg["cameras"]["work"]
-            stream = CameraStream(device, width, height, capture["fps"])
+            stream = CameraStream(device, width, height, capture["fps"], exposure_ms=capture.get("work_exposure_ms"))
             if not args.raw:
                 path = args.config.parent / cfg["correction"]["work"]
                 correction = ImageCorrection(path, width, height, device)

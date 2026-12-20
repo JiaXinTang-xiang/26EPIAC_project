@@ -125,7 +125,10 @@ class VisionWorker(QThread):
                 space = "raw_image_px" if raw else "undistorted_image_px"
                 try:
                     if camera is None:
-                        camera = CameraStream(self.config["cameras"][name], *size, capture["fps"])
+                        camera = CameraStream(
+                            self.config["cameras"][name], *size, capture["fps"],
+                            exposure_ms=capture.get("work_exposure_ms") if name == "work" else None,
+                        )
                         camera.start()
                     packet, error = camera.snapshot()
                     if packet is None or monotonic() - packet.timestamp > capture["max_frame_age_s"]:

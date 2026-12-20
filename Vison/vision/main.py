@@ -37,6 +37,9 @@ def load_config(path, *, material_hsv=False):
     for name in ("width", "height", "fps"):
         if type(capture[name]) is not int or capture[name] <= 0:
             raise ValueError(f"capture.{name} 必须为正整数")
+    exposure = capture.get("work_exposure_ms")
+    if exposure is not None and (type(exposure) not in (int, float) or not 0.1 <= exposure < float("inf")):
+        raise ValueError("capture.work_exposure_ms 必须为至少 0.1 的有限数值，或 null")
     if not 0 < capture["max_frame_age_s"] < float("inf"):
         raise ValueError("max_frame_age_s 必须为有限正数")
     for name in ("work", "qr"):
@@ -358,8 +361,10 @@ def run(args):
             if mode is not None:
                 camera_name = "qr" if mode == "qr" else "work"
                 if camera is None:
-                    camera = CameraStream(config["cameras"][camera_name],
-                                          capture["width"], capture["height"], capture["fps"])
+                    camera = CameraStream(
+                        config["cameras"][camera_name], capture["width"], capture["height"], capture["fps"],
+                        exposure_ms=capture.get("work_exposure_ms") if camera_name == "work" else None,
+                    )
                     camera.start()
                 packet, error = camera.snapshot()
                 if packet is None:
