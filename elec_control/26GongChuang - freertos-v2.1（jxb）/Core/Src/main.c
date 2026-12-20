@@ -31,6 +31,7 @@
 /* USER CODE BEGIN Includes */
 #include "bsp.h"
 #include "servo_control.h"
+#include "fill_light.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -120,6 +121,9 @@ int main(void)
   (void)Claw_Open();
   (void)Tray_MoveTo(0);
   HAL_Delay(TRAY_STARTUP_SETTLE_MS);
+  /* 物料盘启动等待结束后点亮补光灯，再开始电机通信。 */
+  if (FillLight_Init() == HAL_OK && ARM_FILL_LIGHT_AUTO_ON)
+      (void)FillLight_On();
   /* 驱动器就绪由回零任务按新反馈判断，不在这里固定等待。 */
   UART_Init(&huart1, My_UART_Callback, 512);
   CAN_Init(&hcan1, StepMotor_Callback);

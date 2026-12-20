@@ -707,6 +707,11 @@
               <FilePath>..\Application\servo_control.c</FilePath>
             </File>
             <File>
+              <FileName>fill_light.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Application\fill_light.c</FilePath>
+            </File>
+            <File>
               <FileName>app_tasks.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Application\app_tasks.c</FilePath>

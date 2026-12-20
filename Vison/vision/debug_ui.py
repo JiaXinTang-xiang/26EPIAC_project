@@ -321,9 +321,11 @@ class CameraView(QWidget):
 
 class DebugWindow(QMainWindow):
     def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None, hsv_path=None,
-                 fixed_hsv=None, fixed_hsv_path=None):
+                 fixed_hsv=None, fixed_hsv_path=None, *, follow_only=False):
         super().__init__()
-        self.setWindowTitle("26EPIAC · 视觉调试台")
+        self.follow_only = follow_only
+        title = "机械臂跟随调试" if follow_only else "视觉调试台"
+        self.setWindowTitle(f"26EPIAC · {title}")
         self.resize(1120, 720)
         self.config = config
         self.hsv = hsv
@@ -351,7 +353,7 @@ class DebugWindow(QMainWindow):
         layout.setSpacing(15)
 
         header = QHBoxLayout()
-        header.addWidget(self.label("视觉调试台", "title"))
+        header.addWidget(self.label(title, "title"))
         header.addStretch()
         self.raw = QCheckBox("显示原图")
         self.raw.setChecked(raw)
@@ -365,8 +367,12 @@ class DebugWindow(QMainWindow):
         self.tabs.setExpanding(False)
         for _, title, _, _ in PAGES:
             self.tabs.addTab(title)
-        self.tabs.setTabVisible(DYNAMIC_FOLLOW_TAB, False)
+        self.tabs.setTabVisible(DYNAMIC_FOLLOW_TAB, follow_only)
         layout.addWidget(self.tabs)
+        if follow_only:
+            # 直接进入现有物料识别和跟随页面，复用原串口协议及动作判断。
+            self.tabs.hide()
+            self.raw.hide()
 
         workspace = QHBoxLayout()
         workspace.setSpacing(16)
@@ -419,7 +425,7 @@ class DebugWindow(QMainWindow):
         layout.addLayout(workspace, 1)
 
         if serial_port:
-            self.tabs.setCurrentIndex(FIXED_PICK_TAB)
+            self.tabs.setCurrentIndex(DYNAMIC_FOLLOW_TAB if follow_only else FIXED_PICK_TAB)
         self.tabs.currentChanged.connect(self.start_observation)
         self.raw.toggled.connect(self.start_observation)
         self.toggle.clicked.connect(self.toggle_observation)
@@ -783,6 +789,8 @@ class DebugWindow(QMainWindow):
         self.bench_axes.setEnabled(not tracking and not moving_z and state != BENCH_PREPARING and
                                    now >= self.bench_command_until)
         self.bench_color.setEnabled(not reference_locked and state != BENCH_PREPARING)
+        if self.follow_only:
+            self.bench_z_panel.hide()
         z_ready = available and has_z and status.token != 0 and bool(status.flags & 1)
         manual_pick = manual_z and state in (BENCH_READY, BENCH_Z_HELD)
         tracked_pick = (tracking and self.bench_axes.currentIndex() == 0 and sample[0] == OK and
@@ -982,9 +990,12 @@ def main():
     add_material_options(parser)
     parser.add_argument("--serial-port", help="机械臂 STM32 的 Type-C 串口，例如 /dev/serial/by-id/…")
     parser.add_argument("--serial-debug", action="store_true", help="输出串口十六进制收发记录")
+    parser.add_argument("--follow-only", action="store_true", help="直接进入红块 XY 跟随专用调试界面")
     args = parser.parse_args()
     if args.serial_debug and not args.serial_port:
         parser.error("--serial-debug 需要 --serial-port")
+    if args.follow_only and (not args.serial_port or args.raw):
+        parser.error("--follow-only 需要 --serial-port，并使用畸变矫正图像")
     try:
         hsv_path = material_profile_path(args)
         config = load_config(args.config, material_hsv=hsv_path is not None)
@@ -1014,7 +1025,8 @@ def main():
     app.setStyleSheet(STYLES)
     window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port,
                          serial_debug=args.serial_debug, hsv=hsv, hsv_path=hsv_path,
-                         fixed_hsv=fixed_hsv, fixed_hsv_path=fixed_hsv_path)
+                         fixed_hsv=fixed_hsv, fixed_hsv_path=fixed_hsv_path,
+                         follow_only=args.follow_only)
     window.show()
     return app.exec()
 

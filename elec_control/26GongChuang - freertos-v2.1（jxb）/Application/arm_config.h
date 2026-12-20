@@ -211,4 +211,15 @@
 #define ARM_BENCH_PICK_WAIT_MS 5000U
 
 
+/* 补光灯统一参数：Servo2（PD13）连接WS2812灯板DIN。
+ * RGB和亮度采用0~255的整数，实际发送值为RGB分量乘亮度后除以255。
+ * 默认沿用原F103工程的暖白补光，修改参数后重新编译烧录。
+ */
+#define ARM_FILL_LIGHT_LED_COUNT 45U    /* 灯珠数量，按实物填写；数量变化会影响DMA缓冲区大小。 */
+#define ARM_FILL_LIGHT_RED 255U         /* 红色分量，0~255。 */
+#define ARM_FILL_LIGHT_GREEN 175U       /* 绿色分量，0~255。 */
+#define ARM_FILL_LIGHT_BLUE 50U         /* 蓝色分量，0~255；与红绿分量组合形成暖白色。 */
+#define ARM_FILL_LIGHT_BRIGHTNESS 128U  /* 全局亮度，0为熄灯，128约50%，255为满亮度。 */
+#define ARM_FILL_LIGHT_AUTO_ON 1U       /* 1为上电发送默认颜色；0为仅初始化，任务可调用开灯函数。 */
+
 #endif /* ARM_CONFIG_H */
