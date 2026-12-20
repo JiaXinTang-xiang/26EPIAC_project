@@ -18,6 +18,7 @@ from Vison.vision.material_hsv import (
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.serial_debug import HexTrace
+from Vison.vision.uart_protocol import choose_track_target
 
 
 MODES = {"1": "qr", "2": "material", "3": "ring"}
@@ -121,7 +122,7 @@ def expire_result(result, now, max_age_s):
     return result
 
 
-def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None):
+def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None, *, target_color=None):
     """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
     started = time.monotonic()
     result = empty_result(mode, "not_found", coordinate_space=packet.coordinate_space)
@@ -132,23 +133,38 @@ def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None):
         # 格式合法但未达到多帧确认，也不能当作已确认任务使用。
         result["valid"] = qr_result["confirmed"]
     elif hsv is not None and mode in ("material", "track"):
-        detections, _, conflicts = hsv.detect(packet.image, packet.coordinate_space, packet.valid_mask)
+        detections, _, conflicts = hsv.detect(packet.image, packet.coordinate_space, packet.valid_mask,
+                                              target_color=target_color)
+        ambiguous = bool(conflicts)
+        if target_color is not None:
+            target = choose_track_target(detections, lambda item: item.shape_score)
+            ambiguous |= target is None and bool(detections)
+            detections = [] if target is None else [target]
         if material_confirmation is not None:
             detections = material_confirmation.update(detections, packet.sequence, packet.timestamp)
         result.update(
             detections=[item.to_dict() for item in detections],
-            status="detected_coarse" if detections else "ambiguous" if conflicts else "not_found",
+            status="detected_coarse" if detections else "ambiguous" if ambiguous else "not_found",
             valid=bool(detections), point_method="hsv_ellipse_center",
             detail=f"排除 {conflicts} 个颜色冲突候选" if conflicts else "",
         )
     else:
         detections = yolo.detect(packet.image, "material" if mode == "track" else mode)
+        if target_color is not None and mode in ("material", "track"):
+            detections = [item for item in detections if item.competition_id == target_color]
         if packet.valid_mask is not None:
             # 保守丢弃触及重映射无效边缘的框，不把黑边作为物料/靶定位。
             detections = [item for item in detections if valid_detection(item, packet.valid_mask)]
+        ambiguous = False
+        if target_color is not None and mode in ("material", "track"):
+            target = choose_track_target(detections, lambda item: item.confidence)
+            ambiguous = target is None and bool(detections)
+            detections = [] if target is None else [target]
+            if material_confirmation is not None:
+                detections = material_confirmation.update(detections, packet.sequence, packet.timestamp)
         result.update(
             detections=[item.to_dict() for item in detections],
-            status="detected_coarse" if detections else "not_found",
+            status="detected_coarse" if detections else "ambiguous" if ambiguous else "not_found",
             valid=bool(detections), point_method="bbox_center_coarse",
         )
     result["processing_ms"] = round((time.monotonic() - started) * 1000, 1)

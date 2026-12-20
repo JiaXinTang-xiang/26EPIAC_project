@@ -19,7 +19,8 @@ static float yaw_turn_offset_deg;
 static uint32_t last_receive, last_frame_id, settled_ms;
 static uint8_t selected_axes, seen_frame, was_settled;
 static uint8_t yaw_chasing, out_chasing;
-static float z_target_mm;
+static float z_target_mm, z_return_mm, trial_origin_mm;
+static uint8_t Bench_UpdateTargets(float yaw_delta, float out_delta);
 static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
 static int16_t still_du, still_dv;
 static uint8_t z_grab, still_started;
@@ -84,14 +85,15 @@ static void Bench_ResetPid(void)
 static uint8_t Bench_MovingZ(void)
 {
     return status.state == ARM_BENCH_DESCENDING || status.state == ARM_BENCH_AT_DEPTH ||
-           status.state == ARM_BENCH_RAISING || status.state == ARM_BENCH_RELEASING;
+           status.state == ARM_BENCH_RAISING || status.state == ARM_BENCH_RELEASING ||
+           status.state == ARM_BENCH_Z_RESET_WAIT;
 }
 
 uint8_t ArmBench_Active(void)
 {
     return setup_result == SETUP_BUSY ||
            (status.state >= ARM_BENCH_ARMED && status.state <= ARM_BENCH_ALIGNED) ||
-           Bench_MovingZ() || status.state == ARM_BENCH_PICK_DONE;
+           Bench_MovingZ() || status.state == ARM_BENCH_PICK_DONE || status.z_held;
 }
 
 uint8_t ArmBench_Tracking(void)
@@ -106,6 +108,7 @@ uint8_t ArmBench_Arm(void)
     status.state = ARM_BENCH_ARMED;
     status.reason = ARM_BENCH_NO_REASON;
     status.z_error = status.pick_pending = 0U;
+    status.z_held = 0U;
     status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
     return 1U;
 }
@@ -195,7 +198,8 @@ static void Bench_PollPrepare(void)
 uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
 {
     Bench_ReadPose();
-    if (axes > ARM_BENCH_YAW_ONLY || status.state != ARM_BENCH_READY ||
+    if (axes > ARM_BENCH_YAW_ONLY ||
+        (status.state != ARM_BENCH_READY && status.state != ARM_BENCH_Z_HELD) ||
         !Bench_Settled() || !status.pose_valid) return 0U;
     selected_axes = axes;
     /* 按跟随开始时的驱动器圈数限制云台目标，避免越过角度边界时换圈。 */
@@ -213,12 +217,14 @@ uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
 
 static uint8_t Bench_StartDescent(float down_mm, uint8_t grab, uint32_t now)
 {
-    if (fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 1.0f) return ARM_BENCH_NOT_READY;
-    if (down_mm <= status.down_mm) return ARM_BENCH_Z_RANGE;
+    if (down_mm < status.down_mm - 0.1f) return ARM_BENCH_Z_RANGE;
     if (!Arm_PositionValid(status.out_mm, down_mm)) return ARM_BENCH_Z_CLEARANCE;
     if (Claw_GetState() != CLAW_STATE_OPEN) return ARM_BENCH_CLAW_CLOSED;
-    if (Arm_LiftOnlyToMm(down_mm, ARM_BENCH_LIFT_RPM) != HAL_OK)
+    if (fabsf(down_mm - status.down_mm) > 0.1f &&
+        Arm_LiftOnlyToMm(down_mm, ARM_BENCH_LIFT_RPM) != HAL_OK)
         return ARM_BENCH_NOT_READY;
+    z_return_mm = status.down_mm;
+    if (!grab) trial_origin_mm = status.down_mm;
     z_target_mm = down_mm;
     z_grab = grab;
     z_step_ms = host_ms = now;
@@ -231,16 +237,19 @@ static uint8_t Bench_StartDescent(float down_mm, uint8_t grab, uint32_t now)
 uint8_t ArmBench_RequestZ(float down_mm, uint8_t grab, uint32_t now)
 {
     Bench_ReadPose();
-    if (!status.pose_valid || status.pick_pending ||
-        (grab ? !ArmBench_Tracking() || selected_axes != ARM_BENCH_XY
-              : status.state != ARM_BENCH_READY || !Bench_Settled()))
+    /* 观察位可直接试降或抓取，跟随中的抓取仍等待双轴对准。 */
+    const uint8_t manual = (status.state == ARM_BENCH_READY ||
+                            (grab && status.state == ARM_BENCH_Z_HELD)) && Bench_Settled();
+    const uint8_t follow_pick = grab && ArmBench_Tracking() && selected_axes == ARM_BENCH_XY;
+    if (!status.pose_valid || status.pick_pending || (!manual && !follow_pick))
         return ARM_BENCH_NOT_READY;
     int32_t counts;
-    if (!(down_mm > ARM_BENCH_DOWN_MM) || Arm_MmToCounts(1U, down_mm, &counts) != HAL_OK)
+    if (down_mm < status.down_mm + (grab ? -0.1f : 0.1f) ||
+        Arm_MmToCounts(1U, down_mm, &counts) != HAL_OK)
         return ARM_BENCH_Z_RANGE;
     if (Claw_GetState() != CLAW_STATE_OPEN) return ARM_BENCH_CLAW_CLOSED;
     status.z_error = 0U;
-    if (!grab) return Bench_StartDescent(down_mm, 0U, now);
+    if (manual) return Bench_StartDescent(down_mm, grab, now);
 
     if (now - last_receive + (uint32_t)status.vision.age_ms > ARM_BENCH_SAMPLE_MAX_AGE_MS ||
         status.vision.status != VISION_OK)
@@ -253,12 +262,26 @@ uint8_t ArmBench_RequestZ(float down_mm, uint8_t grab, uint32_t now)
     return ARM_BENCH_NO_REASON;
 }
 
+uint8_t ArmBench_ResetZ(uint32_t now)
+{
+    Bench_ReadPose();
+    if (!status.z_held || !status.pose_valid || Bench_MovingZ())
+        return ARM_BENCH_NOT_READY;
+    if (ArmBench_Tracking() && !Bench_UpdateTargets(0.0f, 0.0f))
+        return ARM_BENCH_MOTION_FAULT;
+    z_return_mm = trial_origin_mm;
+    z_grab = Claw_GetState() == CLAW_STATE_CLOSED;
+    z_step_ms = host_ms = now;
+    status.state = ARM_BENCH_Z_RESET_WAIT;
+    status.pick_pending = status.z_error = status.reason = 0U;
+    return ARM_BENCH_NO_REASON;
+}
+
 uint8_t ArmBench_Release(uint32_t now)
 {
     Bench_ReadPose();
-    if ((status.state != ARM_BENCH_PICK_DONE && status.state != ARM_BENCH_READY) ||
-        !Bench_Settled() || !status.pose_valid ||
-        fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 1.0f)
+    if ((status.state != ARM_BENCH_PICK_DONE && status.state != ARM_BENCH_READY &&
+         status.state != ARM_BENCH_Z_HELD) || !Bench_Settled() || !status.pose_valid)
         return ARM_BENCH_NOT_READY;
     if (Claw_Open() != HAL_OK) return ARM_BENCH_MOTION_FAULT;
     z_step_ms = host_ms = now;
@@ -278,7 +301,7 @@ void ArmBench_Heartbeat(uint32_t now)
 /* 固定点位台架使用原运动接口。每次转云台前收起两轴，抓放的最后一程只动 Z。 */
 uint8_t ArmBench_SetupReady(void)
 {
-    return setup_result != SETUP_BUSY && !ArmBench_Tracking() && !Bench_MovingZ() &&
+    return setup_result != SETUP_BUSY && !status.z_held && !ArmBench_Tracking() && !Bench_MovingZ() &&
            status.state != ARM_BENCH_PREPARING && status.pose_valid && Bench_Settled();
 }
 
@@ -307,7 +330,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, ui
         out = down = 0.0f;
     }
     else if (action == SETUP_ABOVE)
-        down = ARM_BENCH_DOWN_MM;
+        down = ARM_PICK_PLACE_OBSERVE_DOWN_MM;
     if (action == SETUP_CLAW)
     {
         if (Claw_Toggle() != HAL_OK) return SETUP_FAULT;
@@ -316,8 +339,8 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, ui
     else
     {
         if (fabsf(yaw) > GIMBAL_MAX_TARGET_DEG || !Arm_PositionValid(out, down) ||
-            (action >= SETUP_TRY && (down <= ARM_BENCH_DOWN_MM ||
-                                    !Arm_PositionValid(out, ARM_BENCH_DOWN_MM))) ||
+            (action >= SETUP_TRY && (down <= ARM_PICK_PLACE_OBSERVE_DOWN_MM ||
+                                    !Arm_PositionValid(out, ARM_PICK_PLACE_OBSERVE_DOWN_MM))) ||
             (action == SETUP_PLACE && Claw_GetState() != CLAW_STATE_CLOSED) ||
             (action == SETUP_PICK && Claw_GetState() != CLAW_STATE_OPEN))
             return SETUP_REJECTED;
@@ -346,7 +369,7 @@ static void Bench_PollSetup(uint32_t now)
         return;
     }
     if (!Bench_Settled()) return;
-    float above = setup_action >= SETUP_TRY ? ARM_BENCH_DOWN_MM : setup_down;
+    float above = setup_action >= SETUP_TRY ? ARM_PICK_PLACE_OBSERVE_DOWN_MM : setup_down;
     HAL_StatusTypeDef result = HAL_OK;
     switch (setup_step)
     {
@@ -427,7 +450,7 @@ void ArmBench_Stop(uint8_t reason)
                    g_gimbal_motion.error != GIMBAL_MOTION_OK || Bench_MovingZ()
         ? ARM_BENCH_FAULT : ARM_BENCH_STOPPED;
     status.reason = reason;
-    status.pick_pending = status.z_error = 0U;
+    status.pick_pending = status.z_error = status.z_held = 0U;
     status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
     Bench_ResetPid();
 }
@@ -439,8 +462,8 @@ static void Bench_PollZ(uint32_t now)
         ArmBench_Stop(ARM_BENCH_TIMEOUT);
         return;
     }
-    if (!status.pose_valid || g_gimbal_motion.phase != GIMBAL_MOTION_KEEP_POSITION ||
-        g_gimbal_motion_request != 0U || now - z_step_ms > ARM_BENCH_Z_TIMEOUT_MS)
+    if (!status.pose_valid || now - z_step_ms > ARM_BENCH_Z_TIMEOUT_MS ||
+        (status.state != ARM_BENCH_Z_RESET_WAIT && !Bench_YawReady()))
     {
         ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
         return;
@@ -456,12 +479,22 @@ static void Bench_PollZ(uint32_t now)
             ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
             return;
         }
+        if (!z_grab)
+        {
+            status.z_held = 1U;
+            status.state = ARM_BENCH_Z_HELD;
+            break;
+        }
         status.state = ARM_BENCH_AT_DEPTH;
         z_step_ms = now;
         break;
     case ARM_BENCH_AT_DEPTH:
-        if (now - z_step_ms < ARM_PICK_PLACE_CLAW_WAIT_MS) return;
-        if (Arm_LiftOnlyToMm(ARM_BENCH_DOWN_MM, ARM_BENCH_LIFT_RPM) != HAL_OK)
+    case ARM_BENCH_Z_RESET_WAIT:
+        if (status.state == ARM_BENCH_AT_DEPTH && now - z_step_ms < ARM_PICK_PLACE_CLAW_WAIT_MS)
+            return;
+        if (status.state == ARM_BENCH_Z_RESET_WAIT) status.z_held = 0U;
+        if (fabsf(status.down_mm - z_return_mm) > 0.1f &&
+            Arm_LiftOnlyToMm(z_return_mm, ARM_BENCH_LIFT_RPM) != HAL_OK)
         {
             ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
             return;
@@ -470,18 +503,19 @@ static void Bench_PollZ(uint32_t now)
         z_step_ms = now;
         break;
     case ARM_BENCH_RAISING:
-        if (fabsf(status.down_mm - ARM_BENCH_DOWN_MM) > 0.1f)
+        if (fabsf(status.down_mm - z_return_mm) > 0.1f)
         {
             ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
             return;
         }
-        status.state = z_grab ? ARM_BENCH_PICK_DONE : ARM_BENCH_READY;
+        status.state = z_grab ? ARM_BENCH_PICK_DONE :
+                       status.z_held ? ARM_BENCH_Z_HELD : ARM_BENCH_READY;
         status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
         Bench_ResetPid();
         break;
     case ARM_BENCH_RELEASING:
         if (now - z_step_ms >= ARM_PICK_PLACE_CLAW_WAIT_MS)
-            status.state = ARM_BENCH_READY;
+            status.state = status.z_held ? ARM_BENCH_Z_HELD : ARM_BENCH_READY;
         break;
     default:
         break;
@@ -497,13 +531,13 @@ static void Bench_ExpirePick(uint32_t now)
     }
 }
 
-/* PID输出位置修正，目标只截在机构的总行程内。 */
+/* PID输出位置修正。低位跟随沿用原有行程和防撞条件。 */
 static uint8_t Bench_UpdateTargets(float yaw_delta, float out_delta)
 {
     if (!status.pose_valid) return 1U;
     const float out_target = Bench_Clamp(status.out_mm + out_delta, 0.0f, ARM_EXTEND_MAX_OUT_MM);
     const uint8_t extend = out_delta != 0.0f && out_target != status.out_mm;
-    if (extend || out_chasing)
+    if ((extend || out_chasing) && Arm_PositionValid(out_target, status.down_mm))
     {
         const HAL_StatusTypeDef sent = Arm_TrackExtendToMm(out_target);
         if (sent == HAL_ERROR) return 0U;

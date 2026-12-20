@@ -350,8 +350,8 @@ class HsvMaterialDetector:
     def __init__(self, profile):
         self.profile = profile
 
-    def detect(self, frame, coordinate_space, valid_mask=None, preview_color=None):
-        """在工作区提取同色轮廓，编码颜色冲突时过滤对应候选。"""
+    def detect(self, frame, coordinate_space, valid_mask=None, preview_color=None, *, target_color=None):
+        """指定目标色时只提取该色轮廓，仍用其他色掩膜排除阈值冲突。"""
         profile = self.profile
         profile.check_image(frame, coordinate_space)
         x0, y0, x1, y1 = profile.roi or (0, 0, profile.width, profile.height)
@@ -368,6 +368,8 @@ class HsvMaterialDetector:
         blobs = []
         conflicts = 0
         for color_id, mask in masks.items():
+            if target_color is not None and color_id != target_color:
+                continue
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
             for contour in contours:
                 area = cv2.contourArea(contour)

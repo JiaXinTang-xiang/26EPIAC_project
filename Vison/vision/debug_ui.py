@@ -18,6 +18,7 @@ import cv2
 
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.material_hsv import MaterialConfirmation
 from Vison.vision.main import (
     add_material_options, annotate_frame, empty_result, expire_result, load_config,
@@ -32,7 +33,9 @@ from Vison.vision.uart_protocol import (
     BENCH_ALIGNED, BENCH_ARMED, BENCH_AT_DEPTH, BENCH_CLAW_OPEN, BENCH_DESCENDING,
     BENCH_FOLLOW, BENCH_HAS_Z, BENCH_PICK_DONE, BENCH_PICK_PENDING, BENCH_PREPARING,
     BENCH_OFF, BENCH_QT_DIRECT, BENCH_RAISING, BENCH_READY, BENCH_RELEASING, BENCH_STOPPED,
-    DEBUG_PICK, DEBUG_PREPARE, DEBUG_RELEASE, DEBUG_START, DEBUG_STOP, DEBUG_TRY_Z, OK, TRACK_MAX_AGE_S, track_sample,
+    BENCH_MANUAL_Z_FLAG, BENCH_Z_HELD, BENCH_Z_HELD_FLAG, BENCH_Z_RESET_WAIT,
+    DEBUG_PICK, DEBUG_PREPARE, DEBUG_RELEASE, DEBUG_RESET_Z, DEBUG_START, DEBUG_STOP, DEBUG_TRY_Z,
+    OK, TRACK_MAX_AGE_S, track_sample,
 )
 
 
@@ -52,11 +55,12 @@ TASK_FIELDS = (
     ("first_colors", "第一批 · 颜色"), ("first_positions", "第一批 · 放置位"),
     ("second_colors", "第二批 · 颜色"), ("second_positions", "第二批 · 加工位"),
 )
-COLORS = {1: "红", 2: "黄", 3: "蓝", 4: "绿", 5: "黑", 6: "浅蓝"}
+COLORS = {number: name for number, (_, name) in MATERIAL_COLORS.items()}
 BENCH_STATES = ("等待 KEY2", "已授权", "前往观察位", "观察位就绪",
                 "跟随中", "所选轴已对准", "已停止 · 可重新按 KEY2", "机械臂故障",
-                "Z 下降中", "Z 到达目标", "Z 抬回观察位", "抓取动作完成 · 夹爪保持", "夹爪张开中")
-BENCH_REASONS = ("", "机械臂未就绪", "等红块重新入镜", "已到跟随边界",
+                "Z 下降中", "Z 到达目标", "Z 回升中", "抓取动作完成 · 夹爪保持", "夹爪张开中",
+                "试降到位 · 保持高度", "等待 XY 停稳后复位 Z")
+BENCH_REASONS = ("", "机械臂未就绪", "等目标物料重新入镜", "已到跟随边界",
                  "运动或位置反馈异常", "跟随数据或串口心跳超时",
                  "下降量超出允许范围", "当前伸出量不足以安全下降", "请先张开夹爪",
                  "等待对准或停稳超时，请重新请求抓取")
@@ -70,13 +74,13 @@ class VisionWorker(QThread):
         self.config = config
         self.hsv = hsv
         self.lock = Lock()
-        self.request = (0, None, False, monotonic())
+        self.request = (0, None, False, monotonic(), None)
         self.latest = None
 
-    def select(self, mode, raw):
+    def select(self, mode, raw, target_color=None):
         with self.lock:
             generation = self.request[0] + 1
-            self.request = (generation, mode, raw, monotonic())
+            self.request = (generation, mode, raw, monotonic(), target_color)
             self.latest = None
             return generation
 
@@ -97,20 +101,21 @@ class VisionWorker(QThread):
         camera = correction = None
         yolo = qr = None
         active = -1
+        active_view = (None, False)
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
-                    generation, mode, raw, started = self.request
+                    generation, mode, raw, started, target_color = self.request
                 if generation != active:
                     material_confirmation.reset()
                     ring_confirmation.reset()
-                    if camera is not None and not camera.close():
-                        self.publish(generation, None, empty_result(mode, "camera_error", "等待上一台相机释放"))
-                        continue
-                    camera = None
+                    if (mode, raw) != active_view:
+                        if camera is not None and not camera.close():
+                            self.publish(generation, None, empty_result(mode, "camera_error", "等待上一台相机释放"))
+                            continue
+                        camera = correction = yolo = qr = None
+                        active_view = mode, raw
                     active = generation
-                    correction = None
-                    yolo = qr = None
                     sequence, processed_at = None, None
                     failed = False
                 if mode is None or failed:
@@ -143,7 +148,8 @@ class VisionWorker(QThread):
                             qr = QrDetector(self.config["qr"])
                         if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
-                        result = process_frame(packet, mode, yolo, qr, self.hsv, material_confirmation)
+                        result = process_frame(packet, mode, yolo, qr, self.hsv, material_confirmation,
+                                               target_color=target_color)
                         if mode == "ring" and not raw:
                             result["ring_centers"] = ring_confirmation.update(packet, result["detections"])
                         now = monotonic()
@@ -256,7 +262,8 @@ class DebugWindow(QMainWindow):
         self.observing, self.closing = True, False
         self.last_render = None
         self.worker = VisionWorker(config, self, hsv)
-        self.serial_session = (VisionSession(max_age_s=config["capture"]["max_frame_age_s"], poll_arm=True)
+        self.serial_session = (VisionSession(max_age_s=config["capture"]["max_frame_age_s"],
+                                             poll_arm=True, track_send_hz=60)
                                if serial_port else None)
         trace = HexTrace() if serial_debug else None
         self.serial_link = SerialLink(serial_port, self.serial_session, trace=trace) if serial_port else None
@@ -334,12 +341,14 @@ class DebugWindow(QMainWindow):
         self.preview.reference_changed.connect(self.show_reference)
         self.worker.finished.connect(self.worker_finished)
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.refresh)
         self.start_observation()
         if self.serial_link is not None:
             self.serial_link.start()
         self.worker.start()
-        self.timer.start(33)
+        # 图像仍只在结果变化时重绘，加快跟随结果交给串口的速度。
+        self.timer.start(10)
 
     @staticmethod
     def label(text, name=""):
@@ -405,6 +414,15 @@ class DebugWindow(QMainWindow):
         self.bench_values.setWordWrap(True)
         arm.addWidget(self.bench_state)
         arm.addWidget(self.bench_values)
+        color_row = QHBoxLayout()
+        color_row.addWidget(self.label("跟随颜色"))
+        self.bench_color = QComboBox()
+        colors = sorted(self.hsv.profile.colors) if self.hsv is not None else COLORS
+        for number in colors:
+            self.bench_color.addItem(COLORS[number], number)
+        self.bench_color.currentIndexChanged.connect(self.change_bench_color)
+        color_row.addWidget(self.bench_color, 1)
+        arm.addLayout(color_row)
         row = QHBoxLayout()
         self.bench_axes = QComboBox()
         self.bench_axes.addItems(("XY 双轴", "只测伸缩", "只测云台"))
@@ -422,20 +440,18 @@ class DebugWindow(QMainWindow):
         z_layout = QVBoxLayout(self.bench_z_panel)
         z_layout.setContentsMargins(0, 0, 0, 0)
         depth_row = QHBoxLayout()
-        self.bench_default_depth = QCheckBox("使用 32 默认")
-        self.bench_default_depth.setChecked(True)
-        self.bench_depth = QDoubleSpinBox()
-        self.bench_depth.setRange(0.0, 171.87)
-        self.bench_depth.setDecimals(2)
-        self.bench_depth.setSingleStep(1.0)
-        self.bench_depth.setValue(70.0)
-        self.bench_depth.setSuffix(" mm")
-        self.bench_depth.setToolTip("从回零最高点向下量，范围由 STM32 校验")
-        self.bench_depth.setEnabled(False)
-        self.bench_default_depth.toggled.connect(lambda checked: self.bench_depth.setEnabled(not checked))
-        depth_row.addWidget(self.label("抓取下降量"))
-        depth_row.addWidget(self.bench_depth, 1)
-        depth_row.addWidget(self.bench_default_depth)
+        self.bench_depths = {}
+        for command, label in ((DEBUG_TRY_Z, "试降"), (DEBUG_PICK, "抓取")):
+            depth = QDoubleSpinBox()
+            depth.setRange(0.0, 171.87)
+            depth.setDecimals(2)
+            depth.setSingleStep(1.0)
+            depth.setValue(70.0)
+            depth.setSuffix(" mm")
+            depth.setToolTip("从回零最高点向下量。修改用于下次点击，STM32 校验行程。")
+            self.bench_depths[command] = depth
+            depth_row.addWidget(self.label(label))
+            depth_row.addWidget(depth, 1)
         z_layout.addLayout(depth_row)
         z_buttons = QHBoxLayout()
         self.bench_try_z = QPushButton("试降 Z")
@@ -446,17 +462,17 @@ class DebugWindow(QMainWindow):
         z_buttons.addWidget(self.bench_release)
         z_layout.addLayout(z_buttons)
         arm.addWidget(self.bench_z_panel)
-        self.bench_z_panel.setEnabled(False)
         if self.serial_session is None:
             self.bench_state.setText("串口未启用 · 启动时添加 --serial-port 和端口路径")
             self.bench_axes.setEnabled(False)
         self.bench_prepare.clicked.connect(lambda: self.command_bench(DEBUG_PREPARE))
         self.bench_start.clicked.connect(lambda: self.command_bench(DEBUG_START, self.bench_axes.currentIndex()))
         self.bench_stop.clicked.connect(lambda: self.stop_bench(force=True))
-        self.bench_try_z.clicked.connect(lambda: self.command_z(DEBUG_TRY_Z))
+        self.bench_try_z.clicked.connect(self.try_or_reset_z)
         self.bench_pick.clicked.connect(lambda: self.command_z(DEBUG_PICK))
         self.bench_release.clicked.connect(lambda: self.command_bench(DEBUG_RELEASE))
-        for widget in (self.bench_prepare, self.bench_start, self.bench_stop):
+        for widget in (self.bench_prepare, self.bench_start, self.bench_stop,
+                       self.bench_try_z, self.bench_pick, self.bench_release):
             widget.setEnabled(False)
         box.addWidget(self.bench_panel)
         self.ring_panel = RingDebugPanel(self.config, self.serial_session)
@@ -493,7 +509,8 @@ class DebugWindow(QMainWindow):
             profile_name = self.hsv_path.name if self.hsv_path is not None else "HSV 配置"
             self.material_profile.setText(f"{profile_name}\n已标定：{colors}")
             self.material_profile.setToolTip(str(self.hsv_path) if self.hsv_path else "")
-        self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked())
+        target_color = self.bench_color.currentData() if mode == "material" else None
+        self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked(), target_color)
         self.last_render = None
         self.preview.allow_reference = mode == "material"
         capture = self.config["capture"]
@@ -520,6 +537,15 @@ class DebugWindow(QMainWindow):
             self.last_render = None
             self.refresh()
 
+    def change_bench_color(self):
+        if self.mode != "material":
+            return
+        self.generation = self.worker.select(self.mode if self.observing else None, self.raw.isChecked(),
+                                             self.bench_color.currentData())
+        self.bench_start.setEnabled(False)
+        self.last_render = None
+        self.render_result(None, empty_result(self.mode, "waiting" if self.observing else "paused"), 0)
+
     def show_reference(self, point):
         reference = self.preview.reference
         if reference is None:
@@ -533,10 +559,15 @@ class DebugWindow(QMainWindow):
             self.reference_label.setText(f"{label}   u={u}  v={v} px")
 
     def command_z(self, command):
-        default = self.bench_default_depth.isChecked()
-        down_mm = self.bench_depth.value()
-        self.bench_z_target = "32 默认" if default else f"{down_mm:.2f} mm"
-        self.command_bench(command, down_cmm=None if default else round(down_mm * 100))
+        down_mm = self.bench_depths[command].value()
+        self.bench_z_target = f"{down_mm:.2f} mm"
+        self.command_bench(command, down_cmm=round(down_mm * 100))
+
+    def try_or_reset_z(self):
+        if self.arm_status and self.arm_status.aligned_frames & BENCH_Z_HELD_FLAG:
+            self.command_bench(DEBUG_RESET_Z)
+        else:
+            self.command_z(DEBUG_TRY_Z)
 
     def command_bench(self, command, option=0, *, down_cmm=None):
         if self.arm_status is None or self.serial_session is None:
@@ -545,8 +576,9 @@ class DebugWindow(QMainWindow):
         if command == DEBUG_PREPARE and self.arm_status.flags & BENCH_QT_DIRECT:
             self.bench_token = 0
         self.bench_command_until = monotonic() + 0.5
+        self.bench_color.setEnabled(False)
         if command == DEBUG_START:
-            self.serial_session.set_reference(self.preview.reference)
+            self.serial_session.set_reference(self.preview.reference, color_id=self.bench_color.currentData())
         self.serial_session.bench_command(command, self.bench_token, option, down_cmm=down_cmm)
 
     def stop_bench(self, force=False):
@@ -575,13 +607,17 @@ class DebugWindow(QMainWindow):
         if qt_direct and self.bench_token == 0 and state in (BENCH_PREPARING, BENCH_READY):
             self.bench_token = status.token
         tracking = state in (BENCH_FOLLOW, BENCH_ALIGNED)
-        moving_z = state in (BENCH_DESCENDING, BENCH_AT_DEPTH, BENCH_RAISING, BENCH_RELEASING)
+        moving_z = state in (BENCH_DESCENDING, BENCH_AT_DEPTH, BENCH_RAISING, BENCH_RELEASING, BENCH_Z_RESET_WAIT)
+        z_held = status is not None and bool(status.aligned_frames & BENCH_Z_HELD_FLAG)
         has_z = status is not None and bool(status.flags & BENCH_HAS_Z)
+        manual_z = has_z and bool(status.aligned_frames & BENCH_MANUAL_Z_FLAG)
         pick_pending = has_z and bool(status.flags & BENCH_PICK_PENDING)
         claw_open = has_z and bool(status.flags & BENCH_CLAW_OPEN)
         enabled = self.observing and not self.raw.isChecked() and self.mode == "material"
+        color_id = self.bench_color.currentData()
+        color = COLORS.get(color_id, "目标")
         sample = track_sample(current or {}, self.preview.reference, now,
-                              min(self.serial_session.max_age_s, TRACK_MAX_AGE_S))
+                              min(self.serial_session.max_age_s, TRACK_MAX_AGE_S), color_id=color_id)
         available = enabled and now >= self.bench_command_until
         reference_locked = tracking or moving_z or (enabled and not available)
         self.preview.allow_reference = self.mode == "material" and not reference_locked
@@ -589,21 +625,24 @@ class DebugWindow(QMainWindow):
         can_prepare = (state in (BENCH_OFF, BENCH_ARMED, BENCH_STOPPED) and bool(status.flags & 1)
                        if qt_direct else state == BENCH_ARMED)
         self.bench_prepare.setEnabled(available and can_prepare)
-        self.bench_start.setEnabled(available and state == BENCH_READY and sample[0] == OK and
+        self.bench_start.setEnabled(available and state in (BENCH_READY, BENCH_Z_HELD) and sample[0] == OK and
                                     (not has_z or claw_open))
         self.bench_stop.setEnabled(self.bench_token == 0 or BENCH_ARMED <= state <= BENCH_ALIGNED or
-                                   moving_z or state == BENCH_PICK_DONE)
+                                   moving_z or z_held or state == BENCH_PICK_DONE)
         self.bench_axes.setEnabled(not tracking and not moving_z and state != BENCH_PREPARING and
                                    now >= self.bench_command_until)
-        self.bench_z_panel.setEnabled(has_z)
+        self.bench_color.setEnabled(not reference_locked and state != BENCH_PREPARING)
         z_ready = available and has_z and status.token != 0 and bool(status.flags & 1)
-        self.bench_default_depth.setEnabled(z_ready and not moving_z and not pick_pending)
-        self.bench_depth.setEnabled(self.bench_default_depth.isEnabled() and not self.bench_default_depth.isChecked())
-        self.bench_try_z.setEnabled(z_ready and claw_open and state == BENCH_READY)
-        self.bench_pick.setEnabled(z_ready and claw_open and tracking and not pick_pending and
-                                   self.bench_axes.currentIndex() == 0 and sample[0] == OK and
-                                   self.bench_token == status.token)
-        self.bench_release.setEnabled(z_ready and not claw_open and state in (BENCH_PICK_DONE, BENCH_READY))
+        manual_pick = manual_z and state in (BENCH_READY, BENCH_Z_HELD)
+        tracked_pick = (tracking and self.bench_axes.currentIndex() == 0 and sample[0] == OK and
+                        self.bench_token == status.token)
+        self.bench_try_z.setText("Z 复位" if z_held else "试降 Z")
+        self.bench_try_z.setEnabled(z_ready and (not moving_z if z_held else state == BENCH_READY and claw_open))
+        self.bench_pick.setEnabled(z_ready and claw_open and not pick_pending and
+                                   (manual_pick or tracked_pick))
+        self.bench_pick.setText("手动抓取" if manual_pick else "抓取")
+        self.bench_release.setEnabled(z_ready and not claw_open and
+                                      state in (BENCH_PICK_DONE, BENCH_READY, BENCH_Z_HELD))
         if status is None:
             self.bench_state.setText("等待 STM32 应答")
             self.bench_state.setToolTip(self.serial_link.port)
@@ -622,21 +661,25 @@ class DebugWindow(QMainWindow):
             pose = (f"云台 {status.yaw_cdeg / 100:+.2f}°   伸出 {status.out_cmm / 100:.2f} mm\n"
                     f"下降 {status.down_cmm / 100:.2f} mm") if status.flags & 1 else "等待电机位置反馈"
             if sample[0] == OK:
-                pose += f"\n红块偏差 Δu {sample[3]:+d}   Δv {sample[4]:+d} px"
+                pose += f"\n{color}色目标偏差 Δu {sample[3]:+d}   Δv {sample[4]:+d} px"
             elif state == BENCH_READY:
-                pose += "\n将一块红料移入画面后可开始跟随。"
+                pose += f"\n将一块{color}色物料移入画面后可开始跟随。"
             if tracking and status.track_status == OK:
                 pose += f"\n32 收到帧 {status.frame_id}   ({status.du:+d}, {status.dv:+d}) px"
             if self.bench_z_target and (moving_z or pick_pending or state == BENCH_PICK_DONE):
                 pose += f"\nZ 目标 {self.bench_z_target}"
+            if z_held and not moving_z:
+                pose += "\n低位调试中 · 点「Z 复位」抬回"
             if not has_z:
                 pose += "\nSTM32 未报告 Z 轴支持，请检查固件版本。"
+            elif not manual_z:
+                pose += "\n当前固件仅支持 XY 跟随抓取，手动抓取和试降保持需烧录新版。"
             elif state == BENCH_READY and claw_open:
-                pose += "\n可试降 Z，抓取前请开启 XY 双轴跟随。"
+                pose += "\n可试降或手动抓取，也可先开启 XY 跟随。"
             elif tracking and self.bench_axes.currentIndex() != 0:
                 pose += "\n单轴调试中，抓取需要 XY 双轴跟随。"
             elif tracking and sample[0] != OK and not pick_pending:
-                pose += "\n等待稳定识别红块。"
+                pose += f"\n等待稳定识别{color}色物料。"
             self.bench_values.setText(pose)
         if request.mode == "track":
             active = enabled and tracking and self.bench_token == status.token

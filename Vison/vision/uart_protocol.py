@@ -30,9 +30,11 @@ RING_MEASUREMENT_ACK = struct.Struct("<HB")
 RING_PARKING, RING_PLACEMENT = 1, 2
 ARM_HAS_RING_MEASURE = 1 << 7
 DEBUG_STATUS, DEBUG_PREPARE, DEBUG_START, DEBUG_STOP, DEBUG_ECHO = range(5)
-DEBUG_TRY_Z, DEBUG_PICK, DEBUG_RELEASE = 5, 6, 7
+DEBUG_TRY_Z, DEBUG_PICK, DEBUG_RELEASE, DEBUG_RESET_Z = 5, 6, 7, 8
 BENCH_OFF, BENCH_ARMED, BENCH_PREPARING, BENCH_READY, BENCH_FOLLOW, BENCH_ALIGNED, BENCH_STOPPED, BENCH_FAULT = range(8)
 BENCH_DESCENDING, BENCH_AT_DEPTH, BENCH_RAISING, BENCH_PICK_DONE, BENCH_RELEASING = range(8, 13)
+BENCH_Z_HELD, BENCH_Z_RESET_WAIT = 13, 14
+BENCH_MANUAL_Z_FLAG, BENCH_Z_HELD_FLAG = 0x40, 0x80  # 状态帧 aligned_frames 字节
 BENCH_HAS_Z, BENCH_PICK_PENDING, BENCH_CLAW_OPEN = 1 << 3, 1 << 4, 1 << 5
 BENCH_QT_DIRECT = 1 << 6
 BENCH_DEFAULT_DEPTH = 0xFFFF
@@ -168,8 +170,19 @@ class ModeRequest:
     source: str
 
 
-def track_sample(result, reference, now, max_age_s):
-    """返回单个红色目标的矫正图偏差；失效时坐标为零且状态非 OK。"""
+def choose_track_target(targets, score=None):
+    """返回唯一候选，或评分至少领先 0.15 的候选。"""
+    if len(targets) == 1:
+        return targets[0]
+    if targets and score is not None:
+        best, second = sorted(targets, key=score, reverse=True)[:2]
+        if score(best) - score(second) >= 0.15:
+            return best
+    return None
+
+
+def track_sample(result, reference, now, max_age_s, *, color_id=1):
+    """返回指定颜色目标的矫正图偏差；默认红色，失效时坐标为零。"""
     if result.get("status") != "detected_coarse":
         return STATUS_CODES.get(result.get("status"), WAITING), 0, 0, 0, 0
     if (not result.get("valid") or reference is None
@@ -179,14 +192,12 @@ def track_sample(result, reference, now, max_age_s):
     frame_id = result.get("frame_id")
     if timestamp is None or not 0 <= now - timestamp <= max_age_s or frame_id is None:
         return STALE, 0, 0, 0, 0
-    red = [item for item in result.get("detections", []) if item["competition_id"] == 1]
-    if len(red) > 1 and result.get("point_method") == "hsv_ellipse_center":
-        red.sort(key=lambda item: item["shape_score"], reverse=True)
-        if red[0]["shape_score"] - red[1]["shape_score"] >= 0.15:
-            red = red[:1]
-    if len(red) != 1:
-        return (AMBIGUOUS if red else NOT_FOUND), 0, 0, 0, 0
-    u, v = red[0]["center"]
+    targets = [item for item in result.get("detections", []) if item["competition_id"] == color_id]
+    score = (lambda item: item["shape_score"]) if result.get("point_method") == "hsv_ellipse_center" else None
+    target = choose_track_target(targets, score)
+    if target is None:
+        return (AMBIGUOUS if targets else NOT_FOUND), 0, 0, 0, 0
+    u, v = target["center"]
     if not all(math.isfinite(value) for value in (u, v, *reference)):
         return INVALID, 0, 0, 0, 0
     du, dv = round(u - reference[0]), round(v - reference[1])

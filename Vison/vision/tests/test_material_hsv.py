@@ -30,6 +30,43 @@ class HsvTests(unittest.TestCase):
             repeat = process_frame(frame, "material", None, None, detector, confirmation)
             self.assertEqual(repeat["valid"], result["valid"])
 
+    def test_grab_preview_confirms_only_selected_color(self):
+        profile = HsvProfile(320, 240, "undistorted_image_px", {
+            1: HsvRange(175, 8, 100, 255, 80, 255),
+            2: HsvRange(24, 35, 100, 255, 80, 255),
+        })
+        hsv = np.full((240, 320, 3), (0, 0, 200), dtype=np.uint8)
+        cv2.circle(hsv, (80, 120), 30, (178, 220, 200), -1)
+        cv2.circle(hsv, (230, 120), 30, (28, 220, 200), -1)
+        image = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        detector = HsvMaterialDetector(profile)
+        confirmation = MaterialConfirmation(.5)
+        for frame_id in range(1, 4):
+            frame = CameraFrame(image, frame_id, frame_id * .03, profile.coordinate_space)
+            result = process_frame(frame, "material", None, None, detector, confirmation, target_color=2)
+            self.assertEqual([item["competition_id"] for item in result["detections"]],
+                             [2] if frame_id == 3 else [])
+        self.assertEqual(track_sample(result, (160, 120), .1, .5, color_id=2)[-2:], (70, 0))
+        self.assertNotEqual(track_sample(result, (160, 120), .1, .5)[0], OK)
+
+    def test_grab_preview_rejects_two_equally_good_same_color_objects(self):
+        profile = HsvProfile(320, 240, "undistorted_image_px", {1: HsvRange(175, 8, 100, 255, 80, 255)})
+        image = np.full((240, 320, 3), 200, dtype=np.uint8)
+        cv2.circle(image, (80, 120), 30, (0, 0, 220), -1)
+        cv2.circle(image, (230, 120), 30, (0, 0, 220), -1)
+        detector = HsvMaterialDetector(profile)
+        confirmation = MaterialConfirmation(.5)
+        for frame_id in range(1, 4):
+            packet = CameraFrame(image, frame_id, frame_id * .03, profile.coordinate_space)
+            result = process_frame(packet, "material", None, None, detector, confirmation, target_color=1)
+            self.assertEqual((result["status"], result["detections"]), ("ambiguous", []))
+            self.assertEqual(len(process_frame(packet, "material", None, None, detector)["detections"]), 2)
+        image[:, 170:] = 200
+        for frame_id in range(4, 7):
+            packet = CameraFrame(image, frame_id, frame_id * .03, profile.coordinate_space)
+            result = process_frame(packet, "material", None, None, detector, confirmation, target_color=1)
+            self.assertEqual(len(result["detections"]), int(frame_id == 6))
+
     def test_seeded_take_color_rejects_background_and_keeps_light_variations(self):
         hsv = np.full((120, 160, 3), (27, 170, 180), dtype=np.uint8)
         hsv[30:90, 45:110] = (178, 185, 156)

@@ -178,8 +178,8 @@
 #endif
 
 /* 台架。XY 在观察高度跟随，确认抓取后保持 XY，再执行 Z 动作。 */
-#define ARM_BENCH_OUT_MM ARM_PICK_PLACE_OBSERVE_OUT_MM
-#define ARM_BENCH_DOWN_MM ARM_PICK_PLACE_OBSERVE_DOWN_MM
+#define ARM_BENCH_OUT_MM 40.0f  /* 抓取台架观察位伸出量，mm。 */
+#define ARM_BENCH_DOWN_MM 0.0f   /* 抓取台架观察位保持在回零最高点。 */
 #define ARM_BENCH_OBSERVE_ANGLE_DEG ARM_PICK_PLACE_KEY2_ANGLE_DEG /* 相对标定零点的绝对角度。 */
 #define ARM_BENCH_OBSERVE_SPEED_DEG_S ARM_PICK_PLACE_GIMBAL_DEG_S
 #define ARM_BENCH_LIFT_RPM 500U

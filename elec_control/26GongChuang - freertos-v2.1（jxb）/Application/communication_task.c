@@ -552,7 +552,8 @@ static void ArmLink_SendVisionStatus(uint32_t now)
     payload[11] = observation == NULL || observation->status != VISION_OK ? VISION_IDLE : observation->task;
     Vision_PutU32(payload + 12, bench->vision.frame_id);
     payload[16] = bench->vision.status;
-    payload[17] = bench->aligned_frames;
+    payload[17] = bench->aligned_frames | VISION_BENCH_MANUAL_Z |
+                  (bench->z_held ? VISION_BENCH_Z_HELD : 0U);
     if (bench->pose_valid)
     {
         Vision_PutU16(payload + 18, (uint16_t)(int16_t)lroundf(bench->yaw_deg * 100.0f));
@@ -743,6 +744,8 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
                 debug_error = ArmBench_Start(data[3], now) ? 0U : ARM_BENCH_NOT_READY;
             else if (data[2] == VISION_DEBUG_RELEASE && data[3] == 0U)
                 debug_error = ArmBench_Release(now);
+            else if (data[2] == VISION_DEBUG_RESET_Z && data[3] == 0U)
+                debug_error = ArmBench_ResetZ(now);
             else if (data[2] == VISION_DEBUG_STOP && data[3] == 0U)
                 ArmBench_Stop(ARM_BENCH_NO_REASON);
             else debug_error = ARM_BENCH_NOT_READY;

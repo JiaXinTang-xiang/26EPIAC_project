@@ -37,6 +37,7 @@ class VisionSession:
         self.arm_status = None
         self.arm_poll_next = 0.0
         self.reference = None
+        self.track_color = 1
         self.ring_request_id = 0
         self.ring_pending = None
         self.ring_ack = None
@@ -44,9 +45,10 @@ class VisionSession:
         self.setup_id = 0
         self.setup_stop = None
 
-    def set_reference(self, point):
+    def set_reference(self, point, *, color_id=1):
         with self.lock:
             self.reference = point
+            self.track_color = color_id
 
     def status_snapshot(self):
         with self.lock:
@@ -197,7 +199,8 @@ class VisionSession:
         interval = self.interval
         if request.mode == "track":
             interval = self.track_interval
-            sample = track_sample(result, self.reference, now, min(self.max_age_s, TRACK_MAX_AGE_S))
+            sample = track_sample(result, self.reference, now, min(self.max_age_s, TRACK_MAX_AGE_S),
+                                  color_id=self.track_color)
             status, frame_id = sample[:2]
             if status == OK:
                 if frame_id == self.last_track_frame_id and not poll:
@@ -236,7 +239,7 @@ class VisionSession:
 
 
 class SerialLink:
-    """独立线程每约5毫秒检查串口，串口异常后重连原端口。"""
+    """独立线程每约2毫秒检查串口，串口异常后重连原端口。"""
 
     def __init__(self, port, session, trace=None):
         """port 由用户显式指定；115200、8N1、无流控，禁止自动探测其他端口。"""
@@ -283,7 +286,7 @@ class SerialLink:
                     for command, payload in parser.feed(data, now):
                         self.session.handle(command, payload, now)
                     self.session.transmit(write_packet, now)
-                    self.stop_event.wait(0.005)
+                    self.stop_event.wait(0.002)
                 while self.session.transmit(write_packet, time.monotonic(), stop_only=True):
                     pass
             except (self.serial_module.SerialException, OSError) as exc:
