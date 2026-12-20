@@ -183,8 +183,8 @@
 #define ARM_BENCH_OBSERVE_ANGLE_DEG ARM_PICK_PLACE_KEY2_ANGLE_DEG /* 相对标定零点的绝对角度。 */
 #define ARM_BENCH_OBSERVE_SPEED_DEG_S ARM_PICK_PLACE_GIMBAL_DEG_S
 #define ARM_BENCH_LIFT_RPM 500U
-#define ARM_BENCH_EXTEND_RPM 100U
-#define ARM_BENCH_YAW_DEG_S 18.0f
+#define ARM_BENCH_EXTEND_RPM 300U
+#define ARM_BENCH_YAW_DEG_S 30.0f
 #define ARM_BENCH_YAW_ARRIVAL_TOLERANCE_DEG 0.20f /* 仅用于视觉跟随的云台停稳判定。 */
 #define ARM_BENCH_FEEDBACK_SLOT_MS 10U /* 4项轮询，跟随中每项约40ms。 */
 
@@ -194,10 +194,10 @@
 #define ARM_BENCH_YAW_V 0.0f
 #define ARM_BENCH_OUT_U 0.0f
 #define ARM_BENCH_OUT_V (-1.0f) /* 台架实测，图像向下的偏差对应向内修正。 */
-#define ARM_BENCH_YAW_KP 0.030f    /* 度 / px */
+#define ARM_BENCH_YAW_KP 0.070f    /* 度 / px */
 #define ARM_BENCH_YAW_KI 0.0f
 #define ARM_BENCH_YAW_KD 0.0f
-#define ARM_BENCH_OUT_KP 0.065f    /* mm / px */
+#define ARM_BENCH_OUT_KP 0.400f    /* mm / px */
 #define ARM_BENCH_OUT_KI 0.0f
 #define ARM_BENCH_OUT_KD 0.0f
 #define ARM_BENCH_YAW_I_MAX_DEG 0.3f
