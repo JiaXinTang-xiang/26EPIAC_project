@@ -11,7 +11,7 @@ from Vison.vision.uart_protocol import (
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
     CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_STATUS, SETUP_STOP,
-    CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_ACK,
+    CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_BRIGHTNESS_COMMAND, LIGHT_ACK,
 )
 
 
@@ -88,10 +88,14 @@ class VisionSession:
         with self.lock:
             return self.setup_status
 
-    def set_light(self, enabled):
+    def set_light(self, enabled, *, brightness=None):
         with self.lock:
             self.light_request_id = self.light_request_id % 65535 + 1
-            self.light_pending = pack_frame(CMD_LIGHT, LIGHT_COMMAND.pack(self.light_request_id, int(enabled)))
+            if brightness is None:
+                payload = LIGHT_COMMAND.pack(self.light_request_id, int(enabled))
+            else:
+                payload = LIGHT_BRIGHTNESS_COMMAND.pack(self.light_request_id, int(enabled), brightness)
+            self.light_pending = pack_frame(CMD_LIGHT, payload)
             self.light_ack = None
             return self.light_request_id
 

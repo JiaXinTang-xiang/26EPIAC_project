@@ -663,12 +663,18 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint32_t now)
 static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now)
 {
     if (host_rx_lost) return;
-    if (cmd == VISION_LIGHT && len == VISION_LIGHT_LEN)
+    if (cmd == VISION_LIGHT && (len == VISION_LIGHT_LEN || len == VISION_LIGHT_BRIGHTNESS_LEN))
     {
         uint8_t reply[4] = {data[0], data[1], data[2], 1U};
         if (data[2] <= 1U)
         {
-            HAL_StatusTypeDef result = data[2] ? FillLight_On() : FillLight_Off();
+            HAL_StatusTypeDef result;
+            if (data[2] == 0U)
+                result = FillLight_Off();
+            else if (len == VISION_LIGHT_BRIGHTNESS_LEN)
+                result = FillLight_SetBrightness(data[3]);
+            else
+                result = FillLight_On();
             reply[3] = result == HAL_OK ? 0U : 2U;
         }
         (void)ArmLink_SendVision(VISION_LIGHT_ACK, reply, sizeof(reply));

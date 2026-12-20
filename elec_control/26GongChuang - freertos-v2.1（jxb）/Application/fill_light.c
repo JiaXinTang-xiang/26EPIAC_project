@@ -122,8 +122,13 @@ HAL_StatusTypeDef FillLight_SetColor(uint8_t red, uint8_t green, uint8_t blue, u
 
 HAL_StatusTypeDef FillLight_On(void)
 {
+    return FillLight_SetBrightness(ARM_FILL_LIGHT_BRIGHTNESS);
+}
+
+HAL_StatusTypeDef FillLight_SetBrightness(uint8_t brightness)
+{
     return FillLight_SetColor(ARM_FILL_LIGHT_RED, ARM_FILL_LIGHT_GREEN,
-                              ARM_FILL_LIGHT_BLUE, ARM_FILL_LIGHT_BRIGHTNESS);
+                              ARM_FILL_LIGHT_BLUE, brightness);
 }
 
 HAL_StatusTypeDef FillLight_Off(void)

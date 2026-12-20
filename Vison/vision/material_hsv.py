@@ -13,6 +13,14 @@ from Vison.vision.material_colors import MATERIAL_COLORS
 
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[2] / "runs" / "material_hsv.json"
+PICK_PROFILE_LABELS = {"observation": "观察区", "waiting": "等待区"}
+
+
+def pick_profile_path(base, stage):
+    base = Path(base)
+    return base.with_name(f"{base.stem}_{stage}{base.suffix}")
+
+
 OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
@@ -67,6 +75,7 @@ class HsvProfile:
     max_area: int = 15000
     min_minor_axis: int = 12
     max_major_axis: int = 220
+    light_percent: int | None = None
 
     def __post_init__(self):
         if any(type(size) is not int or size <= 0 for size in (self.width, self.height)):
@@ -89,6 +98,10 @@ class HsvProfile:
                 raise ValueError("识别区超出图像")
         if any(type(key) is not int or key not in MATERIAL_COLORS for key in self.colors):
             raise ValueError("阈值配置包含未知颜色编号")
+        if self.light_percent is not None and (
+            type(self.light_percent) is not int or not 0 <= self.light_percent <= 100
+        ):
+            raise ValueError("补光亮度须为 0～100")
 
     @classmethod
     def load(cls, path):
@@ -103,6 +116,7 @@ class HsvProfile:
                 data["min_area"], data["max_area"],
                 data.get("min_minor_axis", data.get("min_box_side", 12)),
                 data.get("max_major_axis", data.get("max_box_side", 220)),
+                data.get("light_percent"),
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"HSV 阈值配置无效：{exc}") from exc
@@ -119,6 +133,8 @@ class HsvProfile:
             "min_minor_axis": self.min_minor_axis, "max_major_axis": self.max_major_axis,
             "colors": {str(key): vars(bounds) for key, bounds in sorted(self.colors.items())},
         }
+        if self.light_percent is not None:
+            data["light_percent"] = self.light_percent
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,

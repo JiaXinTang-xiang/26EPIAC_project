@@ -84,8 +84,10 @@ class FixedPickPanel(QWidget):
         self.jog_axis.addItems(("云台 1°", "伸出 1 mm", "Z 1 mm"))
         self.view = QPushButton("到观察位")
         self.wait_turn = QPushButton("等转动后到当前点")
-        self.go = QPushButton("到此位置（含 Z）")
-        self.go.setToolTip("按当前填写的云台角、伸出量和抓取 Z 移动")
+        self.go_wait = QPushButton("到等待位")
+        self.go = QPushButton("到抓取位")
+        self.go_wait.setToolTip("按当前填写的云台角、伸出量和等待 Z 移动")
+        self.go.setToolTip("按当前填写的云台角、伸出量和抓取 Z 移动，夹爪保持张开")
         self.capture = QPushButton("读取当前 XY")
         self.save = QPushButton("保存点位")
         self.minus, self.plus = QPushButton("−"), QPushButton("+")
@@ -108,6 +110,7 @@ class FixedPickPanel(QWidget):
         layout.addRow("云台 °", self.yaw)
         layout.addRow("伸出 mm", self.out)
         point_actions = QHBoxLayout()
+        point_actions.addWidget(self.go_wait)
         point_actions.addWidget(self.go)
         point_actions.addWidget(self.save)
         layout.addRow(point_actions)
@@ -138,6 +141,7 @@ class FixedPickPanel(QWidget):
 
         self.view.clicked.connect(self.go_to_view)
         self.wait_turn.clicked.connect(self.wait_for_turn)
+        self.go_wait.clicked.connect(self.go_to_wait)
         self.go.clicked.connect(self.go_to_point)
         self.capture.clicked.connect(self.capture_xy)
         self.save.clicked.connect(self.save_point)
@@ -237,7 +241,7 @@ class FixedPickPanel(QWidget):
 
     def jog(self, sign):
         if self.pose is None:
-            self.message.setText("点动需要实测位置，可填写目标后点「到此位置」")
+            self.message.setText("点动需要实测位置，可填写目标后点「到等待位」或「到抓取位」")
             return
         pose = list(self.pose)
         axis = self.jog_axis.currentIndex()
@@ -290,7 +294,11 @@ class FixedPickPanel(QWidget):
             self.command(SETUP_FIXED_VIEW_CUSTOM, (0, out, self.view_z.value()))
 
     def go_to_point(self):
-        self.command(SETUP_FIXED_POINT, self.target_pose())
+        self.command(SETUP_FIXED_POINT, self.target_pose(), point_stage="抓取位")
+
+    def go_to_wait(self):
+        self.command(SETUP_FIXED_POINT, (self.yaw.value(), self.out.value(), self.wait_z.value()),
+                     point_stage="等待位")
 
     def store_piece(self):
         name = self.next_point.currentText()
@@ -303,7 +311,7 @@ class FixedPickPanel(QWidget):
             return
         self.command(SETUP_FIXED_STORE, (yaw, out, self.wait_z.value()), next_name=name)
 
-    def command(self, action, pose=(0, 0, 0), *, next_name=None):
+    def command(self, action, pose=(0, 0, 0), *, next_name=None, point_stage=None):
         if self.motion is not None:
             return
         if self.session is None:
@@ -315,10 +323,10 @@ class FixedPickPanel(QWidget):
             self.at_view = self.at_point = False
         sent_at = monotonic()
         request = self.session.setup_command(action, *(round(value * 100) for value in pose))
-        self.motion = request, action, next_name, pose, sent_at
+        self.motion = request, action, next_name, pose, sent_at, point_stage
         self.motion_accepted = False
         self.message.setText({
-            SETUP_FIXED_POINT: f"前往取料点 · Z 目标 {pose[2]:.2f} mm",
+            SETUP_FIXED_POINT: f"前往{point_stage} · Z 目标 {pose[2]:.2f} mm",
             SETUP_FIXED_GRAB: f"抓取 · 下降到 Z {pose[2]:.2f} mm 后合爪",
         }.get(action, "等待 STM32 执行"))
         self.refresh_controls()
@@ -358,7 +366,7 @@ class FixedPickPanel(QWidget):
             pose_text += f"\n夹爪指令状态 · {claw}"
         self.pose_text.setText(pose_text)
         if self.motion:
-            request, action, name, pose, sent_at = self.motion
+            request, action, name, pose, sent_at, point_stage = self.motion
             matching = setup and setup[0] == request and snapshot[0] >= sent_at
             if matching and setup[1] == SETUP_BUSY:
                 self.motion_accepted = True
@@ -378,7 +386,7 @@ class FixedPickPanel(QWidget):
                     self.message.setText({
                         SETUP_FIXED_VIEW: "观察位就绪",
                         SETUP_FIXED_VIEW_CUSTOM: "观察位就绪",
-                        SETUP_FIXED_POINT: f"已到抓取点 · Z {pose[2]:.2f} mm · 等物料停稳",
+                        SETUP_FIXED_POINT: f"已到{point_stage} · Z {pose[2]:.2f} mm",
                         SETUP_FIXED_GRAB: "已合爪并抬升 · 可点入仓",
                         SETUP_FIXED_STORE: f"已放料、换仓并到下一等待位 · Z {pose[2]:.2f} mm",
                     }.get(action, "动作完成"))
@@ -448,7 +456,7 @@ class FixedPickPanel(QWidget):
                 color: self.turn_origins.get(color, point) for color, point in unambiguous.items()
             }
             if any(dist(point, self.turn_origins[color]) >= TURN_PX for color, point in unambiguous.items()):
-                self.command(SETUP_FIXED_POINT, (self.yaw.value(), self.out.value(), self.wait_z.value()))
+                self.go_to_wait()
             return
         colors = self.selected_colors()
         targets = by_color.get(colors[self.task_index], []) if self.task_index < len(colors) else []
@@ -476,6 +484,7 @@ class FixedPickPanel(QWidget):
         self.restart.setEnabled(idle and not self.loaded and self.task_index > 0)
         self.view.setEnabled(can_command)
         self.wait_turn.setEnabled(can_command)
+        self.go_wait.setEnabled(can_command)
         self.go.setEnabled(can_command)
         self.grab.setEnabled(can_command)
         self.grab.setToolTip("确认物料在夹爪内后手动抓取")

@@ -12,6 +12,8 @@ HAL_StatusTypeDef FillLight_Init(void);
 HAL_StatusTypeDef FillLight_SetColor(uint8_t red, uint8_t green, uint8_t blue, uint8_t brightness);
 /* 按arm_config.h中的默认RGB和亮度点亮补光灯。 */
 HAL_StatusTypeDef FillLight_On(void);
+/* 使用相同的暖白色，亮度取 0～255。 */
+HAL_StatusTypeDef FillLight_SetBrightness(uint8_t brightness);
 /* 发送全零颜色数据，关闭全部灯珠；后续可再次调用FillLight_On恢复默认补光。 */
 HAL_StatusTypeDef FillLight_Off(void);
 

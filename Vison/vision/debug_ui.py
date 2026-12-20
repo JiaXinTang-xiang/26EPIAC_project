@@ -21,8 +21,10 @@ import cv2
 from Vison.vision.camera import CameraStream
 from Vison.vision.fixed_pick_debug import FixedPickPanel
 from Vison.vision.image_correction import ImageCorrection
+from Vison.vision.light_controls import LightControls
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile, MaterialConfirmation
+from Vison.vision.material_hsv import DEFAULT_PROFILE, PICK_PROFILE_LABELS, pick_profile_path
 from Vison.vision.main import (
     add_material_options, annotate_frame, empty_result, expire_result, load_config,
     load_hsv_detector, material_profile_path, process_frame,
@@ -84,13 +86,16 @@ class VisionWorker(QThread):
             HsvMaterialDetector(replace(profile, coordinate_space="raw_image_px", roi=None)) if profile else None
         )
         self.lock = Lock()
-        self.request = (0, None, False, monotonic(), None, False, None, None)
+        self.request = (0, None, False, monotonic(), None, False, None, None, None)
         self.latest = None
 
-    def select(self, mode, raw, target_color=None, *, fixed=False, observation_roi=None, selected_colors=None):
+    def select(self, mode, raw, target_color=None, *, fixed=False, observation_roi=None,
+               selected_colors=None, pick_profile=None):
         with self.lock:
             generation = self.request[0] + 1
-            self.request = (generation, mode, raw, monotonic(), target_color, fixed, observation_roi, selected_colors)
+            self.request = (
+                generation, mode, raw, monotonic(), target_color, fixed, observation_roi, selected_colors, pick_profile,
+            )
             self.latest = None
             return generation
 
@@ -116,7 +121,7 @@ class VisionWorker(QThread):
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
-                    generation, mode, raw, started, target_color, fixed, roi, selected_colors = self.request
+                    generation, mode, raw, started, target_color, fixed, roi, selected_colors, pick_profile = self.request
                 if generation != active:
                     material_confirmation.reset()
                     ring_confirmation.reset()
@@ -128,8 +133,11 @@ class VisionWorker(QThread):
                         active_view = mode, raw
                     active = generation
                     hsv = self.fixed_hsv if fixed else self.hsv
-                    if hsv is not None and fixed and roi is not None:
-                        hsv = HsvMaterialDetector(replace(hsv.profile, roi=roi))
+                    if fixed:
+                        if pick_profile is not None:
+                            hsv = HsvMaterialDetector(replace(pick_profile, roi=roi))
+                        elif hsv is not None and roi is not None:
+                            hsv = HsvMaterialDetector(replace(hsv.profile, roi=roi))
                     sequence, processed_at = None, None
                     failed = False
                 if mode is None or failed:
@@ -321,7 +329,7 @@ class CameraView(QWidget):
 
 class DebugWindow(QMainWindow):
     def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None, hsv_path=None,
-                 fixed_hsv=None, fixed_hsv_path=None, *, follow_only=False):
+                 fixed_hsv=None, fixed_hsv_path=None, *, follow_only=False, pick_profiles=None):
         super().__init__()
         self.follow_only = follow_only
         title = "机械臂跟随调试" if follow_only else "视觉调试台"
@@ -334,6 +342,10 @@ class DebugWindow(QMainWindow):
         self.fixed_pick = False
         self.active_observation_roi = None
         self.active_pick_colors = None
+        self.pick_profiles = pick_profiles or {}
+        self.active_pick_stage = None
+        self.last_pick_arrival = None
+        self.pick_light_request = None
         self.raw_before_fixed = raw
         self.observing, self.closing = True, False
         self.last_render = None
@@ -347,7 +359,6 @@ class DebugWindow(QMainWindow):
         self.bench_token = None
         self.bench_command_until = 0.0
         self.bench_z_target = None
-        self.light_request = None
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -357,17 +368,8 @@ class DebugWindow(QMainWindow):
         header = QHBoxLayout()
         header.addWidget(self.label(title, "title"))
         header.addStretch()
-        self.light_status = self.label("", "muted")
-        self.light_on = QPushButton("开灯")
-        self.light_off = QPushButton("关灯")
-        self.light_on.clicked.connect(lambda: self.command_light(True))
-        self.light_off.clicked.connect(lambda: self.command_light(False))
-        for widget in (self.light_status, self.light_on, self.light_off):
-            header.addWidget(widget)
-        if self.serial_session is None:
-            self.light_on.setEnabled(False)
-            self.light_off.setEnabled(False)
-            self.light_status.setText("补光灯需连接串口")
+        self.light = LightControls(self.serial_session)
+        header.addWidget(self.light)
         self.raw = QCheckBox("显示原图")
         self.raw.setChecked(raw)
         self.toggle = QPushButton("暂停识别")
@@ -619,6 +621,8 @@ class DebugWindow(QMainWindow):
         elif self.fixed_pick and not fixed_pick:
             self.raw.setChecked(self.raw_before_fixed)
         self.fixed_pick = fixed_pick
+        self.active_pick_stage = None
+        self.pick_light_request = None
         self.fixed_panel.active = self.fixed_pick and self.observing
         self.select_roi.setChecked(False)
         self.observation_controls.setVisible(self.fixed_pick)
@@ -701,13 +705,34 @@ class DebugWindow(QMainWindow):
             self.preview.update()
         if self.fixed_pick:
             colors = frozenset(panel.selected_colors())
-            if (roi, colors) != (self.active_observation_roi, self.active_pick_colors):
+            pose_stage = "waiting" if panel.at_point else "observation" if panel.at_view else None
+            stage = pose_stage or self.active_pick_stage or "observation"
+            profile, path = self.pick_profiles.get(stage, (None, None))
+            stage_changed = stage != self.active_pick_stage
+            if stage_changed:
+                self.active_pick_stage = stage
+                display_profile = profile or (self.worker.fixed_hsv.profile if self.worker.fixed_hsv else None)
+                if display_profile is not None:
+                    names = "、".join(COLORS[key] for key in sorted(display_profile.colors))
+                    self.material_profile.setText(f"{PICK_PROFILE_LABELS[stage]} · 已标定：{names}")
+                    self.material_profile.setToolTip(str(path or self.fixed_hsv_path or ""))
+            arrived = pose_stage is not None and panel.after != self.last_pick_arrival
+            if arrived:
+                self.last_pick_arrival = panel.after
+            if arrived and profile is not None and profile.light_percent is not None:
+                self.light.apply(profile.light_percent)
+                self.pick_light_request = self.light.request
+            if stage_changed or (roi, colors) != (self.active_observation_roi, self.active_pick_colors):
                 self.active_observation_roi, self.active_pick_colors = roi, colors
-                self.generation = self.worker.select(
-                    "material" if self.observing else None, True,
-                    fixed=True, observation_roi=roi, selected_colors=colors,
-                )
-                self.last_render = None
+                self.select_fixed_preview()
+
+    def select_fixed_preview(self):
+        profile, _ = self.pick_profiles.get(self.active_pick_stage, (None, None))
+        self.generation = self.worker.select(
+            "material" if self.observing else None, True, fixed=True,
+            observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors, pick_profile=profile,
+        )
+        self.last_render = None
 
     def redraw_ring(self):
         if self.mode == "ring":
@@ -865,32 +890,16 @@ class DebugWindow(QMainWindow):
             result = dict(current, mode="track") if active and current else empty_result("track", "waiting")
             self.serial_session.publish(request.generation, result)
 
-    def command_light(self, enabled):
-        if self.serial_session is not None:
-            request = self.serial_session.set_light(enabled)
-            self.light_request = request, monotonic() + 1.0
-            self.light_status.setText("等待灯光回执")
-
-    def refresh_light(self, now):
-        if self.light_request is None:
-            return
-        request, deadline = self.light_request
-        reply = self.serial_session.light_snapshot()
-        if reply is not None and reply[0] == request:
-            _, enabled, status = reply
-            self.light_status.setText(("灯已开" if enabled else "灯已关") if status == 0 else "灯光控制失败")
-        elif now >= deadline:
-            self.light_status.setText("灯光指令无回执")
-        else:
-            return
-        self.light_request = None
-
     def refresh(self):
         if self.fixed_pick:
             self.refresh_observation_roi()
         snapshot = self.worker.snapshot()
         now = monotonic()
-        self.refresh_light(now)
+        self.light.refresh(now)
+        if self.pick_light_request is not None and self.light.request is None:
+            self.pick_light_request = None
+            if self.fixed_pick:
+                self.select_fixed_preview()
         if snapshot is None or snapshot[0] != self.generation:
             self.refresh_bench(now, None)
             if self.fixed_pick:
@@ -903,7 +912,7 @@ class DebugWindow(QMainWindow):
         current = expire_result(result.copy(), now, self.config["capture"]["max_frame_age_s"])
         self.refresh_bench(now, current)
         if self.fixed_pick:
-            self.fixed_panel.refresh(now, current, self.arm_status)
+            self.fixed_panel.refresh(now, current if self.pick_light_request is None else None, self.arm_status)
             self.refresh_observation_roi()
             if snapshot[0] != self.generation:
                 return
@@ -1049,6 +1058,12 @@ def main():
         if fixed_hsv is None:
             profile = HsvProfile.load(fixed_hsv_path)
             fixed_hsv = load_hsv_detector(fixed_hsv_path, config["capture"], profile.coordinate_space)
+        pick_profiles = {}
+        for stage in PICK_PROFILE_LABELS:
+            path = pick_profile_path(hsv_path if args.material_hsv else DEFAULT_PROFILE, stage)
+            if path.exists():
+                detector = load_hsv_detector(path, config["capture"], "raw_image_px")
+                pick_profiles[stage] = detector.profile, path
     except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
         parser.exit(1, f"无法读取视觉配置：{exc}\n")
     if args.device is not None:
@@ -1069,7 +1084,7 @@ def main():
     window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port,
                          serial_debug=args.serial_debug, hsv=hsv, hsv_path=hsv_path,
                          fixed_hsv=fixed_hsv, fixed_hsv_path=fixed_hsv_path,
-                         follow_only=args.follow_only)
+                         follow_only=args.follow_only, pick_profiles=pick_profiles)
     window.show()
     return app.exec()
 
