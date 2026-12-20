@@ -16,6 +16,26 @@ from Vison.vision.uart_protocol import AMBIGUOUS, CMD_MATERIAL, OK, SOF_HOST, Fr
 
 
 class HsvTests(unittest.TestCase):
+    def test_fixed_pick_reports_only_selected_colors_and_one_candidate_per_color(self):
+        profile = HsvProfile(640, 480, "raw_image_px", {
+            1: HsvRange(175, 8, 100, 255, 80, 255),
+            2: HsvRange(24, 35, 100, 255, 80, 255),
+            3: HsvRange(105, 130, 100, 255, 80, 255),
+        })
+        image = np.full((480, 640, 3), (0, 0, 200), dtype=np.uint8)
+        for x, hue in ((90, 178), (220, 178), (350, 28), (480, 120)):
+            cv2.circle(image, (x, 220), 32, (hue, 220, 200), -1)
+        detector = HsvMaterialDetector(profile)
+
+        def detected_colors():
+            frame = CameraFrame(cv2.cvtColor(image, cv2.COLOR_HSV2BGR), 1, .05)
+            result = process_frame(frame, "material", None, None, detector, selected_colors={1, 2})
+            return [item["competition_id"] for item in result["detections"]]
+
+        self.assertEqual(detected_colors(), [2])
+        image[:, 150:285] = (0, 0, 200)
+        self.assertEqual(detected_colors(), [1, 2])
+
     def test_material_confirmation_requires_three_distinct_matching_frames(self):
         profile = HsvProfile(320, 240, "undistorted_image_px", {1: HsvRange(175, 8, 100, 255, 80, 255)})
         detector = HsvMaterialDetector(profile)

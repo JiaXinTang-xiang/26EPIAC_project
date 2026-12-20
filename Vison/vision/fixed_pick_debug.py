@@ -15,7 +15,7 @@ from Vison.vision.uart_protocol import (
     BENCH_CLAW_OPEN, SETUP_ARM_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FIXED,
     SETUP_FIXED_GRAB, SETUP_FIXED_LOAD, SETUP_FIXED_POINT, SETUP_FIXED_STORE,
     SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM,
-    SETUP_JOG, SETUP_STOP,
+    SETUP_FAULT, SETUP_JOG, SETUP_REJECTED, SETUP_STOP, SETUP_STOPPED,
 )
 
 POINTS = ("下", "左", "右")
@@ -24,6 +24,11 @@ POINT_FILE = Path(__file__).resolve().parents[2] / "runs" / "fixed_pick_debug.js
 DEFAULT_VIEW_OUT_MM = 40
 STILL_PX = 2.0
 TURN_PX = 5.0
+MOTION_ERRORS = {
+    1: "回零失败", 2: "行程越界", 3: "低位防撞条件不满足", 4: "电机反馈丢失",
+    5: "电机位置无进展", 6: "电机运动超时", 7: "电机指令发送失败", 8: "停机指令发送失败",
+    9: "回零后反馈交接超时", 10: "电机未停稳", 11: "运动被停止", 15: "云台运动故障",
+}
 
 
 class FixedPickPanel(QWidget):
@@ -36,6 +41,7 @@ class FixedPickPanel(QWidget):
         self.points = {}
         self.pose = None
         self.motion = None
+        self.motion_accepted = False
         self.active = False
         self.at_view = False
         self.at_point = False
@@ -48,9 +54,10 @@ class FixedPickPanel(QWidget):
         self.task_index = 0
         self.message = QLabel("先保存点位，再联调抓放")
         self.pose_text = QLabel()
+        self.point_status = QLabel()
         self.still_text = QLabel("停稳 0/3")
         self.task_text = QLabel()
-        for label in (self.message, self.pose_text, self.still_text, self.task_text):
+        for label in (self.message, self.pose_text, self.point_status, self.still_text, self.task_text):
             label.setWordWrap(True)
 
         self.current_point, self.next_point = QComboBox(), QComboBox()
@@ -70,18 +77,20 @@ class FixedPickPanel(QWidget):
         self.restart = QPushButton("从第一件开始")
         self.view_z = self.spin(0, 171.87, 0)
         self.view_out = self.spin(0, 158, DEFAULT_VIEW_OUT_MM)
+        self.wait_z = self.spin(0, 171.87, 0)
         self.grab_z = self.spin(0, 171.87, 75)
         self.yaw, self.out = self.spin(-180, 180, 0), self.spin(0, 158, 0)
         self.jog_axis = QComboBox()
         self.jog_axis.addItems(("云台 1°", "伸出 1 mm", "Z 1 mm"))
         self.view = QPushButton("到观察位")
         self.wait_turn = QPushButton("等转动后到当前点")
-        self.go = QPushButton("到当前抓取点")
+        self.go = QPushButton("到此位置（含 Z）")
+        self.go.setToolTip("按当前填写的云台角、伸出量和抓取 Z 移动")
         self.capture = QPushButton("读取当前 XY")
         self.save = QPushButton("保存点位")
         self.minus, self.plus = QPushButton("−"), QPushButton("+")
         self.grab, self.store = QPushButton("抓取"), QPushButton("入仓")
-        self.open_claw, self.stop = QPushButton("张开夹爪"), QPushButton("停止")
+        self.open_claw, self.stop = QPushButton("开合夹爪"), QPushButton("停止")
 
         layout = QFormLayout(self)
         layout.setContentsMargins(2, 4, 2, 4)
@@ -90,33 +99,41 @@ class FixedPickPanel(QWidget):
         layout.addRow("抓取顺序", sequence_row)
         layout.addRow(self.task_text, self.restart)
         layout.addRow(self.still_text)
-        layout.addRow("观察位 Z", self.view_z)
+        layout.addRow("观察位 Z 目标", self.view_z)
         layout.addRow("观察位伸出", self.view_out)
-        layout.addRow("抓取 Z", self.grab_z)
+        layout.addRow("等待 Z 目标", self.wait_z)
+        layout.addRow("抓取 Z 目标", self.grab_z)
         layout.addRow("当前抓取点", self.current_point)
         layout.addRow("入仓后去", self.next_point)
         layout.addRow("云台 °", self.yaw)
         layout.addRow("伸出 mm", self.out)
+        point_actions = QHBoxLayout()
+        point_actions.addWidget(self.go)
+        point_actions.addWidget(self.save)
+        layout.addRow(point_actions)
+        layout.addRow(self.point_status)
+        layout.addRow(self.message)
         layout.addRow("点动轴", self.jog_axis)
         buttons = QGridLayout()
         for row, pair in enumerate((
-            (self.minus, self.plus), (self.capture, self.save), (self.view, self.wait_turn),
-            (self.go, self.open_claw), (self.grab, self.store), (self.stop,),
+            (self.minus, self.plus), (self.capture, self.open_claw), (self.view, self.wait_turn),
+            (self.grab, self.store), (self.stop,),
         )):
             for col, button in enumerate(pair):
                 buttons.addWidget(button, row, col)
         layout.addRow(buttons)
-        layout.addRow(self.message)
         self.view_z.setSuffix(" mm")
         self.view_out.setSuffix(" mm")
+        self.wait_z.setSuffix(" mm")
+        self.wait_z.setToolTip("转盘转动时，到取料点后保持的下降量。数值越小，夹爪越高。")
         self.grab_z.setSuffix(" mm")
-        self.grab_z.setToolTip("从最高点向下量。到抓取点与合爪使用同一个 Z。")
+        self.grab_z.setToolTip("从最高点向下量。手动试走或点抓取时使用。")
         self.current_point.currentTextChanged.connect(self.select_point)
         self.next_point.currentTextChanged.connect(lambda: self.refresh_controls())
         for choice in self.sequence:
             choice.currentIndexChanged.connect(self.restart_sequence)
         self.restart.clicked.connect(self.restart_sequence)
-        for field in (self.yaw, self.out, self.grab_z):
+        for field in (self.yaw, self.out, self.wait_z, self.grab_z):
             field.valueChanged.connect(self.position_edited)
 
         self.view.clicked.connect(self.go_to_view)
@@ -153,6 +170,7 @@ class FixedPickPanel(QWidget):
                     self.points[key] = (yaw, out)
             self.view_z.setValue(saved["view_z"])
             self.view_out.setValue(saved.get("view_out", self.view_out.value()))
+            self.wait_z.setValue(saved.get("wait_z", self.wait_z.value()))
             self.grab_z.setValue(saved["grab_z"])
             if saved.get("observation_size") == list(self.frame_size):
                 self.observation_roi = self.valid_roi(saved.get("observation_roi"))
@@ -189,6 +207,7 @@ class FixedPickPanel(QWidget):
             pending.write_text(json.dumps({
                 "points": points, "view_z": self.view_z.value(), "grab_z": self.grab_z.value(),
                 "view_out": self.view_out.value(),
+                "wait_z": self.wait_z.value(),
                 "observation_roi": roi, "observation_size": self.frame_size,
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             pending.replace(self.point_file)
@@ -210,12 +229,15 @@ class FixedPickPanel(QWidget):
         self.refresh_controls()
 
     def capture_xy(self):
-        if self.pose is not None:
-            self.yaw.setValue(self.pose[0])
-            self.out.setValue(self.pose[1])
+        if self.pose is None:
+            self.message.setText("还没有实测位置，可直接填写云台角和伸出量")
+            return
+        self.yaw.setValue(self.pose[0])
+        self.out.setValue(self.pose[1])
 
     def jog(self, sign):
         if self.pose is None:
+            self.message.setText("点动需要实测位置，可填写目标后点「到此位置」")
             return
         pose = list(self.pose)
         axis = self.jog_axis.currentIndex()
@@ -242,6 +264,15 @@ class FixedPickPanel(QWidget):
         self.still_text.setText("停稳 0/3")
 
     def wait_for_turn(self):
+        if not self.at_view:
+            self.message.setText("先点「到观察位」，到位后再等转盘转动")
+            return
+        if self.task_index >= len(self.selected_colors()):
+            self.message.setText("本轮完成 · 点「从第一件开始」可再试")
+            return
+        if self.wait_z.value() >= self.grab_z.value():
+            self.message.setText("等待 Z 要小于抓取 Z，给物料留出通过空间")
+            return
         self.waiting_for_turn = True
         self.turn_origins.clear()
         self.last_frame = None
@@ -264,21 +295,32 @@ class FixedPickPanel(QWidget):
     def store_piece(self):
         name = self.next_point.currentText()
         if name not in self.points:
+            self.message.setText("先保存「入仓后去」选中的点位")
             return
         yaw, out = self.points[name]
-        self.command(SETUP_FIXED_STORE, (yaw, out, self.grab_z.value()), next_name=name)
+        if self.wait_z.value() >= self.grab_z.value():
+            self.message.setText("等待 Z 要小于抓取 Z，给物料留出通过空间")
+            return
+        self.command(SETUP_FIXED_STORE, (yaw, out, self.wait_z.value()), next_name=name)
 
     def command(self, action, pose=(0, 0, 0), *, next_name=None):
-        if self.session is None or not self.ready or self.motion is not None:
+        if self.motion is not None:
+            return
+        if self.session is None:
+            self.message.setText("启动 Qt 时加 --serial-port 才能发指令")
             return
         self.waiting_for_turn = False
         self.reset_samples()
         if action != SETUP_CLAW:
             self.at_view = self.at_point = False
+        sent_at = monotonic()
         request = self.session.setup_command(action, *(round(value * 100) for value in pose))
-        self.motion = request, action, next_name, pose, monotonic() + 18
-        self.ready = False
-        self.message.setText("等待 STM32 执行")
+        self.motion = request, action, next_name, pose, sent_at
+        self.motion_accepted = False
+        self.message.setText({
+            SETUP_FIXED_POINT: f"前往取料点 · Z 目标 {pose[2]:.2f} mm",
+            SETUP_FIXED_GRAB: f"抓取 · 下降到 Z {pose[2]:.2f} mm 后合爪",
+        }.get(action, "等待 STM32 执行"))
         self.refresh_controls()
 
     def stop_motion(self):
@@ -301,18 +343,26 @@ class FixedPickPanel(QWidget):
         snapshot = self.session.setup_snapshot() if self.session else None
         setup = snapshot[1] if snapshot and now - snapshot[0] < 0.8 else None
         self.pose = (arm.yaw_cdeg / 100, arm.out_cmm / 100, arm.down_cmm / 100) if arm and arm.flags & 1 else None
-        self.pose_text.setText(
-            "云台 {:.2f}° · 伸出 {:.2f} mm · Z {:.2f} mm".format(*self.pose)
+        pose_text = (
+            "实测 云台 {:.2f}° · 伸出 {:.2f} mm · Z {:.2f} mm".format(*self.pose)
             if self.pose else "等待机械臂位置反馈"
         )
         flags = setup[2] if setup else 0
+        motion_error = MOTION_ERRORS.get(flags >> 4, "")
         self.supported = bool(flags & SETUP_FIXED)
         self.loaded = bool(flags & SETUP_FIXED_LOAD)
         self.ready = self.active and self.supported and bool(flags & SETUP_ARM_READY) and self.pose is not None
         self.claw_open = bool(arm and arm.flags & BENCH_CLAW_OPEN)
+        if arm:
+            claw = "张开" if self.claw_open else "未报告张开"
+            pose_text += f"\n夹爪指令状态 · {claw}"
+        self.pose_text.setText(pose_text)
         if self.motion:
-            request, action, name, pose, deadline = self.motion
-            if setup and setup[0] == request and setup[1] != SETUP_BUSY:
+            request, action, name, pose, sent_at = self.motion
+            matching = setup and setup[0] == request and snapshot[0] >= sent_at
+            if matching and setup[1] == SETUP_BUSY:
+                self.motion_accepted = True
+            if matching and setup[1] != SETUP_BUSY:
                 self.motion = None
                 if setup[1] == SETUP_DONE:
                     self.after = snapshot[0]
@@ -328,22 +378,54 @@ class FixedPickPanel(QWidget):
                     self.message.setText({
                         SETUP_FIXED_VIEW: "观察位就绪",
                         SETUP_FIXED_VIEW_CUSTOM: "观察位就绪",
-                        SETUP_FIXED_POINT: "已到抓取点 · 等物料停稳",
+                        SETUP_FIXED_POINT: f"已到抓取点 · Z {pose[2]:.2f} mm · 等物料停稳",
                         SETUP_FIXED_GRAB: "已合爪并抬升 · 可点入仓",
-                        SETUP_FIXED_STORE: "已放料、换仓并到下一抓取点",
+                        SETUP_FIXED_STORE: f"已放料、换仓并到下一等待位 · Z {pose[2]:.2f} mm",
                     }.get(action, "动作完成"))
                 else:
-                    self.message.setText({2: "STM32 拒绝 · 检查点位、夹爪和姿态",
-                                          3: "STM32 运动或反馈故障", 4: "STM32 已停止"}.get(setup[1], "动作异常"))
-            elif setup is None or now >= deadline:
+                    if motion_error:
+                        detail = f"STM32 · {motion_error}"
+                    elif setup[1] == SETUP_REJECTED and action == SETUP_FIXED_STORE and not self.loaded:
+                        detail = "32 未报告固定抓取夹料 · 用「抓取」完成抬升后再入仓"
+                    else:
+                        detail = {
+                            SETUP_REJECTED: "STM32 拒绝 · 检查点位、夹爪和姿态",
+                            SETUP_FAULT: "STM32 运动或反馈故障",
+                            SETUP_STOPPED: "STM32 已停止",
+                        }.get(setup[1], "动作异常")
+                    self.message.setText(detail)
+            elif now - sent_at >= (18 if self.motion_accepted else 1):
                 self.stop_motion()
-                self.message.setText("动作回执超时 · 请核对机械臂和仓位")
+                self.message.setText("动作回执超时 · 请核对机械臂和仓位" if self.motion_accepted
+                                     else "未收到 STM32 指令回执 · 可重试")
         if setup and not self.supported:
             self.message.setText("当前固件没有固定抓取接口，请烧录新版机械臂固件")
-        if self.waiting_for_turn and not self.ready:
-            self.stop_motion()
         self.observe(result or {})
         self.refresh_controls()
+        if self.session is None or setup is None:
+            reason = "等待 STM32 串口状态"
+        elif not self.supported:
+            reason = "当前固件未启用固定抓取"
+        elif self.waiting_for_turn:
+            reason = "正在等转盘转动 · 点停止可退出"
+        elif self.motion is not None or setup[1] == SETUP_BUSY:
+            reason = "动作执行中 · 完成后可继续试走"
+        elif motion_error:
+            reason = f"STM32 · {motion_error}"
+        elif self.loaded:
+            reason = "夹爪已夹料 · 入仓后可继续试走"
+        elif not self.ready and setup[1] == SETUP_FAULT:
+            reason = "STM32 报运动或反馈故障 · 等待机械臂恢复就绪"
+        elif self.pose is None:
+            reason = "等待机械臂位置反馈"
+        elif not self.ready:
+            reason = "STM32 当前未就绪 · 可发指令查看回报"
+        elif self.editing_roi:
+            reason = "完成框选后可继续试走"
+        else:
+            reason = ""
+        self.point_status.setText(reason)
+        self.point_status.setVisible(bool(reason))
 
     def observe(self, result):
         stamp = result.get("read_time_monotonic_s")
@@ -366,7 +448,7 @@ class FixedPickPanel(QWidget):
                 color: self.turn_origins.get(color, point) for color, point in unambiguous.items()
             }
             if any(dist(point, self.turn_origins[color]) >= TURN_PX for color, point in unambiguous.items()):
-                self.go_to_point()
+                self.command(SETUP_FIXED_POINT, (self.yaw.value(), self.out.value(), self.wait_z.value()))
             return
         colors = self.selected_colors()
         targets = by_color.get(colors[self.task_index], []) if self.task_index < len(colors) else []
@@ -383,25 +465,22 @@ class FixedPickPanel(QWidget):
 
     def refresh_controls(self):
         idle = self.motion is None and not self.waiting_for_turn
-        empty = self.ready and idle and not self.loaded and not self.editing_roi
-        saved = self.points.get(self.current_point.currentText()) == self.target_pose()[:2]
-        next_saved = self.next_point.currentText() in self.points
-        task_ready = self.task_index < len(self.selected_colors())
+        can_command = idle and not self.editing_roi
         for widget in (self.view_z, self.view_out, self.grab_z, self.current_point, self.yaw, self.out):
             widget.setEnabled(idle and not self.loaded)
+        self.wait_z.setEnabled(idle)
         self.save.setEnabled(idle)
         self.next_point.setEnabled(idle)
         for choice in self.sequence:
             choice.setEnabled(idle and not self.loaded)
         self.restart.setEnabled(idle and not self.loaded and self.task_index > 0)
-        self.view.setEnabled(empty)
-        self.wait_turn.setEnabled(empty and self.at_view and saved and task_ready and self.claw_open)
-        self.go.setEnabled(empty and self.claw_open)
-        self.grab.setEnabled(empty and self.at_point and task_ready and self.claw_open)
+        self.view.setEnabled(can_command)
+        self.wait_turn.setEnabled(can_command)
+        self.go.setEnabled(can_command)
+        self.grab.setEnabled(can_command)
         self.grab.setToolTip("确认物料在夹爪内后手动抓取")
-        self.store.setEnabled(self.ready and idle and self.loaded and next_saved)
-        self.store.setToolTip("先保存入仓后要去的点位" if not next_saved else "")
+        self.store.setEnabled(can_command)
         for widget in (self.capture, self.minus, self.plus):
-            widget.setEnabled(empty)
-        self.open_claw.setEnabled(empty and not self.claw_open)
-        self.stop.setEnabled(not idle)
+            widget.setEnabled(can_command)
+        self.open_claw.setEnabled(can_command)
+        self.stop.setEnabled(self.session is not None)

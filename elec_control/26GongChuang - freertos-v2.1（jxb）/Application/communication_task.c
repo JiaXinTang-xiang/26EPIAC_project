@@ -596,6 +596,10 @@ static void ArmLink_SendSetupStatus(uint32_t now)
     payload[2] = setup_result;
     payload[3] = ARM_QT_BENCH_MODE ? VISION_SETUP_FIXED : 0U;
     if (ArmBench_FixedLoad()) payload[3] |= VISION_SETUP_FIXED_LOAD;
+    if (arm_motion_state == ARM_MOTION_ERROR)
+        payload[3] |= (uint8_t)((uint8_t)arm_motion_error << 4);
+    else if (g_gimbal_motion.error != GIMBAL_MOTION_OK)
+        payload[3] |= 0xF0U;
     if (ARM_QT_BENCH_MODE && job == JOB_IDLE && setup_result != SETUP_BUSY &&
         ArmBench_SetupReady())
     {

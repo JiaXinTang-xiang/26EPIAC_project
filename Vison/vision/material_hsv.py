@@ -350,7 +350,8 @@ class HsvMaterialDetector:
     def __init__(self, profile):
         self.profile = profile
 
-    def detect(self, frame, coordinate_space, valid_mask=None, preview_color=None, *, target_color=None):
+    def detect(self, frame, coordinate_space, valid_mask=None, preview_color=None, *,
+               target_color=None, selected_colors=None):
         """指定目标色时只提取该色轮廓，仍用其他色掩膜排除阈值冲突。"""
         profile = self.profile
         profile.check_image(frame, coordinate_space)
@@ -359,6 +360,8 @@ class HsvMaterialDetector:
         valid = None if valid_mask is None else valid_mask[y0:y1, x0:x1]
         masks = {}
         for color_id, bounds in profile.colors.items():
+            if selected_colors is not None and color_id not in selected_colors:
+                continue
             mask = bounds.mask(hsv)
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, OPEN_KERNEL)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, CLOSE_KERNEL)

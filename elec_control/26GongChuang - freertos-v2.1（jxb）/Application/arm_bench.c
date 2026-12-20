@@ -26,7 +26,7 @@ static int16_t still_du, still_dv;
 static uint8_t z_grab, still_started;
 static enum { BENCH_PREP_STOW, BENCH_PREP_TURN, BENCH_PREP_AXES } prepare_step;
 static enum { SETUP_IDLE, SETUP_STOW, SETUP_TURN, SETUP_MOVE, SETUP_LOWER, SETUP_WAIT, SETUP_RAISE,
-              SETUP_STORE_TRAY, SETUP_STORE_NEXT } setup_step;
+              SETUP_GRAB_RETRACT, SETUP_STORE_TRAY, SETUP_STORE_NEXT } setup_step;
 static uint8_t setup_action, setup_result = SETUP_DONE;
 static float setup_yaw, setup_out, setup_down;
 static float next_yaw, next_out, next_down;
@@ -373,9 +373,9 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, ui
             setup_step = SETUP_STOW;
         if (action == SETUP_FIXED_GRAB)
         {
-            if (!Bench_AtSetupXY(yaw, out) || fabsf(status.down_mm - down) > 0.2f)
+            if (!Bench_AtSetupXY(yaw, out) || status.down_mm > down + 0.2f)
                 return SETUP_REJECTED;
-            setup_step = SETUP_WAIT;
+            setup_step = SETUP_LOWER;
         }
         else if (action == SETUP_FIXED_STORE)
         {
@@ -436,7 +436,14 @@ static void Bench_PollSetup(uint32_t now)
         setup_step = table_action ? SETUP_LOWER : (storing ? SETUP_WAIT : SETUP_RAISE);
         break;
     case SETUP_LOWER:
-        if (fabsf(status.out_mm - setup_out) > 1.0f || fabsf(status.down_mm - above) > 0.2f)
+        if (grabbing)
+        {
+            if (!Bench_AtSetupXY(setup_yaw, setup_out) || status.down_mm > setup_down + 0.2f)
+                result = HAL_ERROR;
+            else if (fabsf(status.down_mm - setup_down) > 0.2f)
+                result = Arm_LiftOnlyToMm(setup_down, ARM_BENCH_LIFT_RPM);
+        }
+        else if (fabsf(status.out_mm - setup_out) > 1.0f || fabsf(status.down_mm - above) > 0.2f)
             result = HAL_ERROR;
         else
             result = Arm_LiftOnlyToMm(setup_down, ARM_BENCH_LIFT_RPM);
@@ -466,10 +473,16 @@ static void Bench_PollSetup(uint32_t now)
         break;
     case SETUP_IDLE:
         if (now - setup_tick < ARM_PICK_PLACE_CLAW_WAIT_MS) return;
-        if (storing || grabbing)
+        if (grabbing)
+        {
+            result = Arm_LiftOnlyToMm(0.0f, ARM_PICK_PLACE_LIFT_RPM);
+            setup_step = SETUP_GRAB_RETRACT;
+            setup_tick = now;
+        }
+        else if (storing)
         {
             result = Arm_MoveBothToMm(0, 0, ARM_PICK_PLACE_LIFT_RPM, ARM_PICK_PLACE_EXTEND_RPM);
-            setup_step = storing ? SETUP_STORE_TRAY : SETUP_RAISE;
+            setup_step = SETUP_STORE_TRAY;
             setup_tick = now;
         }
         else
@@ -477,6 +490,12 @@ static void Bench_PollSetup(uint32_t now)
             result = Arm_LiftOnlyToMm(above, ARM_BENCH_LIFT_RPM);
             setup_step = SETUP_RAISE;
         }
+        break;
+    case SETUP_GRAB_RETRACT:
+        result = status.down_mm <= 0.2f
+            ? Arm_ExtendToMm(0.0f, ARM_PICK_PLACE_EXTEND_RPM) : HAL_ERROR;
+        setup_step = SETUP_RAISE;
+        setup_tick = now;
         break;
     case SETUP_RAISE:
         if (grabbing ? !Bench_AxesStowed() :

@@ -125,7 +125,8 @@ def expire_result(result, now, max_age_s):
     return result
 
 
-def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None, *, target_color=None):
+def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None, *,
+                  target_color=None, selected_colors=None):
     """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
     started = time.monotonic()
     result = empty_result(mode, "not_found", coordinate_space=packet.coordinate_space)
@@ -137,9 +138,20 @@ def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None, 
         result["valid"] = qr_result["confirmed"]
     elif hsv is not None and mode in ("material", "track"):
         detections, _, conflicts = hsv.detect(packet.image, packet.coordinate_space, packet.valid_mask,
-                                              target_color=target_color)
+                                              target_color=target_color, selected_colors=selected_colors)
         ambiguous = bool(conflicts)
-        if target_color is not None:
+        if selected_colors is not None:
+            by_color = {}
+            for item in detections:
+                by_color.setdefault(item.competition_id, []).append(item)
+            detections = []
+            for candidates in by_color.values():
+                target = choose_track_target(candidates, lambda item: item.shape_score)
+                if target is None:
+                    ambiguous = True
+                else:
+                    detections.append(target)
+        elif target_color is not None:
             target = choose_track_target(detections, lambda item: item.shape_score)
             ambiguous |= target is None and bool(detections)
             detections = [] if target is None else [target]

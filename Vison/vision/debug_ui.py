@@ -84,13 +84,13 @@ class VisionWorker(QThread):
             HsvMaterialDetector(replace(profile, coordinate_space="raw_image_px", roi=None)) if profile else None
         )
         self.lock = Lock()
-        self.request = (0, None, False, monotonic(), None, False, None)
+        self.request = (0, None, False, monotonic(), None, False, None, None)
         self.latest = None
 
-    def select(self, mode, raw, target_color=None, *, fixed=False, observation_roi=None):
+    def select(self, mode, raw, target_color=None, *, fixed=False, observation_roi=None, selected_colors=None):
         with self.lock:
             generation = self.request[0] + 1
-            self.request = (generation, mode, raw, monotonic(), target_color, fixed, observation_roi)
+            self.request = (generation, mode, raw, monotonic(), target_color, fixed, observation_roi, selected_colors)
             self.latest = None
             return generation
 
@@ -116,7 +116,7 @@ class VisionWorker(QThread):
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
-                    generation, mode, raw, started, target_color, fixed, roi = self.request
+                    generation, mode, raw, started, target_color, fixed, roi, selected_colors = self.request
                 if generation != active:
                     material_confirmation.reset()
                     ring_confirmation.reset()
@@ -166,7 +166,7 @@ class VisionWorker(QThread):
                         if (mode == "ring" or (mode == "material" and hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
                         result = process_frame(packet, mode, yolo, qr, hsv, None if fixed else material_confirmation,
-                                               target_color=target_color)
+                                               target_color=target_color, selected_colors=selected_colors)
                         if fixed:
                             result["recognition_roi"] = roi
                         if mode == "ring" and not raw:
@@ -333,6 +333,7 @@ class DebugWindow(QMainWindow):
         self.fixed_hsv_path = fixed_hsv_path or hsv_path
         self.fixed_pick = False
         self.active_observation_roi = None
+        self.active_pick_colors = None
         self.raw_before_fixed = raw
         self.observing, self.closing = True, False
         self.last_render = None
@@ -639,9 +640,12 @@ class DebugWindow(QMainWindow):
             self.material_profile.setToolTip(str(hsv_path) if hsv_path else "")
         tracking_page = mode == "material" and not self.fixed_pick
         target_color = self.bench_color.currentData() if tracking_page else None
-        self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked(), target_color,
-                                             fixed=self.fixed_pick)
-        self.active_observation_roi = None
+        self.active_observation_roi = self.fixed_panel.observation_roi if self.fixed_pick and self.observing else None
+        self.active_pick_colors = frozenset(self.fixed_panel.selected_colors()) if self.fixed_pick else None
+        self.generation = self.worker.select(
+            mode if self.observing else None, self.raw.isChecked(), target_color, fixed=self.fixed_pick,
+            observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors,
+        )
         self.last_render = None
         self.refresh_observation_roi()
         self.preview.allow_reference = tracking_page
@@ -695,11 +699,15 @@ class DebugWindow(QMainWindow):
         if self.preview.observation_roi != roi:
             self.preview.observation_roi = roi
             self.preview.update()
-        if self.fixed_pick and roi != self.active_observation_roi:
-            self.active_observation_roi = roi
-            self.generation = self.worker.select("material" if self.observing else None, True,
-                                                 fixed=True, observation_roi=roi)
-            self.last_render = None
+        if self.fixed_pick:
+            colors = frozenset(panel.selected_colors())
+            if (roi, colors) != (self.active_observation_roi, self.active_pick_colors):
+                self.active_observation_roi, self.active_pick_colors = roi, colors
+                self.generation = self.worker.select(
+                    "material" if self.observing else None, True,
+                    fixed=True, observation_roi=roi, selected_colors=colors,
+                )
+                self.last_render = None
 
     def redraw_ring(self):
         if self.mode == "ring":
@@ -878,6 +886,8 @@ class DebugWindow(QMainWindow):
         self.light_request = None
 
     def refresh(self):
+        if self.fixed_pick:
+            self.refresh_observation_roi()
         snapshot = self.worker.snapshot()
         now = monotonic()
         self.refresh_light(now)
