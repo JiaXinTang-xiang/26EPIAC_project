@@ -71,7 +71,7 @@ class VisionSession:
             self.ring_pending = self.ring_ack = None
 
     def setup_command(self, action, yaw=0, out=0, down=0):
-        """放置台架下发单次动作，停止帧优先并撤销还未发送的动作。"""
+        """点位台架下发单次动作，停止帧优先并撤销还未发送的动作。"""
         with self.lock:
             if action == SETUP_STOP:
                 self.controls.clear()

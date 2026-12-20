@@ -1,0 +1,392 @@
+"""固定抓取台架：示教三个点、观察转盘、分步抓取和入仓。"""
+
+from collections import deque
+import json
+from math import dist, isfinite
+from pathlib import Path
+from time import monotonic
+
+from PySide6.QtWidgets import (
+    QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QWidget,
+)
+
+from Vison.vision.material_colors import MATERIAL_COLORS
+from Vison.vision.uart_protocol import (
+    BENCH_CLAW_OPEN, SETUP_ARM_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FIXED,
+    SETUP_FIXED_GRAB, SETUP_FIXED_LOAD, SETUP_FIXED_POINT, SETUP_FIXED_STORE, SETUP_FIXED_VIEW,
+    SETUP_JOG, SETUP_STOP,
+)
+
+POINTS = ("下", "左", "右")
+COLORS = {number: name for number, (_, name) in MATERIAL_COLORS.items()}
+POINT_FILE = Path(__file__).resolve().parents[2] / "runs" / "fixed_pick_debug.json"
+STILL_PX = 2.0
+TURN_PX = 5.0
+
+
+class FixedPickPanel(QWidget):
+    def __init__(self, session, *, frame_size=(640, 480), point_file=POINT_FILE):
+        super().__init__()
+        self.session = session
+        self.point_file = point_file
+        self.frame_size = frame_size
+        self.observation_roi = None
+        self.points = {}
+        self.pose = None
+        self.motion = None
+        self.active = False
+        self.at_view = False
+        self.at_point = False
+        self.waiting_for_turn = False
+        self.editing_roi = False
+        self.after = 0.0
+        self.last_frame = None
+        self.turn_origins = {}
+        self.centers = deque(maxlen=3)
+        self.task_index = 0
+        self.message = QLabel("先保存点位，再联调抓放")
+        self.pose_text = QLabel()
+        self.still_text = QLabel("停稳 0/3")
+        self.task_text = QLabel()
+        for label in (self.message, self.pose_text, self.still_text, self.task_text):
+            label.setWordWrap(True)
+
+        self.current_point, self.next_point = QComboBox(), QComboBox()
+        for box in (self.current_point, self.next_point):
+            box.addItems(POINTS)
+        self.sequence = []
+        sequence_row = QHBoxLayout()
+        for index in range(3):
+            choice = QComboBox()
+            choice.setAccessibleName(f"第 {index + 1} 件颜色")
+            if index:
+                choice.addItem("跳过", None)
+            for number, name in COLORS.items():
+                choice.addItem(name, number)
+            self.sequence.append(choice)
+            sequence_row.addWidget(choice)
+        self.restart = QPushButton("从第一件开始")
+        self.view_z = self.spin(0, 171.87, 0)
+        self.grab_z = self.spin(0, 171.87, 75)
+        self.yaw, self.out = self.spin(-180, 180, 0), self.spin(0, 158, 0)
+        self.jog_axis = QComboBox()
+        self.jog_axis.addItems(("云台 1°", "伸出 1 mm", "Z 1 mm"))
+        self.view = QPushButton("到观察位")
+        self.wait_turn = QPushButton("等转动后到当前点")
+        self.go = QPushButton("到当前抓取点")
+        self.capture = QPushButton("读取当前 XY")
+        self.save = QPushButton("保存点位")
+        self.minus, self.plus = QPushButton("−"), QPushButton("+")
+        self.grab, self.store = QPushButton("抓取"), QPushButton("入仓")
+        self.open_claw, self.stop = QPushButton("张开夹爪"), QPushButton("停止")
+
+        layout = QFormLayout(self)
+        layout.setContentsMargins(2, 4, 2, 4)
+        layout.setVerticalSpacing(4)
+        layout.addRow(self.pose_text)
+        layout.addRow("抓取顺序", sequence_row)
+        layout.addRow(self.task_text, self.restart)
+        layout.addRow(self.still_text)
+        layout.addRow("观察位 Z", self.view_z)
+        layout.addRow("抓取 Z", self.grab_z)
+        layout.addRow("当前抓取点", self.current_point)
+        layout.addRow("入仓后去", self.next_point)
+        layout.addRow("云台 °", self.yaw)
+        layout.addRow("伸出 mm", self.out)
+        layout.addRow("点动轴", self.jog_axis)
+        buttons = QGridLayout()
+        for row, pair in enumerate((
+            (self.minus, self.plus), (self.capture, self.save), (self.view, self.wait_turn),
+            (self.go, self.open_claw), (self.grab, self.store), (self.stop,),
+        )):
+            for col, button in enumerate(pair):
+                buttons.addWidget(button, row, col)
+        layout.addRow(buttons)
+        layout.addRow(self.message)
+        self.view_z.setSuffix(" mm")
+        self.grab_z.setSuffix(" mm")
+        self.grab_z.setToolTip("从最高点向下量。到抓取点与合爪使用同一个 Z。")
+        self.current_point.currentTextChanged.connect(self.select_point)
+        self.next_point.currentTextChanged.connect(lambda: self.refresh_controls())
+        for choice in self.sequence:
+            choice.currentIndexChanged.connect(self.restart_sequence)
+        self.restart.clicked.connect(self.restart_sequence)
+        for field in (self.yaw, self.out, self.grab_z):
+            field.valueChanged.connect(self.position_edited)
+
+        self.view.clicked.connect(lambda: self.command(SETUP_FIXED_VIEW, (0, 0, self.view_z.value())))
+        self.wait_turn.clicked.connect(self.wait_for_turn)
+        self.go.clicked.connect(self.go_to_point)
+        self.capture.clicked.connect(self.capture_xy)
+        self.save.clicked.connect(self.save_point)
+        self.minus.clicked.connect(lambda: self.jog(-1))
+        self.plus.clicked.connect(lambda: self.jog(1))
+        self.grab.clicked.connect(lambda: self.command(SETUP_FIXED_GRAB, self.target_pose()))
+        self.store.clicked.connect(self.store_piece)
+        self.open_claw.clicked.connect(lambda: self.command(SETUP_CLAW))
+        self.stop.clicked.connect(self.stop_motion)
+        self.ready = self.loaded = self.supported = False
+        self.claw_open = False
+        self.read_config()
+        self.select_point()
+        self.show_target()
+
+    @staticmethod
+    def spin(low, high, initial):
+        field = QDoubleSpinBox()
+        field.setRange(low, high)
+        field.setValue(initial)
+        return field
+
+    def read_config(self):
+        if not self.point_file.exists():
+            return
+        try:
+            saved = json.loads(self.point_file.read_text(encoding="utf-8"))
+            for key, (yaw, out) in saved["points"].items():
+                if key in POINTS and -180 <= yaw <= 180 and 0 <= out <= 158:
+                    self.points[key] = (yaw, out)
+            self.view_z.setValue(saved["view_z"])
+            self.grab_z.setValue(saved["grab_z"])
+            if saved.get("observation_size") == list(self.frame_size):
+                self.observation_roi = self.valid_roi(saved.get("observation_roi"))
+        except (OSError, AttributeError, KeyError, TypeError, ValueError):
+            self.message.setText("无法读取已保存的抓取点位")
+
+    def valid_roi(self, roi):
+        width, height = self.frame_size
+        if isinstance(roi, (list, tuple)) and len(roi) == 4 and all(type(value) is int for value in roi):
+            x0, y0, x1, y1 = roi
+            if 0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height:
+                return tuple(roi)
+        return None
+
+    def save_point(self):
+        key = self.current_point.currentText()
+        points = dict(self.points, **{key: (self.yaw.value(), self.out.value())})
+        if self.save_config(points, self.observation_roi):
+            self.points = points
+            self.message.setText(f"{key}点已保存")
+            self.refresh_controls()
+
+    def set_recognition_roi(self, roi):
+        if self.save_config(self.points, roi):
+            self.observation_roi = roi
+            self.turn_origins.clear()
+            self.reset_samples()
+            self.message.setText("识别区已保存" if roi is not None else "已恢复全图识别")
+
+    def save_config(self, points, roi):
+        try:
+            self.point_file.parent.mkdir(parents=True, exist_ok=True)
+            pending = self.point_file.with_suffix(".tmp")
+            pending.write_text(json.dumps({
+                "points": points, "view_z": self.view_z.value(), "grab_z": self.grab_z.value(),
+                "observation_roi": roi, "observation_size": self.frame_size,
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            pending.replace(self.point_file)
+        except OSError as exc:
+            self.message.setText(f"保存失败 · {exc}")
+            return False
+        return True
+
+    def select_point(self, *_):
+        key = self.current_point.currentText()
+        yaw, out = self.points.get(key, (0, 0))
+        self.yaw.setValue(yaw)
+        self.out.setValue(out)
+        self.position_edited()
+
+    def position_edited(self, *_):
+        self.at_point = False
+        self.reset_samples()
+        self.refresh_controls()
+
+    def capture_xy(self):
+        if self.pose is not None:
+            self.yaw.setValue(self.pose[0])
+            self.out.setValue(self.pose[1])
+
+    def jog(self, sign):
+        if self.pose is None:
+            return
+        pose = list(self.pose)
+        axis = self.jog_axis.currentIndex()
+        lower, upper = ((-180, 180), (0, 158), (0, 171.87))[axis]
+        pose[axis] = min(upper, max(lower, pose[axis] + sign))
+        self.command(SETUP_JOG, pose)
+
+    def selected_colors(self):
+        return [choice.currentData() for choice in self.sequence if choice.currentData() is not None]
+
+    def restart_sequence(self, *_):
+        self.task_index = 0
+        self.show_target()
+
+    def show_target(self):
+        self.reset_samples()
+        colors = self.selected_colors()
+        current = f"当前任务色 {COLORS[colors[self.task_index]]}" if self.task_index < len(colors) else "本轮完成"
+        self.task_text.setText(f"{current} · 已入仓 {self.task_index}/{len(colors)}")
+        self.refresh_controls()
+
+    def reset_samples(self, *_):
+        self.centers.clear()
+        self.still_text.setText("停稳 0/3")
+
+    def wait_for_turn(self):
+        self.waiting_for_turn = True
+        self.turn_origins.clear()
+        self.last_frame = None
+        self.message.setText("等待转盘转动 · 检出物料移动后去当前点")
+        self.refresh_controls()
+
+    def target_pose(self):
+        return self.yaw.value(), self.out.value(), self.grab_z.value()
+
+    def go_to_point(self):
+        self.command(SETUP_FIXED_POINT, self.target_pose())
+
+    def store_piece(self):
+        name = self.next_point.currentText()
+        if name not in self.points:
+            return
+        yaw, out = self.points[name]
+        self.command(SETUP_FIXED_STORE, (yaw, out, self.grab_z.value()), next_name=name)
+
+    def command(self, action, pose=(0, 0, 0), *, next_name=None):
+        if self.session is None or not self.ready or self.motion is not None:
+            return
+        self.waiting_for_turn = False
+        self.reset_samples()
+        if action != SETUP_CLAW:
+            self.at_view = self.at_point = False
+        request = self.session.setup_command(action, *(round(value * 100) for value in pose))
+        self.motion = request, action, next_name, pose, monotonic() + 18
+        self.ready = False
+        self.message.setText("等待 STM32 执行")
+        self.refresh_controls()
+
+    def stop_motion(self):
+        if self.session and not self.waiting_for_turn:
+            self.session.setup_command(SETUP_STOP)
+            self.ready = False
+        self.motion = None
+        self.waiting_for_turn = self.at_view = self.at_point = False
+        self.reset_samples()
+        self.message.setText("已取消等待或发出停止")
+        self.refresh_controls()
+
+    def deactivate(self):
+        if self.motion is not None or self.waiting_for_turn:
+            self.stop_motion()
+        self.active = self.at_view = self.at_point = False
+        self.reset_samples()
+
+    def refresh(self, now, result, arm):
+        snapshot = self.session.setup_snapshot() if self.session else None
+        setup = snapshot[1] if snapshot and now - snapshot[0] < 0.8 else None
+        self.pose = (arm.yaw_cdeg / 100, arm.out_cmm / 100, arm.down_cmm / 100) if arm and arm.flags & 1 else None
+        self.pose_text.setText(
+            "云台 {:.2f}° · 伸出 {:.2f} mm · Z {:.2f} mm".format(*self.pose)
+            if self.pose else "等待机械臂位置反馈"
+        )
+        flags = setup[2] if setup else 0
+        self.supported = bool(flags & SETUP_FIXED)
+        self.loaded = bool(flags & SETUP_FIXED_LOAD)
+        self.ready = self.active and self.supported and bool(flags & SETUP_ARM_READY) and self.pose is not None
+        self.claw_open = bool(arm and arm.flags & BENCH_CLAW_OPEN)
+        if self.motion:
+            request, action, name, pose, deadline = self.motion
+            if setup and setup[0] == request and setup[1] != SETUP_BUSY:
+                self.motion = None
+                if setup[1] == SETUP_DONE:
+                    self.after = snapshot[0]
+                    self.at_view = action == SETUP_FIXED_VIEW
+                    self.at_point = action in (SETUP_FIXED_POINT, SETUP_FIXED_STORE)
+                    if action == SETUP_FIXED_STORE:
+                        self.current_point.setCurrentText(name)
+                        self.yaw.setValue(pose[0])
+                        self.out.setValue(pose[1])
+                        self.at_point = True
+                        self.task_index = min(self.task_index + 1, len(self.selected_colors()))
+                        self.show_target()
+                    self.message.setText({
+                        SETUP_FIXED_VIEW: "观察位就绪",
+                        SETUP_FIXED_POINT: "已到抓取点 · 等物料停稳",
+                        SETUP_FIXED_GRAB: "已合爪并抬升 · 可点入仓",
+                        SETUP_FIXED_STORE: "已放料、换仓并到下一抓取点",
+                    }.get(action, "动作完成"))
+                else:
+                    self.message.setText({2: "STM32 拒绝 · 检查点位、夹爪和姿态",
+                                          3: "STM32 运动或反馈故障", 4: "STM32 已停止"}.get(setup[1], "动作异常"))
+            elif setup is None or now >= deadline:
+                self.stop_motion()
+                self.message.setText("动作回执超时 · 请核对机械臂和仓位")
+        if setup and not self.supported:
+            self.message.setText("当前固件没有固定抓取接口，请烧录新版机械臂固件")
+        if self.waiting_for_turn and not self.ready:
+            self.stop_motion()
+        self.observe(result or {})
+        self.refresh_controls()
+
+    def observe(self, result):
+        stamp = result.get("read_time_monotonic_s")
+        if (not (self.waiting_for_turn or self.at_point) or not result.get("valid") or stamp is None
+                or result.get("recognition_roi") != self.observation_roi):
+            self.reset_samples()
+            self.turn_origins.clear()
+            return
+        if stamp <= self.after or (self.last_frame is not None and stamp <= self.last_frame):
+            return
+        self.last_frame = stamp
+        by_color = {}
+        for item in result["detections"]:
+            center = tuple(item["center"])
+            if all(isfinite(value) for value in center):
+                by_color.setdefault(item["competition_id"], []).append(center)
+        if self.waiting_for_turn:
+            unambiguous = {color: points[0] for color, points in by_color.items() if len(points) == 1}
+            self.turn_origins = {
+                color: self.turn_origins.get(color, point) for color, point in unambiguous.items()
+            }
+            if any(dist(point, self.turn_origins[color]) >= TURN_PX for color, point in unambiguous.items()):
+                self.go_to_point()
+            return
+        colors = self.selected_colors()
+        targets = by_color.get(colors[self.task_index], []) if self.task_index < len(colors) else []
+        if len(targets) != 1:
+            self.reset_samples()
+            return
+        center = targets[0]
+        delta = max((dist(center, previous) for previous in self.centers), default=0.0)
+        if delta > STILL_PX:
+            self.centers.clear()
+        self.centers.append(center)
+        count = len(self.centers)
+        self.still_text.setText(f"停稳 {count}/3 · 变化 {delta:.1f} px" + (" · 已停稳" if count == 3 else ""))
+
+    def refresh_controls(self):
+        idle = self.motion is None and not self.waiting_for_turn
+        empty = self.ready and idle and not self.loaded and not self.editing_roi
+        saved = self.points.get(self.current_point.currentText()) == self.target_pose()[:2]
+        next_saved = self.next_point.currentText() in self.points
+        task_ready = self.task_index < len(self.selected_colors())
+        for widget in (self.view_z, self.grab_z, self.current_point, self.yaw, self.out):
+            widget.setEnabled(idle and not self.loaded)
+        self.save.setEnabled(idle)
+        self.next_point.setEnabled(idle)
+        for choice in self.sequence:
+            choice.setEnabled(idle and not self.loaded)
+        self.restart.setEnabled(idle and not self.loaded and self.task_index > 0)
+        self.view.setEnabled(empty)
+        self.wait_turn.setEnabled(empty and self.at_view and saved and task_ready and self.claw_open)
+        self.go.setEnabled(empty and self.claw_open)
+        self.grab.setEnabled(empty and self.at_point and task_ready and self.claw_open)
+        self.grab.setToolTip("确认物料在夹爪内后手动抓取")
+        self.store.setEnabled(self.ready and idle and self.loaded and next_saved)
+        self.store.setToolTip("先保存入仓后要去的点位" if not next_saved else "")
+        for widget in (self.capture, self.minus, self.plus):
+            widget.setEnabled(empty)
+        self.open_claw.setEnabled(empty and not self.claw_open)
+        self.stop.setEnabled(not idle)

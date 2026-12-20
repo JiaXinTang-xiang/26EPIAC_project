@@ -44,6 +44,7 @@ const ArmBenchStatus *ArmBench_GetStatus(void);
 uint8_t ArmBench_SetupReady(void);
 uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, uint32_t now);
 uint8_t ArmBench_SetupStatus(void);
+uint8_t ArmBench_FixedLoad(void);
 void ArmBench_SetupStop(void);
 
 #endif

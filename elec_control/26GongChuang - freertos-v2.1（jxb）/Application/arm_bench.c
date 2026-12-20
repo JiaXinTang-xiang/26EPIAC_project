@@ -25,10 +25,13 @@ static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
 static int16_t still_du, still_dv;
 static uint8_t z_grab, still_started;
 static enum { BENCH_PREP_STOW, BENCH_PREP_TURN, BENCH_PREP_AXES } prepare_step;
-static enum { SETUP_IDLE, SETUP_STOW, SETUP_TURN, SETUP_MOVE, SETUP_LOWER, SETUP_WAIT, SETUP_RAISE } setup_step;
+static enum { SETUP_IDLE, SETUP_STOW, SETUP_TURN, SETUP_MOVE, SETUP_LOWER, SETUP_WAIT, SETUP_RAISE,
+              SETUP_STORE_TRAY, SETUP_STORE_NEXT } setup_step;
 static uint8_t setup_action, setup_result = SETUP_DONE;
 static float setup_yaw, setup_out, setup_down;
-static uint32_t setup_tick;
+static float next_yaw, next_out, next_down;
+static uint32_t setup_tick, tray_tick;
+static uint8_t fixed_load;
 
 static float Bench_Clamp(float value, float low, float high)
 {
@@ -93,7 +96,7 @@ uint8_t ArmBench_Active(void)
 {
     return setup_result == SETUP_BUSY ||
            (status.state >= ARM_BENCH_ARMED && status.state <= ARM_BENCH_ALIGNED) ||
-           Bench_MovingZ() || status.state == ARM_BENCH_PICK_DONE || status.z_held;
+           Bench_MovingZ() || status.state == ARM_BENCH_PICK_DONE || status.z_held || fixed_load;
 }
 
 uint8_t ArmBench_Tracking(void)
@@ -310,6 +313,17 @@ uint8_t ArmBench_SetupStatus(void)
     return setup_result;
 }
 
+uint8_t ArmBench_FixedLoad(void)
+{
+    return fixed_load;
+}
+
+static uint8_t Bench_AtSetupXY(float yaw, float out)
+{
+    return fabsf(remainderf(yaw - status.yaw_deg, 360.0f)) <= GIMBAL_ARRIVAL_TOLERANCE_DEG &&
+           fabsf(out - status.out_mm) <= 1.0f;
+}
+
 void ArmBench_SetupStop(void)
 {
     if (setup_result != SETUP_BUSY) return;
@@ -322,7 +336,9 @@ void ArmBench_SetupStop(void)
 uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, uint32_t now)
 {
     Bench_ReadPose();
-    if (!ArmBench_SetupReady() || action < SETUP_VIEW || action > SETUP_CLAW)
+    if (!ArmBench_SetupReady() || action < SETUP_VIEW || action == SETUP_NUDGE ||
+        action > SETUP_FIXED_STORE ||
+        (fixed_load && action != SETUP_FIXED_STORE && action != SETUP_CLAW))
         return SETUP_REJECTED;
     if (action == SETUP_VIEW)
     {
@@ -331,22 +347,49 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down, ui
     }
     else if (action == SETUP_ABOVE)
         down = ARM_PICK_PLACE_OBSERVE_DOWN_MM;
+    else if (action == SETUP_FIXED_VIEW)
+    {
+        yaw = ARM_BENCH_OBSERVE_ANGLE_DEG;
+        out = ARM_BENCH_OUT_MM;
+    }
     if (action == SETUP_CLAW)
     {
         if (Claw_Toggle() != HAL_OK) return SETUP_FAULT;
+        fixed_load = 0U;
         setup_step = SETUP_WAIT;
     }
     else
     {
-        if (fabsf(yaw) > GIMBAL_MAX_TARGET_DEG || !Arm_PositionValid(out, down) ||
-            (action >= SETUP_TRY && (down <= ARM_PICK_PLACE_OBSERVE_DOWN_MM ||
-                                    !Arm_PositionValid(out, ARM_PICK_PLACE_OBSERVE_DOWN_MM))) ||
+        if (!(fabsf(yaw) <= GIMBAL_MAX_TARGET_DEG) || !Arm_PositionValid(out, down) ||
+            (action >= SETUP_TRY && action <= SETUP_PICK &&
+             (down <= ARM_PICK_PLACE_OBSERVE_DOWN_MM ||
+              !Arm_PositionValid(out, ARM_PICK_PLACE_OBSERVE_DOWN_MM))) ||
             (action == SETUP_PLACE && Claw_GetState() != CLAW_STATE_CLOSED) ||
-            (action == SETUP_PICK && Claw_GetState() != CLAW_STATE_OPEN))
+            ((action == SETUP_PICK || action == SETUP_FIXED_POINT || action == SETUP_FIXED_GRAB) &&
+             Claw_GetState() != CLAW_STATE_OPEN))
             return SETUP_REJECTED;
         setup_step = SETUP_MOVE;
         if (fabsf(remainderf(yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
             setup_step = SETUP_STOW;
+        if (action == SETUP_FIXED_GRAB)
+        {
+            if (!Bench_AtSetupXY(yaw, out) || fabsf(status.down_mm - down) > 0.2f)
+                return SETUP_REJECTED;
+            setup_step = SETUP_WAIT;
+        }
+        else if (action == SETUP_FIXED_STORE)
+        {
+            if (!fixed_load || Claw_GetState() != CLAW_STATE_CLOSED ||
+                !Arm_PositionValid(ARM_PICK_PLACE_PLACE_OUT_MM, ARM_PICK_PLACE_PLACE_DOWN_MM))
+                return SETUP_REJECTED;
+            next_yaw = yaw;
+            next_out = out;
+            next_down = down;
+            yaw = ARM_PICK_PLACE_PLACE_ANGLE_DEG;
+            out = ARM_PICK_PLACE_PLACE_OUT_MM;
+            down = ARM_PICK_PLACE_PLACE_DOWN_MM;
+            setup_step = Bench_AxesStowed() ? SETUP_TURN : SETUP_STOW;
+        }
     }
     status.state = ARM_BENCH_STOPPED;
     status.pick_pending = status.reason = status.z_error = 0U;
@@ -369,7 +412,10 @@ static void Bench_PollSetup(uint32_t now)
         return;
     }
     if (!Bench_Settled()) return;
-    float above = setup_action >= SETUP_TRY ? ARM_PICK_PLACE_OBSERVE_DOWN_MM : setup_down;
+    const uint8_t table_action = setup_action >= SETUP_TRY && setup_action <= SETUP_PICK;
+    const uint8_t storing = setup_action == SETUP_FIXED_STORE;
+    const uint8_t grabbing = setup_action == SETUP_FIXED_GRAB;
+    float above = table_action ? ARM_PICK_PLACE_OBSERVE_DOWN_MM : setup_down;
     HAL_StatusTypeDef result = HAL_OK;
     switch (setup_step)
     {
@@ -387,7 +433,7 @@ static void Bench_PollSetup(uint32_t now)
             result = HAL_ERROR;
         else
             result = Arm_MoveBothToMm(above, setup_out, ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM);
-        setup_step = setup_action >= SETUP_TRY ? SETUP_LOWER : SETUP_RAISE;
+        setup_step = table_action ? SETUP_LOWER : (storing ? SETUP_WAIT : SETUP_RAISE);
         break;
     case SETUP_LOWER:
         if (fabsf(status.out_mm - setup_out) > 1.0f || fabsf(status.down_mm - above) > 0.2f)
@@ -402,25 +448,56 @@ static void Bench_PollSetup(uint32_t now)
             if (now - setup_tick >= ARM_PICK_PLACE_CLAW_WAIT_MS) setup_result = SETUP_DONE;
             return;
         }
-        if (fabsf(status.down_mm - setup_down) > 0.2f)
+        if (fabsf(status.down_mm - setup_down) > 0.2f ||
+            ((storing || grabbing) && !Bench_AtSetupXY(setup_yaw, setup_out)))
             result = HAL_ERROR;
-        else if (setup_action == SETUP_PLACE)
+        else if (setup_action == SETUP_PLACE || storing)
+        {
             result = Claw_Open();
-        else if (setup_action == SETUP_PICK)
+            if (result == HAL_OK && storing) fixed_load = 0U;
+        }
+        else if (setup_action == SETUP_PICK || grabbing)
+        {
             result = Claw_Close();
+            if (result == HAL_OK && grabbing) fixed_load = 1U;
+        }
         setup_step = SETUP_IDLE;
         setup_tick = now;
         break;
     case SETUP_IDLE:
         if (now - setup_tick < ARM_PICK_PLACE_CLAW_WAIT_MS) return;
-        result = Arm_LiftOnlyToMm(above, ARM_BENCH_LIFT_RPM);
-        setup_step = SETUP_RAISE;
+        if (storing || grabbing)
+        {
+            result = Arm_MoveBothToMm(0, 0, ARM_PICK_PLACE_LIFT_RPM, ARM_PICK_PLACE_EXTEND_RPM);
+            setup_step = storing ? SETUP_STORE_TRAY : SETUP_RAISE;
+            setup_tick = now;
+        }
+        else
+        {
+            result = Arm_LiftOnlyToMm(above, ARM_BENCH_LIFT_RPM);
+            setup_step = SETUP_RAISE;
+        }
         break;
     case SETUP_RAISE:
-        if (fabsf(status.down_mm - above) > 0.2f || fabsf(status.out_mm - setup_out) > 1.0f)
+        if (grabbing ? !Bench_AxesStowed() :
+            (fabsf(status.down_mm - above) > 0.2f || fabsf(status.out_mm - setup_out) > 1.0f))
             result = HAL_ERROR;
         else
             setup_result = SETUP_DONE;
+        break;
+    case SETUP_STORE_TRAY:
+        result = Bench_AxesStowed() ? Tray_AdvanceAfterPick() : HAL_ERROR;
+        tray_tick = now;
+        setup_step = SETUP_STORE_NEXT;
+        break;
+    case SETUP_STORE_NEXT:
+        if (now - tray_tick < TRAY_AFTER_PLACE_WAIT_MS) return;
+        setup_action = SETUP_FIXED_POINT;
+        setup_yaw = next_yaw;
+        setup_out = next_out;
+        setup_down = next_down;
+        setup_tick = now;
+        setup_step = SETUP_TURN;
         break;
     }
     if (result != HAL_OK)

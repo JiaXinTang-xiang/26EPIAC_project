@@ -1,6 +1,8 @@
 """PySide6 视觉调试台，通过可选串口调试机械臂台架跟随和抓取。"""
 
 import argparse
+from dataclasses import replace
+from math import ceil, floor
 import os
 from pathlib import Path
 from threading import Lock
@@ -17,9 +19,10 @@ from PySide6.QtWidgets import (
 import cv2
 
 from Vison.vision.camera import CameraStream
+from Vison.vision.fixed_pick_debug import FixedPickPanel
 from Vison.vision.image_correction import ImageCorrection
 from Vison.vision.material_colors import MATERIAL_COLORS
-from Vison.vision.material_hsv import MaterialConfirmation
+from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile, MaterialConfirmation
 from Vison.vision.main import (
     add_material_options, annotate_frame, empty_result, expire_result, load_config,
     load_hsv_detector, material_profile_path, process_frame,
@@ -41,9 +44,12 @@ from Vison.vision.uart_protocol import (
 
 PAGES = (
     ("qr", "扫码测试", "Generic", "二维码任务"),
-    ("material", "抓取调试", "HJ", "物料检测"),
+    ("material", "固定抓取", "HJ", "固定点位抓取调试"),
+    ("material", "动态跟随", "HJ", "物料检测"),
     ("ring", "放置调试", "HJ", "编号靶检测"),
 )
+FIXED_PICK_TAB = 1
+DYNAMIC_FOLLOW_TAB = 2
 STATUS = {
     "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",
     "confirming": "正在确认任务码", "not_found": "未检测到目标",
@@ -69,18 +75,22 @@ BENCH_REASONS = ("", "机械臂未就绪", "等目标物料重新入镜", "已�
 class VisionWorker(QThread):
     """只处理最新采集帧，用单个结果缓存向界面交接。"""
 
-    def __init__(self, config, parent=None, hsv=None):
+    def __init__(self, config, parent=None, hsv=None, fixed_hsv=None):
         super().__init__(parent)
         self.config = config
         self.hsv = hsv
+        profile = (fixed_hsv or hsv).profile if fixed_hsv or hsv else None
+        self.fixed_hsv = (
+            HsvMaterialDetector(replace(profile, coordinate_space="raw_image_px", roi=None)) if profile else None
+        )
         self.lock = Lock()
-        self.request = (0, None, False, monotonic(), None)
+        self.request = (0, None, False, monotonic(), None, False, None)
         self.latest = None
 
-    def select(self, mode, raw, target_color=None):
+    def select(self, mode, raw, target_color=None, *, fixed=False, observation_roi=None):
         with self.lock:
             generation = self.request[0] + 1
-            self.request = (generation, mode, raw, monotonic(), target_color)
+            self.request = (generation, mode, raw, monotonic(), target_color, fixed, observation_roi)
             self.latest = None
             return generation
 
@@ -100,12 +110,13 @@ class VisionWorker(QThread):
         size = capture["width"], capture["height"]
         camera = correction = None
         yolo = qr = None
+        hsv = None
         active = -1
         active_view = (None, False)
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
-                    generation, mode, raw, started, target_color = self.request
+                    generation, mode, raw, started, target_color, fixed, roi = self.request
                 if generation != active:
                     material_confirmation.reset()
                     ring_confirmation.reset()
@@ -116,6 +127,9 @@ class VisionWorker(QThread):
                         camera = correction = yolo = qr = None
                         active_view = mode, raw
                     active = generation
+                    hsv = self.fixed_hsv if fixed else self.hsv
+                    if hsv is not None and fixed and roi is not None:
+                        hsv = HsvMaterialDetector(replace(hsv.profile, roi=roi))
                     sequence, processed_at = None, None
                     failed = False
                 if mode is None or failed:
@@ -149,10 +163,12 @@ class VisionWorker(QThread):
                             packet = correction.apply(packet)
                         if mode == "qr" and qr is None:
                             qr = QrDetector(self.config["qr"])
-                        if (mode == "ring" or (mode == "material" and self.hsv is None)) and yolo is None:
+                        if (mode == "ring" or (mode == "material" and hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
-                        result = process_frame(packet, mode, yolo, qr, self.hsv, material_confirmation,
+                        result = process_frame(packet, mode, yolo, qr, hsv, None if fixed else material_confirmation,
                                                target_color=target_color)
+                        if fixed:
+                            result["recognition_roi"] = roi
                         if mode == "ring" and not raw:
                             result["ring_centers"] = ring_confirmation.update(packet, result["detections"])
                         now = monotonic()
@@ -184,6 +200,7 @@ class CameraView(QWidget):
     """等比绘制画面，点选位置始终还原为原尺寸图像像素。"""
 
     reference_changed = Signal(object)
+    observation_selected = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -193,6 +210,9 @@ class CameraView(QWidget):
         self.default_reference = None
         self.manual_reference = None
         self.allow_reference = False
+        self.observation_roi = None
+        self.selecting_observation = False
+        self.drag_start = self.drag_end = None
         self.hint = ""
 
     @property
@@ -210,6 +230,12 @@ class CameraView(QWidget):
         self.hint = hint
         self.update()
 
+    def select_observation(self, enabled):
+        self.selecting_observation = enabled
+        self.drag_start = self.drag_end = None
+        self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.update()
+
     def image_rect(self):
         factor = min(self.width() / self.image.width(), self.height() / self.image.height())
         width, height = self.image.width() * factor, self.image.height() * factor
@@ -225,6 +251,16 @@ class CameraView(QWidget):
         area = self.image_rect()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(area, self.image)
+        roi = self.observation_roi
+        if self.drag_start is not None:
+            box = QRectF(self.drag_start, self.drag_end).normalized()
+            roi = box.left(), box.top(), box.right(), box.bottom()
+        if roi is not None:
+            x0, y0, x1, y1 = roi
+            sx, sy = area.width() / self.image.width(), area.height() / self.image.height()
+            painter.setPen(QPen(QColor("#60ddff"), 2, Qt.PenStyle.DashLine))
+            painter.drawRect(QRectF(area.left() + x0 * sx, area.top() + y0 * sy,
+                                    (x1 - x0) * sx, (y1 - y0) * sy))
         if self.reference is not None:
             u, v = self.reference
             point = QPointF(area.left() + (u + 0.5) * area.width() / self.image.width(),
@@ -235,17 +271,46 @@ class CameraView(QWidget):
             painter.drawLine(point + QPointF(0, -12), point + QPointF(0, 12))
 
     def mousePressEvent(self, event):
-        if not self.allow_reference or self.image.isNull():
+        if self.image.isNull() or event.button() != Qt.MouseButton.LeftButton:
             return
         area = self.image_rect()
         point = event.position()
         if not area.contains(point):
+            return
+        if self.selecting_observation:
+            self.drag_start = self.drag_end = self.image_point(point, area)
+            self.update()
+            return
+        if not self.allow_reference:
             return
         self.manual_reference = (
             min(self.image.width() - 1, int((point.x() - area.left()) * self.image.width() / area.width())),
             min(self.image.height() - 1, int((point.y() - area.top()) * self.image.height() / area.height())),
         )
         self.reference_changed.emit(self.manual_reference)
+        self.update()
+
+    def image_point(self, point, area):
+        x = (point.x() - area.left()) * self.image.width() / area.width()
+        y = (point.y() - area.top()) * self.image.height() / area.height()
+        return QPointF(min(max(0, x), self.image.width()), min(max(0, y), self.image.height()))
+
+    def mouseMoveEvent(self, event):
+        if self.drag_start is not None and not self.image.isNull():
+            self.drag_end = self.image_point(event.position(), self.image_rect())
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self.drag_start is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self.image.isNull():
+            self.drag_start = self.drag_end = None
+            return
+        box = QRectF(self.drag_start, self.image_point(event.position(), self.image_rect())).normalized()
+        self.drag_start = self.drag_end = None
+        if box.width() >= 2 and box.height() >= 2:
+            self.observation_selected.emit((floor(box.left()), floor(box.top()),
+                                            ceil(box.right()), ceil(box.bottom())))
         self.update()
 
     def clear_reference(self):
@@ -255,16 +320,21 @@ class CameraView(QWidget):
 
 
 class DebugWindow(QMainWindow):
-    def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None, hsv_path=None):
+    def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None, hsv_path=None,
+                 fixed_hsv=None, fixed_hsv_path=None):
         super().__init__()
         self.setWindowTitle("26EPIAC · 视觉调试台")
         self.resize(1120, 720)
         self.config = config
         self.hsv = hsv
         self.hsv_path = hsv_path
+        self.fixed_hsv_path = fixed_hsv_path or hsv_path
+        self.fixed_pick = False
+        self.active_observation_roi = None
+        self.raw_before_fixed = raw
         self.observing, self.closing = True, False
         self.last_render = None
-        self.worker = VisionWorker(config, self, hsv)
+        self.worker = VisionWorker(config, self, hsv, fixed_hsv)
         self.serial_session = (VisionSession(max_age_s=config["capture"]["max_frame_age_s"],
                                              poll_arm=True, track_send_hz=60)
                                if serial_port else None)
@@ -295,6 +365,7 @@ class DebugWindow(QMainWindow):
         self.tabs.setExpanding(False)
         for _, title, _, _ in PAGES:
             self.tabs.addTab(title)
+        self.tabs.setTabVisible(DYNAMIC_FOLLOW_TAB, False)
         layout.addWidget(self.tabs)
 
         workspace = QHBoxLayout()
@@ -310,6 +381,17 @@ class DebugWindow(QMainWindow):
         preview_head.addWidget(self.frame_stats)
         self.preview = CameraView()
         preview_layout.addLayout(preview_head)
+        self.observation_controls = QWidget()
+        roi_row = QHBoxLayout(self.observation_controls)
+        roi_row.setContentsMargins(0, 0, 0, 0)
+        self.select_roi = QPushButton("框选识别区")
+        self.select_roi.setCheckable(True)
+        self.clear_roi = QPushButton("清除识别区")
+        self.roi_status = self.label("", "muted")
+        roi_row.addWidget(self.select_roi)
+        roi_row.addWidget(self.clear_roi)
+        roi_row.addWidget(self.roi_status, 1)
+        preview_layout.addWidget(self.observation_controls)
         preview_layout.addWidget(self.preview, 1)
         workspace.addWidget(preview_card, 2)
 
@@ -337,11 +419,14 @@ class DebugWindow(QMainWindow):
         layout.addLayout(workspace, 1)
 
         if serial_port:
-            self.tabs.setCurrentIndex(1)  # 串口联调直接进入抓取页，只启动作业相机。
+            self.tabs.setCurrentIndex(FIXED_PICK_TAB)
         self.tabs.currentChanged.connect(self.start_observation)
         self.raw.toggled.connect(self.start_observation)
         self.toggle.clicked.connect(self.toggle_observation)
         self.preview.reference_changed.connect(self.show_reference)
+        self.preview.observation_selected.connect(self.set_observation_roi)
+        self.select_roi.toggled.connect(self.toggle_roi_selection)
+        self.clear_roi.clicked.connect(lambda: self.set_observation_roi(None))
         self.worker.finished.connect(self.worker_finished)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -478,6 +563,15 @@ class DebugWindow(QMainWindow):
                        self.bench_try_z, self.bench_pick, self.bench_release):
             widget.setEnabled(False)
         box.addWidget(self.bench_panel)
+        capture = self.config["capture"]
+        self.fixed_panel = FixedPickPanel(
+            self.serial_session, frame_size=(capture["width"], capture["height"]),
+        )
+        self.fixed_scroll = QScrollArea()
+        self.fixed_scroll.setWidgetResizable(True)
+        self.fixed_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.fixed_scroll.setWidget(self.fixed_panel)
+        box.addWidget(self.fixed_scroll, 4)
         self.ring_panel = RingDebugPanel(self.config, self.serial_session)
         self.ring_panel.changed.connect(self.redraw_ring)
         self.ring_scroll = QScrollArea()
@@ -495,45 +589,99 @@ class DebugWindow(QMainWindow):
 
     def start_observation(self, *_):
         self.stop_bench()
+        self.fixed_panel.deactivate()
         self.ring_panel.clear_measurement()
         mode, _, device, title = PAGES[self.tabs.currentIndex()]
         self.mode = mode
+        fixed_pick = self.tabs.currentIndex() == FIXED_PICK_TAB
+        self.raw.blockSignals(True)
+        if fixed_pick and not self.fixed_pick:
+            self.raw_before_fixed = self.raw.isChecked()
+        elif self.fixed_pick and not fixed_pick:
+            self.raw.setChecked(self.raw_before_fixed)
+        self.fixed_pick = fixed_pick
+        self.fixed_panel.active = self.fixed_pick and self.observing
+        self.select_roi.setChecked(False)
+        self.observation_controls.setVisible(self.fixed_pick)
         self.ring_panel.active = mode == "ring" and self.observing
-        hsv_active = mode == "material" and self.hsv is not None
-        if hsv_active:
-            self.raw.blockSignals(True)
-            self.raw.setChecked(self.hsv.profile.coordinate_space == "raw_image_px")
-            self.raw.blockSignals(False)
-        self.raw.setEnabled(not hsv_active)
-        self.raw.setToolTip("画面类型由 HSV 阈值配置指定" if hsv_active else "")
+        hsv = self.worker.fixed_hsv if self.fixed_pick else self.hsv
+        hsv_path = self.fixed_hsv_path if self.fixed_pick else self.hsv_path
+        hsv_active = mode == "material" and hsv is not None
+        if self.fixed_pick or hsv_active:
+            self.raw.setChecked(self.fixed_pick or hsv.profile.coordinate_space == "raw_image_px")
+        self.raw.blockSignals(False)
+        self.raw.setEnabled(not hsv_active and not self.fixed_pick)
+        self.raw.setToolTip("固定抓取使用原图" if self.fixed_pick else
+                            "画面类型由 HSV 阈值配置指定" if hsv_active else "")
         self.material_profile.setVisible(hsv_active)
         if hsv_active:
-            colors = "、".join(COLORS[key] for key in sorted(self.hsv.profile.colors))
-            profile_name = self.hsv_path.name if self.hsv_path is not None else "HSV 配置"
+            colors = "、".join(COLORS[key] for key in sorted(hsv.profile.colors))
+            profile_name = hsv_path.name if hsv_path is not None else "HSV 配置"
             self.material_profile.setText(f"{profile_name}\n已标定：{colors}")
-            self.material_profile.setToolTip(str(self.hsv_path) if self.hsv_path else "")
-        target_color = self.bench_color.currentData() if mode == "material" else None
-        self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked(), target_color)
+            self.material_profile.setToolTip(str(hsv_path) if hsv_path else "")
+        tracking_page = mode == "material" and not self.fixed_pick
+        target_color = self.bench_color.currentData() if tracking_page else None
+        self.generation = self.worker.select(mode if self.observing else None, self.raw.isChecked(), target_color,
+                                             fixed=self.fixed_pick)
+        self.active_observation_roi = None
         self.last_render = None
-        self.preview.allow_reference = mode == "material"
+        self.refresh_observation_roi()
+        self.preview.allow_reference = tracking_page
         capture = self.config["capture"]
         self.preview.default_reference = (
-            (capture["width"] // 2, capture["height"] // 2) if mode == "material" else None
+            (capture["width"] // 2, capture["height"] // 2) if tracking_page else None
         )
         self.clear_reference.setText("恢复画面中心" if mode == "material" else "清除参考点")
         self.preview.clear_reference()
         self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
-        if mode == "material":
+        if tracking_page:
             title = "传统 HSV 物料识别" if hsv_active else "YOLO 物料识别"
             if self.serial_link is not None:
                 title += " · STM32 抓取联调"
         self.results_title.setText(title)
         self.result_pages.setCurrentIndex(0 if mode == "qr" else 1)
-        self.bench_panel.setVisible(mode == "material")
+        self.bench_panel.setVisible(tracking_page)
+        self.fixed_scroll.setVisible(self.fixed_pick)
         self.ring_scroll.setVisible(mode == "ring")
-        self.reference_label.setVisible(mode == "material")
-        self.clear_reference.setVisible(mode == "material")
+        self.reference_label.setVisible(tracking_page)
+        self.clear_reference.setVisible(tracking_page)
         self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
+
+    def toggle_roi_selection(self, enabled):
+        self.preview.select_observation(enabled)
+        self.fixed_panel.editing_roi = enabled
+        self.fixed_panel.refresh_controls()
+        self.refresh_observation_roi()
+
+    def set_observation_roi(self, roi):
+        if self.select_roi.isEnabled():
+            self.fixed_panel.set_recognition_roi(roi)
+        self.select_roi.setChecked(False)
+        self.refresh_observation_roi()
+
+    def refresh_observation_roi(self):
+        panel = self.fixed_panel
+        active = self.fixed_pick and self.observing
+        roi = panel.observation_roi if active else None
+        can_edit = active and not panel.waiting_for_turn and panel.motion is None
+        self.select_roi.setEnabled(can_edit)
+        self.clear_roi.setEnabled(can_edit and roi is not None)
+        if not can_edit:
+            self.select_roi.setChecked(False)
+        if self.select_roi.isChecked():
+            self.roi_status.setText("按住左键拖框")
+        elif active:
+            self.roi_status.setText("框内识别" if roi is not None else "全图识别")
+        else:
+            self.roi_status.setText("开始识别后可框选")
+        if self.preview.observation_roi != roi:
+            self.preview.observation_roi = roi
+            self.preview.update()
+        if self.fixed_pick and roi != self.active_observation_roi:
+            self.active_observation_roi = roi
+            self.generation = self.worker.select("material" if self.observing else None, True,
+                                                 fixed=True, observation_roi=roi)
+            self.last_render = None
 
     def redraw_ring(self):
         if self.mode == "ring":
@@ -541,7 +689,7 @@ class DebugWindow(QMainWindow):
             self.refresh()
 
     def change_bench_color(self):
-        if self.mode != "material":
+        if self.mode != "material" or self.fixed_pick:
             return
         self.generation = self.worker.select(self.mode if self.observing else None, self.raw.isChecked(),
                                              self.bench_color.currentData())
@@ -588,7 +736,7 @@ class DebugWindow(QMainWindow):
         if self.serial_session is None:
             return
         token = self.bench_token
-        if token is None and force and self.mode == "material" and self.arm_status is not None:
+        if token is None and force and self.mode == "material" and not self.fixed_pick and self.arm_status is not None:
             token = self.arm_status.token
         if token is not None:
             self.serial_session.bench_command(DEBUG_STOP, token)
@@ -623,7 +771,7 @@ class DebugWindow(QMainWindow):
                               min(self.serial_session.max_age_s, TRACK_MAX_AGE_S), color_id=color_id)
         available = enabled and now >= self.bench_command_until
         reference_locked = tracking or moving_z or (enabled and not available)
-        self.preview.allow_reference = self.mode == "material" and not reference_locked
+        self.preview.allow_reference = self.mode == "material" and not self.fixed_pick and not reference_locked
         self.clear_reference.setEnabled(not reference_locked)
         can_prepare = (state in (BENCH_OFF, BENCH_ARMED, BENCH_STOPPED) and bool(status.flags & 1)
                        if qt_direct else state == BENCH_ARMED)
@@ -694,12 +842,20 @@ class DebugWindow(QMainWindow):
         now = monotonic()
         if snapshot is None or snapshot[0] != self.generation:
             self.refresh_bench(now, None)
+            if self.fixed_pick:
+                self.fixed_panel.refresh(now, None, self.arm_status)
+                self.refresh_observation_roi()
             if self.mode == "ring":
                 self.ring_panel.refresh(None)
             return
         _, image, result, fps = snapshot
         current = expire_result(result.copy(), now, self.config["capture"]["max_frame_age_s"])
         self.refresh_bench(now, current)
+        if self.fixed_pick:
+            self.fixed_panel.refresh(now, current, self.arm_status)
+            self.refresh_observation_roi()
+            if snapshot[0] != self.generation:
+                return
         if self.mode == "ring":
             self.ring_panel.refresh(current)
         key = current["frame_id"], current["status"], current["detail"]
@@ -738,7 +894,7 @@ class DebugWindow(QMainWindow):
                 ) or "—")
             return
         detections = result["detections"]
-        hsv = self.mode == "material" and self.hsv is not None
+        hsv = self.mode == "material" and (self.worker.fixed_hsv if self.fixed_pick else self.hsv) is not None
         if hsv:
             detections = sorted(detections, key=lambda item: (item["competition_id"], -item["shape_score"]))
         elif self.mode == "material":
@@ -778,6 +934,7 @@ class DebugWindow(QMainWindow):
         if not self.closing:
             self.closing = True
             self.ring_panel.clear_measurement()
+            self.fixed_panel.deactivate()
             self.stop_bench(force=True)
             self.timer.stop()
             self.centralWidget().setEnabled(False)
@@ -833,6 +990,11 @@ def main():
         config = load_config(args.config, material_hsv=hsv_path is not None)
         space = "raw_image_px" if args.raw else "undistorted_image_px"
         hsv = load_hsv_detector(hsv_path, config["capture"], space) if hsv_path is not None else None
+        fixed_hsv_path = hsv_path or material_profile_path(argparse.Namespace())
+        fixed_hsv = hsv
+        if fixed_hsv is None:
+            profile = HsvProfile.load(fixed_hsv_path)
+            fixed_hsv = load_hsv_detector(fixed_hsv_path, config["capture"], profile.coordinate_space)
     except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
         parser.exit(1, f"无法读取视觉配置：{exc}\n")
     if args.device is not None:
@@ -851,7 +1013,8 @@ def main():
         app.setFont(QFont("Noto Sans CJK SC", 10))
     app.setStyleSheet(STYLES)
     window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port,
-                         serial_debug=args.serial_debug, hsv=hsv, hsv_path=hsv_path)
+                         serial_debug=args.serial_debug, hsv=hsv, hsv_path=hsv_path,
+                         fixed_hsv=fixed_hsv, fixed_hsv_path=fixed_hsv_path)
     window.show()
     return app.exec()
 

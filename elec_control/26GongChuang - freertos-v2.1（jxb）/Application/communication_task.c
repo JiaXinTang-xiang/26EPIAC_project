@@ -593,11 +593,12 @@ static void ArmLink_SendSetupStatus(uint32_t now)
     uint8_t payload[4];
     Vision_PutU16(payload, setup_id);
     payload[2] = setup_result;
-    payload[3] = 0U;
+    payload[3] = ARM_QT_BENCH_MODE ? VISION_SETUP_FIXED : 0U;
+    if (ArmBench_FixedLoad()) payload[3] |= VISION_SETUP_FIXED_LOAD;
     if (ARM_QT_BENCH_MODE && job == JOB_IDLE && setup_result != SETUP_BUSY &&
         ArmBench_SetupReady())
     {
-        payload[3] = 1U;
+        payload[3] |= 1U;
         if (ArmLink_SetupBaseReady(now)) payload[3] |= 2U;
     }
     (void)ArmLink_SendVision(VISION_SETUP_STATUS, payload, sizeof(payload));
@@ -625,7 +626,10 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint32_t now)
     {
         setup_id = request;
         setup_result = SETUP_REJECTED;
-        if (ARM_QT_BENCH_MODE && job == JOB_IDLE && ArmBench_SetupReady())
+        if (ARM_QT_BENCH_MODE && job == JOB_IDLE && ArmBench_SetupReady() &&
+            (action < SETUP_FIXED_VIEW ||
+             (!tray_startup_pending && now - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS &&
+              (!ArmLink_PeerFresh(now) || peer == LINK_IDLE || peer == LINK_NOT_READY || peer == LINK_STOPPED))))
         {
             if (action == SETUP_NUDGE)
             {
