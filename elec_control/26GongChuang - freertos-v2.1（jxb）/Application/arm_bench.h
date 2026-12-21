@@ -42,11 +42,14 @@ const ArmBenchStatus *ArmBench_GetStatus(void);
 /* 放置台架，同一通信任务调用。角度为度，伸出及从回零位下降为毫米。
  * 例如 SETUP_PLACE 使用指定水平点和放置下降量，抬起后报告 SETUP_DONE。 */
 uint8_t ArmBench_SetupReady(void);
+/* SETUP_PARK_VIEW 完成后，检查实测三轴是否仍保持该次对车姿态。同一通信任务调用。 */
+uint8_t ArmBench_AtParkingView(void);
 typedef struct {
     float yaw, out, down;
 } ArmBenchPose;
+/* 执行台架点位。托盘动作传 1~3 号仓，其余动作传 0。now 使用 HAL 毫秒计时。 */
 uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
-                           const ArmBenchPose *custom, uint32_t now);
+                           const ArmBenchPose *custom, uint8_t tray_slot, uint32_t now);
 uint8_t ArmBench_SetClaw(uint8_t open);
 uint8_t ArmBench_SetupStatus(void);
 uint8_t ArmBench_FixedLoad(void);

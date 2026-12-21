@@ -10,12 +10,14 @@ class ParkingControl:
     def __init__(self):
         self.translation = [None, None]
         self.rotation = None
+        self.reset_attempts()
+
+    def reset_attempts(self):
         self.previous = None
         self.attempts = 0
-        self.near = False
         self.stagnant = 0
 
-    def next_move(self, error):
+    def next_move(self, error, *, align_heading=True):
         u, v, angle = error
         distance = math.hypot(u, v)
         if self.previous:
@@ -37,12 +39,7 @@ class ParkingControl:
             self.previous = None
         if self.stagnant >= 2:
             raise ValueError("点动后目标变化太小")
-        if distance <= 10:
-            self.near = True
-        if self.near and angle is not None and abs(angle) > 1.0:
-            axis = 2
-            ticks = 4 * (1 + self.stagnant) if self.rotation is None else -0.75 * angle / self.rotation
-        elif distance > 3.0:
+        if distance > 3.0:
             missing = next((axis for axis, value in enumerate(self.translation) if value is None), None)
             if missing is not None:
                 axis, ticks = missing, 4 * (1 + self.stagnant)
@@ -53,8 +50,11 @@ class ParkingControl:
                 move = np.linalg.solve(matrix, -np.array((u, v)))
                 axis = int(np.argmax(np.abs(move)))
                 ticks = 0.75 * float(move[axis])
-        elif angle is None:
+        elif align_heading and angle is None:
             return "angle", 0
+        elif align_heading and abs(angle) > 1.0:
+            axis = 2
+            ticks = 4 * (1 + self.stagnant) if self.rotation is None else -0.75 * angle / self.rotation
         else:
             return None, 0
         if self.attempts >= 28:

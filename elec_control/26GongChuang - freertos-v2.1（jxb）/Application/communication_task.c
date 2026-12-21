@@ -580,12 +580,18 @@ static void ArmLink_EchoReport(uint8_t result)
     (void)ArmLink_SendVision(VISION_ECHO_REPORT, payload, sizeof(payload));
 }
 
-/* 调试点动要求空爪、两轴收起、云台静止，底盘准备后才转发。 */
+/* 台架短步可在已到位的对车姿态执行，工位间行驶仍使用收拢姿态。 */
+static uint8_t ArmLink_SetupPoseHeld(void)
+{
+    return Claw_GetState() == CLAW_STATE_OPEN &&
+           ((ArmLink_AxesStowed() && ArmLink_GimbalAt(ARM_BENCH_OBSERVE_ANGLE_DEG)) ||
+            (Arm_HomingSucceeded() && ArmLink_GimbalHolding() && ArmBench_AtParkingView()));
+}
+
 static uint8_t ArmLink_SetupBaseReady(uint32_t now)
 {
     return setup_base_seen && now - setup_base_ready_ms <= LINK_FRESH_MS &&
-           ArmLink_CanTravel() && ArmLink_GimbalAt(ARM_BENCH_OBSERVE_ANGLE_DEG) &&
-           Claw_GetState() == CLAW_STATE_OPEN && !tray_startup_pending &&
+           ArmLink_SetupPoseHeld() && !tray_startup_pending &&
            HAL_GetTick() - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS;
 }
 
@@ -623,11 +629,13 @@ static void ArmLink_StopSetup(void)
 
 static void ArmLink_SetupCommand(const uint8_t *data, uint8_t len, uint32_t now)
 {
+    if (len < VISION_SETUP_LEN) return;
     uint16_t request = Vision_GetU16(data);
     uint8_t action = data[2];
-    if (len != VISION_SETUP_LEN &&
-        !(action == SETUP_FIXED_GRAB && len == VISION_SETUP_GRAB_LEN) &&
-        !(action == SETUP_FIXED_STORE && len == VISION_SETUP_STORE_LEN))
+    const uint8_t tray_action = action >= SETUP_TRAY_SELECT && action <= SETUP_TRAY_STORE;
+    const uint8_t custom_pose = (action == SETUP_FIXED_GRAB && len == VISION_SETUP_GRAB_LEN) ||
+                                (action == SETUP_FIXED_STORE && len == VISION_SETUP_STORE_LEN);
+    if (len != (tray_action ? VISION_SETUP_TRAY_LEN : VISION_SETUP_LEN) && !custom_pose)
         return;
     if (action == SETUP_STOP)
         ArmLink_StopSetup();
@@ -669,7 +677,8 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint8_t len, uint32_t now)
                 setup_result = ArmBench_SetupStart(action, Vision_GetI16(data + 3) / 100.0f,
                                                    Vision_GetU16(data + 5) / 100.0f,
                                                    Vision_GetU16(data + 7) / 100.0f,
-                                                   len == VISION_SETUP_LEN ? NULL : &custom, now);
+                                                   custom_pose ? &custom : NULL,
+                                                   tray_action ? data[9] : 0U, now);
             }
         }
     }
@@ -696,8 +705,7 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
         (void)ArmLink_SendVision(VISION_LIGHT_ACK, reply, sizeof(reply));
         return;
     }
-    if (cmd == VISION_SETUP && (len == VISION_SETUP_LEN || len == VISION_SETUP_GRAB_LEN ||
-                               len == VISION_SETUP_STORE_LEN))
+    if (cmd == VISION_SETUP)
     {
         ArmLink_SetupCommand(data, len, now);
         return;
@@ -817,7 +825,7 @@ static void ArmLink_VisionPoll(uint32_t now)
             setup_result = SETUP_FAULT;
         }
         else if (!setup_base_stopping &&
-                 (now - host_binary_ms > ARM_BENCH_Z_HEARTBEAT_MS || !ArmLink_CanTravel()))
+                 (now - host_binary_ms > ARM_BENCH_Z_HEARTBEAT_MS || !ArmLink_SetupPoseHeld()))
             ArmLink_StopSetup();
     }
     uint8_t task = VISION_IDLE;
@@ -1296,7 +1304,8 @@ void Communication_task(void *pvParameters)
             Link_Send(&huart5, type, job == JOB_IDLE ? 0U : job_id,
                       job == JOB_IDLE || type == LINK_QR_READY ? 0U : station);
             if (ARM_QT_BENCH_MODE && job == JOB_IDLE && !tray_startup_pending &&
-                last_tx - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS && ArmLink_CanTravel())
+                last_tx - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS &&
+                (ArmLink_CanTravel() || ArmLink_SetupPoseHeld()))
                 Link_Send(&huart5, LINK_SETUP_STILL, 0U, 0U);
             /* 串口屏无需先按键，空闲时跟随底盘每次状态广播刷新。 */
             if (job == JOB_IDLE && chassis_imu_stage != LINK_IMU_UNREPORTED)

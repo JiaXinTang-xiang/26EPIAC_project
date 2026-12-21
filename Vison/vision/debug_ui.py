@@ -8,8 +8,8 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from PySide6.QtCore import QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen
+from PySide6.QtCore import QEvent, QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel,
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
@@ -213,6 +213,7 @@ class CameraView(QWidget):
         super().__init__()
         self.setMinimumSize(410, 308)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.image = QImage()
         self.default_reference = None
         self.manual_reference = None
@@ -286,7 +287,10 @@ class CameraView(QWidget):
             painter.drawLine(point + QPointF(0, -12), point + QPointF(0, 12))
 
     def mousePressEvent(self, event):
-        if self.image.isNull() or event.button() != Qt.MouseButton.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self.setFocus()
+        if self.image.isNull():
             return
         area = self.image_rect()
         point = event.position()
@@ -613,8 +617,14 @@ class DebugWindow(QMainWindow):
         self.fixed_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.fixed_scroll.setWidget(self.fixed_panel)
         box.addWidget(self.fixed_scroll, 4)
-        self.ring_panel = RingDebugPanel(self.config, self.serial_session)
+        self.ring_panel = RingDebugPanel(
+            self.config, self.serial_session, light=self.light, tray_pose=self.fixed_panel.store_point,
+        )
         self.ring_panel.changed.connect(self.redraw_ring)
+        self.preview.installEventFilter(self)
+        self.ring_stop_shortcut = QShortcut(QKeySequence("Esc"), self)
+        self.ring_stop_shortcut.setAutoRepeat(False)
+        self.ring_stop_shortcut.activated.connect(self.ring_panel.stop_motion)
         self.ring_scroll = QScrollArea()
         self.ring_scroll.setWidgetResizable(True)
         self.ring_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -648,6 +658,7 @@ class DebugWindow(QMainWindow):
         self.select_roi.setChecked(False)
         self.observation_controls.setVisible(self.fixed_pick)
         self.ring_panel.active = mode == "ring" and self.observing
+        self.ring_stop_shortcut.setEnabled(self.ring_panel.active)
         hsv = self.worker.fixed_hsv if self.fixed_pick else self.hsv
         hsv_path = self.fixed_hsv_path if self.fixed_pick else self.hsv_path
         hsv_active = mode == "material" and hsv is not None
@@ -807,6 +818,20 @@ class DebugWindow(QMainWindow):
         if self.mode == "ring":
             self.last_render = None
             self.refresh()
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.KeyPress and watched is self.preview and self.mode == "ring"
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            directions = {
+                Qt.Key.Key_W: 1, Qt.Key.Key_S: 2, Qt.Key.Key_A: 3, Qt.Key.Key_D: 4,
+                Qt.Key.Key_Q: 5, Qt.Key.Key_E: 6,
+            }
+            direction = directions.get(event.key())
+            if direction is not None:
+                if not event.isAutoRepeat():
+                    self.ring_panel.move_base_by_key(direction)
+                return True
+        return super().eventFilter(watched, event)
 
     def change_bench_color(self):
         if self.mode != "material" or self.fixed_pick:

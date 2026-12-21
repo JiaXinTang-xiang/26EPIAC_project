@@ -35,6 +35,10 @@ ClawState_t Claw_GetState(void);
    HAL_OK 表示目标已下发，PWM 持续输出以保持位置。 */
 HAL_StatusTypeDef Tray_MoveTo(int16_t relative_deg);
 
+/* 将 1、2、3 号仓转到取放口，分别对应原料调试从上电开始的三次入仓位置。
+   调用前收起机械臂，成功后等待 TRAY_AFTER_PLACE_WAIT_MS 再伸出。 */
+HAL_StatusTypeDef Tray_SelectSlot(uint8_t slot);
+
 /* 从当前指令角走90度，下一步超出舵机行程时反向。 */
 HAL_StatusTypeDef Tray_Step90(void);
 

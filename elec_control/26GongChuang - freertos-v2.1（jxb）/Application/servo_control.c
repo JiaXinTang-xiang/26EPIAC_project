@@ -75,6 +75,13 @@ HAL_StatusTypeDef Tray_MoveTo(int16_t relative_deg)
     return status;
 }
 
+HAL_StatusTypeDef Tray_SelectSlot(uint8_t slot)
+{
+    static const int16_t angles[] = {-180, 0, -90};
+    if (slot < 1U || slot > 3U) return HAL_ERROR;
+    return Tray_MoveTo(angles[slot - 1U]);
+}
+
 HAL_StatusTypeDef Tray_Step90(void)
 {
     if (!tray_target_valid) return HAL_ERROR;

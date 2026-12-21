@@ -47,7 +47,8 @@ static uint8_t Vision_LengthValid(uint8_t cmd, uint8_t len)
     case VISION_ACK: return len == 4U;
     case VISION_DEBUG: return len == 4U || len == 6U;
     case VISION_SETUP:
-        return len == VISION_SETUP_LEN || len == VISION_SETUP_GRAB_LEN || len == VISION_SETUP_STORE_LEN;
+        return len == VISION_SETUP_LEN || len == VISION_SETUP_TRAY_LEN ||
+               len == VISION_SETUP_GRAB_LEN || len == VISION_SETUP_STORE_LEN;
     case VISION_LIGHT: return len == VISION_LIGHT_LEN || len == VISION_LIGHT_BRIGHTNESS_LEN;
     case VISION_QR: return len == 15U;
     case VISION_MATERIAL: case VISION_RING: return len >= 4U && (len - 4U) % 5U == 0U;

@@ -89,7 +89,7 @@ class RingConfirmation:
 
 
 def station_angle(centers):
-    """用 1→3 的方向，要求 2 号在两端之间且接近连线。"""
+    """验证三个靶的相对位置，再拟合 1→3 方向的直线。"""
     if not all(number in centers for number in (1, 2, 3)):
         return None
     line = np.subtract(centers[3], centers[1])
@@ -101,7 +101,10 @@ def station_angle(centers):
     distance = abs(line[0] * offset[1] - line[1] * offset[0]) / span
     if not 0.15 < fraction < 0.85 or distance > max(2, 0.04 * span):
         return None
-    return math.degrees(math.atan2(line[1], line[0]))
+    points = np.array([centers[number] for number in (1, 2, 3)], np.float32)
+    vx, vy, _, _ = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01).ravel()
+    angle = math.degrees(math.atan2(vy, vx))
+    return angle if vx * line[0] + vy * line[1] >= 0 else angle_delta(angle + 180, 0)
 
 
 def angle_delta(angle, reference):
