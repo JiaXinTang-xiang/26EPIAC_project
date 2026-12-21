@@ -23,6 +23,7 @@ static float z_target_mm, z_return_mm, trial_origin_mm;
 static uint8_t Bench_UpdateTargets(float yaw_delta, float out_delta);
 static uint32_t z_step_ms, host_ms, still_ms, pick_request_ms;
 static int16_t still_du, still_dv;
+static int16_t track_previous_du, track_previous_dv;
 static uint8_t z_grab, still_started;
 static enum { BENCH_PREP_STOW, BENCH_PREP_TURN, BENCH_PREP_AXES } prepare_step;
 static enum { SETUP_IDLE, SETUP_STOW, SETUP_TURN, SETUP_MOVE, SETUP_LOWER, SETUP_WAIT, SETUP_RAISE,
@@ -205,12 +206,8 @@ static void Bench_PollPrepare(void)
     }
 }
 
-uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
+static void Bench_StartTracking(uint8_t axes, uint32_t now)
 {
-    Bench_ReadPose();
-    if (axes > ARM_BENCH_YAW_ONLY ||
-        (status.state != ARM_BENCH_READY && status.state != ARM_BENCH_Z_HELD) ||
-        !Bench_Settled() || !status.pose_valid) return 0U;
     selected_axes = axes;
     /* 按跟随开始时的驱动器圈数限制云台目标，避免越过角度边界时换圈。 */
     const float yaw_absolute = -g_gimbal_motion.target_pos * BENCH_RAD_TO_DEG;
@@ -221,7 +218,17 @@ uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
     status.state = ARM_BENCH_FOLLOW;
     status.reason = ARM_BENCH_NO_REASON;
     status.z_error = 0U;
+    status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
     Bench_ResetPid();
+}
+
+uint8_t ArmBench_Start(uint8_t axes, uint32_t now)
+{
+    Bench_ReadPose();
+    if (axes > ARM_BENCH_YAW_ONLY ||
+        (status.state != ARM_BENCH_READY && status.state != ARM_BENCH_Z_HELD) ||
+        !Bench_Settled() || !status.pose_valid) return 0U;
+    Bench_StartTracking(axes, now);
     return 1U;
 }
 
@@ -343,6 +350,12 @@ void ArmBench_SetupStop(void)
     if (setup_result != SETUP_BUSY) return;
     if (Arm_IsBusy()) Arm_RequestMotionStop();
     if (!Bench_YawReady()) Gimbal_RequestMotionStop();
+    if (ArmBench_Tracking())
+    {
+        status.state = ARM_BENCH_STOPPED;
+        status.vision = (VisionTrackSample){0U, 0U, 0, 0, VISION_WAITING};
+        Bench_ResetPid();
+    }
     setup_step = SETUP_IDLE;
     setup_result = SETUP_STOPPED;
 }
@@ -370,12 +383,15 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
     const uint8_t store_preview = action == SETUP_FIXED_STORE_PREVIEW;
     const uint8_t store_motion = action == SETUP_FIXED_STORE || store_preview;
     const uint8_t fixed_view = action == SETUP_FIXED_VIEW || action == SETUP_FIXED_VIEW_CUSTOM;
+    const uint8_t track_grab = action == SETUP_FIXED_TRACK_GRAB;
+    const uint8_t grabbing = action == SETUP_FIXED_GRAB || track_grab;
     const uint8_t recover_view = fixed_view && arm_motion_state == ARM_MOTION_ERROR &&
                                  setup_result != SETUP_BUSY && status.pose_valid && Bench_YawReady() &&
                                  !status.z_held && !ArmBench_Tracking() && !Bench_MovingZ() &&
                                  status.state != ARM_BENCH_PREPARING && Claw_GetState() == CLAW_STATE_OPEN;
     if ((!ArmBench_SetupReady() && !recover_view) || action < SETUP_VIEW || action == SETUP_NUDGE ||
-        (action > SETUP_FIXED_VIEW_CUSTOM && action != SETUP_PARK_VIEW && !tray_action && !store_preview) ||
+        (action > SETUP_FIXED_VIEW_CUSTOM && action != SETUP_PARK_VIEW && !tray_action && !store_preview &&
+         !track_grab) ||
         (fixed_load && action != SETUP_FIXED_STORE && action != SETUP_TRAY_STORE &&
          action != SETUP_CLAW && !store_preview) ||
         (tray_action && (tray_slot < 1U || tray_slot > 3U)))
@@ -410,7 +426,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
              (down <= ARM_PICK_PLACE_OBSERVE_DOWN_MM ||
               !Arm_PositionValid(out, ARM_PICK_PLACE_OBSERVE_DOWN_MM))) ||
             ((action == SETUP_PLACE || action == SETUP_TRAY_STORE) && Claw_GetState() != CLAW_STATE_CLOSED) ||
-            ((action == SETUP_PICK || action == SETUP_FIXED_POINT || action == SETUP_FIXED_GRAB ||
+            ((action == SETUP_PICK || action == SETUP_FIXED_POINT || grabbing ||
               action == SETUP_PARK_VIEW || action == SETUP_TRAY_SELECT || action == SETUP_TRAY_PICK) &&
              Claw_GetState() != CLAW_STATE_OPEN))
             return SETUP_REJECTED;
@@ -421,11 +437,14 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
             setup_step = SETUP_STOW;
         if (tray_action)
             setup_step = SETUP_SELECT_TRAY;
-        else if (action == SETUP_FIXED_GRAB)
+        else if (grabbing)
         {
             const float lift = custom != NULL ? custom->down : 0.0f;
             if (!Bench_AtSetupXY(yaw, out) || status.down_mm > down + 0.2f ||
                 lift > down || !Arm_PositionValid(0.0f, lift))
+                return SETUP_REJECTED;
+            if (track_grab && (setup_action != SETUP_FIXED_POINT || setup_result != SETUP_DONE ||
+                               fabsf(status.down_mm - setup_down) > 0.2f))
                 return SETUP_REJECTED;
             grab_lift_down = lift;
             setup_step = SETUP_LOWER;
@@ -463,6 +482,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
     setup_tray_turning = 0U;
     setup_tick = host_ms = now;
     setup_result = SETUP_BUSY;
+    if (track_grab) Bench_StartTracking(ARM_BENCH_XY, now);
     return setup_result;
 }
 
@@ -705,6 +725,11 @@ void ArmBench_Stop(uint8_t reason)
     if (setup_result == SETUP_BUSY)
     {
         ArmBench_SetupStop();
+        if (reason != ARM_BENCH_NO_REASON)
+        {
+            status.reason = reason;
+            setup_result = SETUP_FAULT;
+        }
         return;
     }
     if (!ArmBench_Active()) return;
@@ -830,7 +855,7 @@ static uint8_t Bench_UpdateTargets(float yaw_delta, float out_delta)
 void ArmBench_Poll(uint32_t now)
 {
     Bench_ReadPose();
-    if (setup_result == SETUP_BUSY)
+    if (setup_result == SETUP_BUSY && !ArmBench_Tracking())
     {
         Bench_PollSetup(now);
         return;
@@ -852,6 +877,11 @@ void ArmBench_Poll(uint32_t now)
         return;
     }
     if (!ArmBench_Tracking()) return;
+    if (setup_result == SETUP_BUSY && (!status.pose_valid || now - host_ms > ARM_BENCH_Z_HEARTBEAT_MS))
+    {
+        ArmBench_Stop(status.pose_valid ? ARM_BENCH_TIMEOUT : ARM_BENCH_MOTION_FAULT);
+        return;
+    }
     Bench_ExpirePick(now);
     if (status.vision.status == VISION_OK &&
         now - last_receive + (uint32_t)status.vision.age_ms > ARM_BENCH_SAMPLE_MAX_AGE_MS)
@@ -913,6 +943,39 @@ static void Bench_CheckPendingPick(const VisionTrackSample *sample, uint32_t now
     }
 }
 
+static void Bench_CheckFixedTrackPick(const VisionTrackSample *sample, uint32_t now)
+{
+    const int du = sample->du - still_du;
+    const int dv = sample->dv - still_dv;
+    const int prev_du = sample->du - track_previous_du;
+    const int prev_dv = sample->dv - track_previous_dv;
+    const int tolerance_sq = ARM_BENCH_STILL_PX * ARM_BENCH_STILL_PX;
+    if (!status.aligned_frames || du * du + dv * dv > tolerance_sq ||
+        prev_du * prev_du + prev_dv * prev_dv > tolerance_sq)
+    {
+        still_du = sample->du;
+        still_dv = sample->dv;
+        status.aligned_frames = 0U;
+    }
+    track_previous_du = sample->du;
+    track_previous_dv = sample->dv;
+    if (++status.aligned_frames < 3U) return;
+    if (!Arm_PositionValid(status.out_mm, setup_down) ||
+        status.down_mm > setup_down + 0.2f || Claw_GetState() != CLAW_STATE_OPEN)
+    {
+        ArmBench_Stop(ARM_BENCH_MOTION_FAULT);
+        return;
+    }
+
+    /* 用追踪后的实际 XY，沿用固定抓取的 Z、夹爪和收臂流程。 */
+    setup_yaw = status.yaw_deg;
+    setup_out = status.out_mm;
+    setup_action = SETUP_FIXED_GRAB;
+    setup_step = SETUP_LOWER;
+    setup_tick = now;
+    status.state = ARM_BENCH_STOPPED;
+}
+
 void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now)
 {
     if (!ArmBench_Tracking()) return;
@@ -963,7 +1026,17 @@ void ArmBench_Sample(const VisionTrackSample *sample, uint32_t now)
 
     if (fabsf(yaw_error) <= ARM_BENCH_DEADBAND_PX && fabsf(out_error) <= ARM_BENCH_DEADBAND_PX)
     {
-        if (!was_settled || now - settled_ms < sample->age_ms) return;
+        if (!was_settled || now - settled_ms < sample->age_ms)
+        {
+            if (setup_action == SETUP_FIXED_TRACK_GRAB && setup_result == SETUP_BUSY)
+                Bench_ResetPid();
+            return;
+        }
+        if (setup_action == SETUP_FIXED_TRACK_GRAB && setup_result == SETUP_BUSY)
+        {
+            Bench_CheckFixedTrackPick(sample, now);
+            return;
+        }
         if (status.aligned_frames < 3U) ++status.aligned_frames;
         if (status.aligned_frames >= 3U) status.state = ARM_BENCH_ALIGNED;
         Bench_CheckPendingPick(sample, now);

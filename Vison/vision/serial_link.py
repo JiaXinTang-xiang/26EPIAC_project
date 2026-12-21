@@ -10,7 +10,8 @@ from Vison.vision.uart_protocol import (
     CMD_QUERY, CMD_RING_MEASURE, CMD_RING_MEASURE_ACK, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP,
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
-    CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_FIXED_GRAB, SETUP_FIXED_STORE, SETUP_GRAB_HEIGHT,
+    CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_FIXED_GRAB, SETUP_FIXED_STORE, SETUP_FIXED_TRACK_GRAB,
+    SETUP_GRAB_HEIGHT,
     SETUP_STATUS, SETUP_STOP, SETUP_STORE_POSE, SETUP_TRAY_PICK, SETUP_TRAY_SELECT, SETUP_TRAY_SLOT, SETUP_TRAY_STORE,
     CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_BRIGHTNESS_COMMAND, LIGHT_ACK,
 )
@@ -40,6 +41,7 @@ class VisionSession:
         self.arm_poll_next = 0.0
         self.reference = None
         self.track_color = 1
+        self.track_space = "undistorted_image_px"
         self.ring_request_id = 0
         self.ring_pending = None
         self.ring_ack = None
@@ -49,10 +51,11 @@ class VisionSession:
         self.light_request_id = 0
         self.light_pending = self.light_ack = None
 
-    def set_reference(self, point, *, color_id=1):
+    def set_reference(self, point, *, color_id=1, coordinate_space="undistorted_image_px"):
         with self.lock:
             self.reference = point
             self.track_color = color_id
+            self.track_space = coordinate_space
 
     def status_snapshot(self):
         with self.lock:
@@ -82,11 +85,12 @@ class VisionSession:
         with self.lock:
             if action == SETUP_STOP:
                 self.controls.clear()
+                self.reference = None
                 self.setup_stop = pack_frame(CMD_SETUP, SETUP_COMMAND.pack(self.setup_id, action, 0, 0, 0))
             else:
                 self.setup_id = self.setup_id % 65535 + 1
                 payload = SETUP_COMMAND.pack(self.setup_id, action, yaw, out, down)
-                if action == SETUP_FIXED_GRAB and lift_height is not None:
+                if action in (SETUP_FIXED_GRAB, SETUP_FIXED_TRACK_GRAB) and lift_height is not None:
                     payload += SETUP_GRAB_HEIGHT.pack(lift_height)
                 elif action == SETUP_FIXED_STORE and store_pose is not None:
                     payload += SETUP_STORE_POSE.pack(*store_pose)
@@ -237,7 +241,7 @@ class VisionSession:
         if request.mode == "track":
             interval = self.track_interval
             sample = track_sample(result, self.reference, now, min(self.max_age_s, TRACK_MAX_AGE_S),
-                                  color_id=self.track_color)
+                                  color_id=self.track_color, coordinate_space=self.track_space)
             status, frame_id = sample[:2]
             if status == OK:
                 if frame_id == self.last_track_frame_id and not poll:

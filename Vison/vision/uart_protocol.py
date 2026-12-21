@@ -30,6 +30,7 @@ SETUP_CLAW_OPEN, SETUP_CLAW_CLOSE = 14, 15
 SETUP_PARK_VIEW = 16
 SETUP_TRAY_SELECT, SETUP_TRAY_PICK, SETUP_TRAY_STORE = range(17, 20)
 SETUP_FIXED_STORE_PREVIEW = 20
+SETUP_FIXED_TRACK_GRAB = 21
 SETUP_BUSY, SETUP_DONE, SETUP_REJECTED, SETUP_FAULT, SETUP_STOPPED = range(5)
 SETUP_ARM_READY, SETUP_BASE_READY = 1, 2
 SETUP_FIXED, SETUP_FIXED_LOAD = 1 << 2, 1 << 3
@@ -49,6 +50,8 @@ BENCH_OFF, BENCH_ARMED, BENCH_PREPARING, BENCH_READY, BENCH_FOLLOW, BENCH_ALIGNE
 BENCH_DESCENDING, BENCH_AT_DEPTH, BENCH_RAISING, BENCH_PICK_DONE, BENCH_RELEASING = range(8, 13)
 BENCH_Z_HELD, BENCH_Z_RESET_WAIT = 13, 14
 BENCH_MANUAL_Z_FLAG, BENCH_Z_HELD_FLAG = 0x40, 0x80  # 状态帧 aligned_frames 字节
+BENCH_FIXED_TRACK_FLAG = 0x20
+BENCH_ALIGNED_COUNT_MASK = 0x1F
 BENCH_HAS_Z, BENCH_PICK_PENDING, BENCH_CLAW_OPEN = 1 << 3, 1 << 4, 1 << 5
 BENCH_QT_DIRECT = 1 << 6
 BENCH_DEFAULT_DEPTH = 0xFFFF
@@ -195,12 +198,12 @@ def choose_track_target(targets, score=None):
     return None
 
 
-def track_sample(result, reference, now, max_age_s, *, color_id=1):
-    """返回指定颜色目标的矫正图偏差；默认红色，失效时坐标为零。"""
+def track_sample(result, reference, now, max_age_s, *, color_id=1, coordinate_space="undistorted_image_px"):
+    """返回指定图像坐标系中的目标偏差，失效时坐标为零。"""
     if result.get("status") != "detected_coarse":
         return STATUS_CODES.get(result.get("status"), WAITING), 0, 0, 0, 0
     if (not result.get("valid") or reference is None
-            or result.get("coordinate_space") != "undistorted_image_px"):
+            or result.get("coordinate_space") != coordinate_space):
         return INVALID, 0, 0, 0, 0
     timestamp = result.get("read_time_monotonic_s")
     frame_id = result.get("frame_id")

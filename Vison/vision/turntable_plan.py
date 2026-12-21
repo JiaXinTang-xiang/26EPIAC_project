@@ -7,6 +7,7 @@ from math import atan2, dist, pi
 POINTS = ("下", "左", "右")
 STILL_PX = 2.0
 TURN_PX = 5.0
+TURNS_BETWEEN_PICKS = 2
 
 
 class TurntablePlan:
@@ -79,11 +80,11 @@ class TurntablePlan:
             self.direction = vote
         self.last_vote = vote
 
-    def next_point(self, color):
+    def next_point(self, color, steps=1):
         for index, point in enumerate(self.order):
             if self.colors.get(point) == color:
-                return self.order[(index + self.direction) % len(self.order)]
+                return self.order[(index + steps * self.direction) % len(self.order)]
         return None
 
-    def advance(self, picked=None):
-        self.colors = {self.next_point(color): color for color in self.colors.values() if color != picked}
+    def advance(self, picked=None, *, steps=1):
+        self.colors = {self.next_point(color, steps): color for color in self.colors.values() if color != picked}

@@ -40,7 +40,7 @@ from Vison.vision.uart_protocol import (
     BENCH_OFF, BENCH_QT_DIRECT, BENCH_RAISING, BENCH_READY, BENCH_RELEASING, BENCH_STOPPED,
     BENCH_MANUAL_Z_FLAG, BENCH_Z_HELD, BENCH_Z_HELD_FLAG, BENCH_Z_RESET_WAIT,
     DEBUG_PICK, DEBUG_PREPARE, DEBUG_RELEASE, DEBUG_RESET_Z, DEBUG_START, DEBUG_STOP, DEBUG_TRY_Z,
-    OK, TRACK_MAX_AGE_S, track_sample,
+    OK, SETUP_FIXED_TRACK_GRAB, TRACK_MAX_AGE_S, track_sample,
 )
 
 
@@ -767,6 +767,7 @@ class DebugWindow(QMainWindow):
             return
         self.pick_stage = stage
         panel = self.fixed_panel
+        self.preview.default_reference = panel.track_reference if stage == "wait" else None
         brightness = (panel.view_light if stage == "observe" else panel.wait_light).value()
         # 发送动作时先切场景，到位时丢掉运动中的画面。
         light_pending = self.light.request is not None and self.light.percent == brightness
@@ -954,6 +955,16 @@ class DebugWindow(QMainWindow):
         if qt_direct and self.bench_token == 0 and state in (BENCH_PREPARING, BENCH_READY):
             self.bench_token = status.token
         tracking = state in (BENCH_FOLLOW, BENCH_ALIGNED)
+        if self.fixed_pick:
+            motion = self.fixed_panel.motion
+            if request.mode == "track":
+                active = (self.observing and tracking and motion is not None and motion[1] == SETUP_FIXED_TRACK_GRAB
+                          and self.fixed_panel.motion_accepted and self.pick_light_request is None)
+                stamp = current.get("read_time_monotonic_s") if current else None
+                fresh = active and stamp is not None and stamp >= motion[4]
+                result = dict(current, mode="track") if fresh else empty_result("track", "waiting")
+                self.serial_session.publish(request.generation, result)
+            return
         moving_z = state in (BENCH_DESCENDING, BENCH_AT_DEPTH, BENCH_RAISING, BENCH_RELEASING, BENCH_Z_RESET_WAIT)
         z_held = status is not None and bool(status.aligned_frames & BENCH_Z_HELD_FLAG)
         has_z = status is not None and bool(status.flags & BENCH_HAS_Z)
