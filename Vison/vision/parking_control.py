@@ -17,7 +17,7 @@ class ParkingControl:
         self.attempts = 0
         self.stagnant = 0
 
-    def next_move(self, error, *, align_heading=True):
+    def next_move(self, error, *, align_heading=True, position_tolerance=3.0, yaw_tolerance=1.0):
         u, v, angle = error
         distance = math.hypot(u, v)
         if self.previous:
@@ -39,7 +39,7 @@ class ParkingControl:
             self.previous = None
         if self.stagnant >= 2:
             raise ValueError("点动后目标变化太小")
-        if distance > 3.0:
+        if distance > position_tolerance:
             missing = next((axis for axis, value in enumerate(self.translation) if value is None), None)
             if missing is not None:
                 axis, ticks = missing, 4 * (1 + self.stagnant)
@@ -52,7 +52,7 @@ class ParkingControl:
                 ticks = 0.75 * float(move[axis])
         elif align_heading and angle is None:
             return "angle", 0
-        elif align_heading and abs(angle) > 1.0:
+        elif align_heading and abs(angle) > yaw_tolerance:
             axis = 2
             ticks = 4 * (1 + self.stagnant) if self.rotation is None else -0.75 * angle / self.rotation
         else:

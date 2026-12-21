@@ -32,6 +32,7 @@ from Vison.vision.main import (
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.ring_alignment import RingConfirmation
 from Vison.vision.ring_debug import RingDebugPanel
+from Vison.vision.buf2_debug import Buf2Panel
 from Vison.vision.serial_debug import HexTrace
 from Vison.vision.serial_link import SerialLink, VisionSession
 from Vison.vision.uart_protocol import (
@@ -45,14 +46,13 @@ from Vison.vision.uart_protocol import (
 
 
 PAGES = (
-    ("qr", "扫码测试", "Generic", "二维码任务"),
-    ("material", "固定抓取", "HJ", "固定点位抓取调试"),
-    ("material", "动态跟随", "HJ", "物料检测"),
-    ("ring", "识别与对车", "HJ", "编号靶检测"),
-    ("placement", "机械臂放置", "", ""),
+    ("qr", "二维码区", "Generic", "二维码任务"),
+    ("material", "原料区", "HJ", "固定点位抓取调试"),
+    ("ring", "加工区 / 暂存区 BUF1", "HJ", "放置与对车"),
+    ("stack", "暂存区 BUF2", "HJ", "同色码垛调试"),
 )
 FIXED_PICK_TAB = 1
-DYNAMIC_FOLLOW_TAB = 2
+FOLLOW_PAGE = ("material", "动态跟随", "HJ", "物料检测")
 PICK_STAGES = {"observe": "观察位", "wait": "等待位"}
 STATUS = {
     "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",
@@ -362,6 +362,9 @@ class DebugWindow(QMainWindow):
         self.pick_light_request = None
         self.raw_before_fixed = raw
         self.observing, self.closing = True, False
+        self.ring_observing = False
+        self.buf2_editor = QPushButton("调观察位阈值")
+        self.buf2_editor.setCheckable(True)
         self.last_render = None
         self.worker = VisionWorker(config, self, hsv)
         self.serial_session = (VisionSession(max_age_s=config["capture"]["max_frame_age_s"],
@@ -394,18 +397,18 @@ class DebugWindow(QMainWindow):
 
         self.tabs = QTabBar()
         self.tabs.setExpanding(False)
-        for _, title, _, _ in PAGES:
-            self.tabs.addTab(title)
-        self.tabs.setTabVisible(DYNAMIC_FOLLOW_TAB, follow_only)
+        for mode, title, _, _ in PAGES:
+            index = self.tabs.addTab(title)
+            self.tabs.setTabEnabled(index, mode is not None)
         layout.addWidget(self.tabs)
         if follow_only:
             # 直接进入现有物料识别和跟随页面，复用原串口协议及动作判断。
             self.tabs.hide()
             self.raw.hide()
 
-        workspace = QHBoxLayout()
+        workspace = self.workspace = QHBoxLayout()
         workspace.setSpacing(16)
-        preview_card = self.preview_card = QFrame(objectName="card")
+        preview_card = QFrame(objectName="card")
         preview_layout = QVBoxLayout(preview_card)
         preview_layout.setContentsMargins(13, 11, 13, 11)
         preview_head = QHBoxLayout()
@@ -436,6 +439,7 @@ class DebugWindow(QMainWindow):
         roi_row.addWidget(self.open_hsv_editor)
         roi_row.addWidget(self.hsv_stage)
         preview_layout.addWidget(self.observation_controls)
+        preview_layout.addWidget(self.buf2_editor, alignment=Qt.AlignmentFlag.AlignLeft)
         self.preview_pages = QStackedWidget()
         self.preview_pages.addWidget(self.preview)
         preview_layout.addWidget(self.preview_pages, 1)
@@ -464,8 +468,8 @@ class DebugWindow(QMainWindow):
         workspace.addWidget(results_card, 1)
         layout.addLayout(workspace, 1)
 
-        if serial_port:
-            self.tabs.setCurrentIndex(DYNAMIC_FOLLOW_TAB if follow_only else FIXED_PICK_TAB)
+        if serial_port and not follow_only:
+            self.tabs.setCurrentIndex(FIXED_PICK_TAB)
         self.tabs.currentChanged.connect(self.start_observation)
         self.raw.toggled.connect(self.start_observation)
         self.toggle.clicked.connect(self.toggle_observation)
@@ -475,6 +479,7 @@ class DebugWindow(QMainWindow):
         self.select_roi.toggled.connect(self.toggle_roi_selection)
         self.clear_roi.clicked.connect(lambda: self.set_observation_roi(None))
         self.open_hsv_editor.toggled.connect(self.show_hsv_editor)
+        self.buf2_editor.toggled.connect(self.show_buf2_editor)
         self.hsv_stage.currentIndexChanged.connect(self.preview_hsv_stage)
         self.fixed_panel.vision_stage.connect(self.apply_pick_stage)
         for stage, field in (("observe", self.fixed_panel.view_light), ("wait", self.fixed_panel.wait_light)):
@@ -626,8 +631,19 @@ class DebugWindow(QMainWindow):
         box.addWidget(self.fixed_scroll, 4)
         self.ring_panel = RingDebugPanel(
             self.config, self.serial_session, light=self.light, tray_pose=self.fixed_panel.store_point,
+            tray_pose_provider=lambda: self.fixed_panel.store_point,
         )
         self.ring_panel.changed.connect(self.redraw_ring)
+        self.ring_panel.preview_required.connect(self.enable_ring_alignment_preview)
+        self.buf2_panel = Buf2Panel(
+            self.config, self.serial_session, self.light, self.fixed_panel, self.ring_panel,
+        )
+        self.buf2_scroll = QScrollArea()
+        self.buf2_scroll.setWidgetResizable(True)
+        self.buf2_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.buf2_scroll.setWidget(self.buf2_panel)
+        self.buf2_panel.preview_requested.connect(self.enable_buf2_preview)
+        box.addWidget(self.buf2_scroll, 3)
         self.preview.installEventFilter(self)
         self.ring_stop_shortcut = QShortcut(QKeySequence("Esc"), self)
         self.ring_stop_shortcut.setAutoRepeat(False)
@@ -641,18 +657,87 @@ class DebugWindow(QMainWindow):
         return panel
 
     def toggle_observation(self):
+        if self.mode == "stack":
+            panel = self.buf2_panel
+            if panel.tracking or panel.stack_after_tracking:
+                panel.stop_all()
+            panel.observing = not panel.observing
+            if not panel.observing:
+                self.buf2_editor.setChecked(False)
+            self.enable_buf2_preview()
+            return
+        if self.mode == "ring":
+            self.ring_observing = not self.ring_observing
+            self.ring_panel.cancel_visual_measurement()
+            self.start_ring_preview()
+            return
         self.observing = not self.observing
-        self.toggle.setText("暂停识别" if self.observing else "开始识别")
         self.start_observation()
 
+    def start_ring_preview(self):
+        self.toggle.setText("关闭靶识别" if self.ring_observing else "开启靶识别")
+        self.raw.setEnabled(self.ring_observing)
+        self.count.setVisible(self.ring_observing)
+        self.target_table.setVisible(self.ring_observing)
+        self.status_label.setVisible(self.ring_observing)
+        self.generation = self.worker.select("ring" if self.ring_observing else None, self.raw.isChecked())
+        self.last_render = None
+        self.ring_panel.refresh(None)
+        detail = "" if self.ring_observing else "靶识别已关闭"
+        result = empty_result("ring", "waiting" if self.ring_observing else "paused", detail)
+        self.render_result(None, result, 0)
+
+    def enable_buf2_preview(self):
+        panel = self.buf2_panel
+        if not panel.active:
+            return
+        panel.clear_samples()
+        color = panel.target_color()
+        self.generation = self.worker.select(
+            "material" if panel.observing else None, True,
+            target_color=color, fixed_hsv=self.pick_profiles["buf2"][1],
+            selected_colors=frozenset() if color is None else None,
+        )
+        self.preview.default_reference = panel.values(panel.uv)
+        self.preview.update()
+        self.toggle.setText("关闭底料识别" if panel.observing else "开启底料识别")
+        self.last_render = None
+        detail = "先手选锚定颜色或读取任务码" if color is None and panel.observing else ""
+        self.render_result(None, empty_result("material", "waiting" if panel.observing else "paused", detail), 0)
+
+    def show_buf2_editor(self, visible):
+        self.buf2_editor.setText("返回识别画面" if visible else "调观察位阈值")
+        if visible:
+            self.buf2_panel.observing = True
+            self.enable_buf2_preview()
+            self.select_hsv_editor()
+        else:
+            self.preview_pages.setCurrentWidget(self.preview)
+
+    def enable_ring_alignment_preview(self):
+        if self.ring_observing and not self.raw.isChecked():
+            return
+        self.ring_observing = True
+        self.raw.blockSignals(True)
+        self.raw.setChecked(False)
+        self.raw.blockSignals(False)
+        self.start_ring_preview()
+
     def start_observation(self, *_):
+        mode, _, device, title = FOLLOW_PAGE if self.follow_only else PAGES[self.tabs.currentIndex()]
+        buf2_page = mode == "stack"
+        if mode == "ring" and getattr(self, "mode", None) == "ring":
+            self.ring_panel.cancel_visual_measurement()
+            self.start_ring_preview()
+            return
         self.stop_bench()
         self.fixed_panel.deactivate()
         self.ring_panel.clear_measurement()
-        mode, _, device, title = PAGES[self.tabs.currentIndex()]
+        self.buf2_panel.deactivate()
+        self.buf2_editor.setChecked(False)
         self.mode = mode
-        placement = mode == "placement"
-        fixed_pick = self.tabs.currentIndex() == FIXED_PICK_TAB
+        ring_page = mode == "ring"
+        fixed_pick = not self.follow_only and self.tabs.currentIndex() == FIXED_PICK_TAB
         self.raw.blockSignals(True)
         if fixed_pick and not self.fixed_pick:
             self.raw_before_fixed = self.raw.isChecked()
@@ -665,19 +750,16 @@ class DebugWindow(QMainWindow):
         self.fixed_panel.active = self.fixed_pick and self.observing
         self.select_roi.setChecked(False)
         self.observation_controls.setVisible(self.fixed_pick)
-        self.ring_panel.active = placement or (mode == "ring" and self.observing)
-        self.ring_panel.set_placement(placement)
+        self.buf2_editor.setVisible(buf2_page)
+        self.ring_panel.active = ring_page
+        self.buf2_panel.active = buf2_page
         self.ring_stop_shortcut.setEnabled(self.ring_panel.active)
         hsv = self.pick_profiles[self.pick_stage][1] if self.fixed_pick else self.hsv
         hsv_active = mode == "material" and hsv is not None
         if self.fixed_pick or hsv_active:
             self.raw.setChecked(self.fixed_pick or hsv.profile.coordinate_space == "raw_image_px")
         self.raw.blockSignals(False)
-        self.raw.setVisible(not placement and not self.follow_only)
-        self.toggle.setVisible(not placement)
-        self.preview_card.setVisible(not placement)
-        self.results_card.setMaximumWidth(660 if placement else 390)
-        self.raw.setEnabled(not hsv_active and not self.fixed_pick)
+        self.raw.setEnabled(not buf2_page and not hsv_active and not self.fixed_pick)
         self.raw.setToolTip("固定抓取使用原图" if self.fixed_pick else
                             "画面类型由 HSV 阈值配置指定" if hsv_active else "")
         self.material_profile.setVisible(hsv_active)
@@ -687,11 +769,6 @@ class DebugWindow(QMainWindow):
         target_color = self.bench_color.currentData() if tracking_page else None
         self.active_observation_roi = self.fixed_panel.observation_roi if self.fixed_pick and self.observing else None
         self.active_pick_colors = frozenset(self.fixed_panel.selected_colors()) if self.fixed_pick else None
-        self.generation = self.worker.select(
-            mode if self.observing and not placement else None, self.raw.isChecked(), target_color,
-            fixed_hsv=hsv if self.fixed_pick else None,
-            observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors,
-        )
         self.last_render = None
         self.refresh_observation_roi()
         self.preview.allow_reference = tracking_page
@@ -701,22 +778,42 @@ class DebugWindow(QMainWindow):
         )
         self.clear_reference.setText("恢复画面中心" if mode == "material" else "清除参考点")
         self.preview.clear_reference()
-        self.camera_title.setText(f"{device}  /  {'原图' if self.raw.isChecked() else '畸变矫正'}")
+        self.camera_title.setText(f"{device}  /  {'原图' if buf2_page or self.raw.isChecked() else '畸变矫正'}")
         if tracking_page:
             title = "传统 HSV 物料识别" if hsv_active else "YOLO 物料识别"
             if self.serial_link is not None:
                 title += " · STM32 抓取联调"
         self.results_title.setText(title)
         self.result_pages.setCurrentIndex(0 if mode == "qr" else 1)
-        self.count.setVisible(not placement)
-        self.target_table.setVisible(not placement)
-        self.status_label.setVisible(not placement)
         self.bench_panel.setVisible(tracking_page)
         self.fixed_scroll.setVisible(self.fixed_pick)
-        self.ring_scroll.setVisible(mode in ("ring", "placement"))
+        self.ring_scroll.setVisible(ring_page)
+        self.buf2_scroll.setVisible(buf2_page)
+        wide_panel = ring_page or buf2_page
+        self.workspace.setStretch(0, 1 if wide_panel else 2)
+        self.results_card.setMinimumWidth(470 if wide_panel else 315)
+        self.results_card.setMaximumWidth(640 if wide_panel else 390)
         self.reference_label.setVisible(tracking_page)
         self.clear_reference.setVisible(tracking_page)
-        self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
+        if ring_page:
+            self.start_ring_preview()
+        elif buf2_page:
+            self.count.show()
+            self.target_table.show()
+            self.status_label.show()
+            self.buf2_panel.update_mapping()
+            self.enable_buf2_preview()
+        else:
+            self.toggle.setText("暂停识别" if self.observing else "开始识别")
+            self.count.show()
+            self.target_table.show()
+            self.status_label.show()
+            self.generation = self.worker.select(
+                mode if self.observing else None, self.raw.isChecked(), target_color,
+                fixed_hsv=hsv if self.fixed_pick else None,
+                observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors,
+            )
+            self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
 
     def toggle_roi_selection(self, enabled):
         if enabled:
@@ -814,7 +911,7 @@ class DebugWindow(QMainWindow):
         self.select_hsv_editor()
 
     def select_hsv_editor(self):
-        stage = self.hsv_stage.currentData()
+        stage = "buf2" if self.mode == "stack" else self.hsv_stage.currentData()
         if stage not in self.hsv_editors:
             path, detector = self.pick_profiles[stage]
             profile = replace(detector.profile, colors=dict(detector.profile.colors))
@@ -836,11 +933,14 @@ class DebugWindow(QMainWindow):
 
     @property
     def hsv_editor(self):
-        scroll = self.hsv_editors.get(self.hsv_stage.currentData())
+        stage = "buf2" if self.mode == "stack" else self.hsv_stage.currentData()
+        scroll = self.hsv_editors.get(stage)
         return scroll.widget() if scroll is not None else None
 
     def apply_saved_pick_profile(self, stage, profile, path):
         self.pick_profiles[stage] = path, HsvMaterialDetector(profile)
+        if stage == "buf2" and self.buf2_panel.active:
+            self.enable_buf2_preview()
         if self.fixed_pick and stage == self.pick_stage:
             self.show_material_profile()
             self.select_fixed_preview()
@@ -859,10 +959,10 @@ class DebugWindow(QMainWindow):
         self.material_profile.setToolTip(str(path) if path is not None else "")
 
     def refresh_hsv_editor(self, image=None, stamp=None):
-        if not self.open_hsv_editor.isChecked():
+        if not (self.open_hsv_editor.isChecked() or self.buf2_editor.isChecked()):
             return
         editor = self.hsv_editor
-        if self.light.request is not None:
+        if editor is None or self.light.request is not None:
             return
         if image is not None and stamp != self.editor_frame:
             self.editor_frame = stamp
@@ -1066,9 +1166,6 @@ class DebugWindow(QMainWindow):
             self.pick_light_request = None
             if self.fixed_pick:
                 self.select_fixed_preview()
-        if self.mode == "placement":
-            self.ring_panel.refresh(None)
-            return
         if snapshot is None or snapshot[0] != self.generation:
             self.refresh_bench(now, None)
             if self.fixed_pick:
@@ -1076,6 +1173,8 @@ class DebugWindow(QMainWindow):
                 self.refresh_observation_roi()
             if self.mode == "ring":
                 self.ring_panel.refresh(None)
+            if self.buf2_panel.active:
+                self.buf2_panel.refresh(None, self.arm_status)
             self.refresh_hsv_editor()
             return
         _, image, result, fps = snapshot
@@ -1088,7 +1187,14 @@ class DebugWindow(QMainWindow):
                 return
         if self.mode == "ring":
             self.ring_panel.refresh(current)
-        if self.fixed_pick:
+        if self.buf2_panel.active:
+            self.buf2_panel.refresh(current, self.arm_status)
+            self.preview.default_reference = self.buf2_panel.values(self.buf2_panel.uv)
+            self.buf2_editor.setEnabled(not self.buf2_panel.tracking and not self.buf2_panel.steps
+                                        and self.buf2_panel.motion is None)
+            if snapshot[0] != self.generation:
+                return
+        if self.fixed_pick or self.buf2_panel.active:
             stamp = current.get("read_time_monotonic_s")
             if current["status"] in ("stale", "camera_error"):
                 if self.hsv_editor is not None and not self.hsv_editor.freeze.isChecked():
@@ -1127,6 +1233,8 @@ class DebugWindow(QMainWindow):
             required = self.config["qr"]["confirmation_frames"]
             self.confirmation.setText(f"连续确认   {result.get('confirmation_count', 0)} / {required} 帧")
             task = result.get("task") or {}
+            if result.get("valid") and task:
+                self.buf2_panel.qr_task = task
             for key, value in self.task_values.items():
                 numbers = task.get(key, [])
                 value.setText(" → ".join(
@@ -1134,7 +1242,7 @@ class DebugWindow(QMainWindow):
                 ) or "—")
             return
         detections = result["detections"]
-        hsv = self.mode == "material" and (self.fixed_pick or self.hsv is not None)
+        hsv = self.mode == "stack" or (self.mode == "material" and (self.fixed_pick or self.hsv is not None))
         if hsv:
             detections = sorted(detections, key=lambda item: (item["competition_id"], -item["shape_score"]))
         elif self.mode == "material":
@@ -1152,7 +1260,7 @@ class DebugWindow(QMainWindow):
         for row, item in enumerate(detections):
             identity = item["competition_id"]
             u, v = item["center"]
-            label = COLORS.get(identity, item["name"]) if self.mode == "material" else item["name"]
+            label = COLORS.get(identity, item["name"]) if self.mode in ("material", "stack") else item["name"]
             if hsv and item["ellipse"] is None:
                 measure = f'{item["area"]:.0f} px²\n轮廓质心'
             elif hsv:
@@ -1174,6 +1282,7 @@ class DebugWindow(QMainWindow):
         if not self.closing:
             self.closing = True
             self.ring_panel.clear_measurement()
+            self.buf2_panel.deactivate()
             self.fixed_panel.deactivate()
             self.stop_bench(force=True)
             self.timer.stop()
@@ -1221,6 +1330,15 @@ def load_pick_profiles(base_path, seed, capture):
         profile = load_hsv_detector(path, capture, "raw_image_px").profile if path.exists() else seed
         profiles[stage] = path, HsvMaterialDetector(
             replace(profile, coordinate_space="raw_image_px", colors=dict(profile.colors), roi=None, light_percent=None)
+        )
+    path = base_path.with_name(f"{base_path.stem}_buf2.json")
+    if path.exists():
+        profiles["buf2"] = path, load_hsv_detector(path, capture, "raw_image_px")
+    else:
+        profile = profiles["observe"][1].profile
+        profiles["buf2"] = path, HsvMaterialDetector(
+            replace(profile, coordinate_space="raw_image_px", roi=None,
+                    light_percent=None, colors=dict(profile.colors))
         )
     return profiles
 
