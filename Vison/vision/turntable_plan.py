@@ -6,6 +6,7 @@ from math import atan2, dist, pi
 
 POINTS = ("下", "左", "右")
 STILL_PX = 2.0
+STILL_SAMPLE_INTERVAL_S = 0.05
 TURN_PX = 5.0
 TURNS_BETWEEN_PICKS = 2
 
@@ -21,6 +22,7 @@ class TurntablePlan:
         self.colors = {}
         self.direction = 0
         self.samples = deque(maxlen=3)
+        self.last_sample_at = None
         self.origins = {}
         self.last_vote = 0
 
@@ -42,22 +44,37 @@ class TurntablePlan:
             slots[name] = color
         return slots
 
-    def observe(self, centers, colors):
-        """先从停稳帧记住槽位，转动后用连续两帧的角位移确认方向。"""
+    def reset_observation(self):
+        self.colors.clear()
+        self.origins.clear()
+        self.samples.clear()
+        self.last_sample_at = None
+        self.last_vote = 0
+        self.direction = 0
+
+    def observe(self, centers, colors, stamp):
+        """停在标注点后才记槽位，再用后续两帧的角位移确认起转方向。"""
         if not self.colors:
             slots = self.match_slots(centers) if set(centers) == set(colors) else {}
             if not slots:
-                self.samples.clear()
+                self.reset_observation()
                 return
             if any(slots != previous or any(dist(center, samples[color]) > STILL_PX
                    for color, center in centers.items()) for previous, samples in self.samples):
                 self.samples.clear()
+                self.last_sample_at = None
+            if self.last_sample_at is not None and stamp - self.last_sample_at < STILL_SAMPLE_INTERVAL_S:
+                return
             self.samples.append((slots, centers))
+            self.last_sample_at = stamp
             if len(self.samples) == self.samples.maxlen:
                 self.colors = slots
                 self.origins = centers
             return
 
+        if not centers:
+            self.reset_observation()
+            return
         cx, cy = self.center
         votes = set()
         for color, center in centers.items():
@@ -69,9 +86,7 @@ class TurntablePlan:
             angle = atan2(ax * by - ay * bx, ax * bx + ay * by)
             if abs(angle) >= pi / 2:
                 # 错过起转过程时重新等一个停留位，避免把大角度跳变当作反转。
-                self.colors.clear()
-                self.samples.clear()
-                self.last_vote = 0
+                self.reset_observation()
                 return
             if abs(angle) >= 0.04:
                 votes.add(1 if angle > 0 else -1)

@@ -554,7 +554,7 @@ static void ArmLink_SendVisionStatus(uint32_t now)
     Vision_PutU32(payload + 12, bench->vision.frame_id);
     payload[16] = bench->vision.status;
     payload[17] = bench->aligned_frames | VISION_BENCH_MANUAL_Z |
-                  (ARM_QT_BENCH_MODE ? VISION_BENCH_FIXED_TRACK : 0U) |
+                  (ARM_QT_BENCH_MODE ? VISION_BENCH_FIXED_TRACK | VISION_BENCH_FIXED_STORE_VIEW : 0U) |
                   (bench->z_held ? VISION_BENCH_Z_HELD : 0U);
     if (bench->pose_valid)
     {
@@ -636,7 +636,8 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint8_t len, uint32_t now)
     const uint8_t tray_action = action >= SETUP_TRAY_SELECT && action <= SETUP_TRAY_STORE;
     const uint8_t custom_pose = ((action == SETUP_FIXED_GRAB || action == SETUP_FIXED_TRACK_GRAB) &&
                                  len == VISION_SETUP_GRAB_LEN) ||
-                                (action == SETUP_FIXED_STORE && len == VISION_SETUP_STORE_LEN);
+                                ((action == SETUP_FIXED_STORE || action == SETUP_FIXED_STORE_VIEW) &&
+                                 len == VISION_SETUP_STORE_LEN);
     if (len != (tray_action ? VISION_SETUP_TRAY_LEN : VISION_SETUP_LEN) && !custom_pose)
         return;
     if (action == SETUP_STOP)

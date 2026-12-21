@@ -381,7 +381,9 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
     Bench_ReadPose();
     const uint8_t tray_action = action >= SETUP_TRAY_SELECT && action <= SETUP_TRAY_STORE;
     const uint8_t store_preview = action == SETUP_FIXED_STORE_PREVIEW;
-    const uint8_t store_motion = action == SETUP_FIXED_STORE || store_preview;
+    const uint8_t store_view = action == SETUP_FIXED_STORE_VIEW;
+    const uint8_t storing = action == SETUP_FIXED_STORE || store_view;
+    const uint8_t store_motion = storing || store_preview;
     const uint8_t fixed_view = action == SETUP_FIXED_VIEW || action == SETUP_FIXED_VIEW_CUSTOM;
     const uint8_t track_grab = action == SETUP_FIXED_TRACK_GRAB;
     const uint8_t grabbing = action == SETUP_FIXED_GRAB || track_grab;
@@ -390,10 +392,9 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
                                  !status.z_held && !ArmBench_Tracking() && !Bench_MovingZ() &&
                                  status.state != ARM_BENCH_PREPARING && Claw_GetState() == CLAW_STATE_OPEN;
     if ((!ArmBench_SetupReady() && !recover_view) || action < SETUP_VIEW || action == SETUP_NUDGE ||
-        (action > SETUP_FIXED_VIEW_CUSTOM && action != SETUP_PARK_VIEW && !tray_action && !store_preview &&
+        (action > SETUP_FIXED_VIEW_CUSTOM && action != SETUP_PARK_VIEW && !tray_action && !store_motion &&
          !track_grab) ||
-        (fixed_load && action != SETUP_FIXED_STORE && action != SETUP_TRAY_STORE &&
-         action != SETUP_CLAW && !store_preview) ||
+        (fixed_load && !store_motion && action != SETUP_TRAY_STORE && action != SETUP_CLAW) ||
         (tray_action && (tray_slot < 1U || tray_slot > 3U)))
         return SETUP_REJECTED;
     if (action == SETUP_VIEW)
@@ -449,7 +450,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
             grab_lift_down = lift;
             setup_step = SETUP_LOWER;
         }
-        else if (action == SETUP_FIXED_STORE)
+        else if (storing)
         {
             const ArmBenchPose target = custom != NULL ? *custom :
                 (ArmBenchPose){ARM_PICK_PLACE_PLACE_ANGLE_DEG, ARM_PICK_PLACE_PLACE_OUT_MM,
@@ -458,7 +459,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
                 !(fabsf(target.yaw) <= GIMBAL_MAX_TARGET_DEG) ||
                 !Arm_PositionValid(target.out, target.down))
                 return SETUP_REJECTED;
-            next_yaw = yaw;
+            next_yaw = store_view ? ARM_BENCH_OBSERVE_ANGLE_DEG : yaw;
             next_out = out;
             next_down = down;
             yaw = target.yaw;
@@ -503,7 +504,7 @@ static void Bench_PollSetup(uint32_t now)
         return;
     }
     const uint8_t table_action = setup_action >= SETUP_TRY && setup_action <= SETUP_PICK;
-    const uint8_t storing = setup_action == SETUP_FIXED_STORE;
+    const uint8_t storing = setup_action == SETUP_FIXED_STORE || setup_action == SETUP_FIXED_STORE_VIEW;
     const uint8_t grabbing = setup_action == SETUP_FIXED_GRAB;
     const uint8_t store_preview = setup_action == SETUP_FIXED_STORE_PREVIEW;
     const uint8_t store_motion = storing || store_preview;

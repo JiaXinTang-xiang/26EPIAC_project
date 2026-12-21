@@ -11,7 +11,7 @@ from Vison.vision.uart_protocol import (
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
     CMD_SETUP, CMD_SETUP_STATUS, SETUP_COMMAND, SETUP_FIXED_GRAB, SETUP_FIXED_STORE, SETUP_FIXED_TRACK_GRAB,
-    SETUP_GRAB_HEIGHT,
+    SETUP_FIXED_STORE_VIEW, SETUP_GRAB_HEIGHT,
     SETUP_STATUS, SETUP_STOP, SETUP_STORE_POSE, SETUP_TRAY_PICK, SETUP_TRAY_SELECT, SETUP_TRAY_SLOT, SETUP_TRAY_STORE,
     CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_BRIGHTNESS_COMMAND, LIGHT_ACK,
 )
@@ -92,7 +92,7 @@ class VisionSession:
                 payload = SETUP_COMMAND.pack(self.setup_id, action, yaw, out, down)
                 if action in (SETUP_FIXED_GRAB, SETUP_FIXED_TRACK_GRAB) and lift_height is not None:
                     payload += SETUP_GRAB_HEIGHT.pack(lift_height)
-                elif action == SETUP_FIXED_STORE and store_pose is not None:
+                elif action in (SETUP_FIXED_STORE, SETUP_FIXED_STORE_VIEW) and store_pose is not None:
                     payload += SETUP_STORE_POSE.pack(*store_pose)
                 elif tray_action:
                     payload += SETUP_TRAY_SLOT.pack(slot)
