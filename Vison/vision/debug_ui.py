@@ -24,8 +24,7 @@ from Vison.vision.hsv_calibrator import Calibrator
 from Vison.vision.image_correction import ImageCorrection
 from Vison.vision.light_controls import LightControls
 from Vison.vision.material_colors import MATERIAL_COLORS
-from Vison.vision.material_hsv import HsvMaterialDetector, HsvProfile, MaterialConfirmation
-from Vison.vision.material_hsv import DEFAULT_PROFILE
+from Vison.vision.material_hsv import DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, MaterialConfirmation
 from Vison.vision.main import (
     add_material_options, annotate_frame, empty_result, expire_result, load_config,
     load_hsv_detector, material_profile_path, process_frame,
@@ -53,6 +52,7 @@ PAGES = (
 )
 FIXED_PICK_TAB = 1
 DYNAMIC_FOLLOW_TAB = 2
+PICK_STAGES = {"observe": "观察位", "wait": "等待位"}
 STATUS = {
     "waiting": "等待新帧", "paused": "已暂停", "confirmed": "任务码已确认",
     "confirming": "正在确认任务码", "not_found": "未检测到目标",
@@ -78,24 +78,20 @@ BENCH_REASONS = ("", "机械臂未就绪", "等目标物料重新入镜", "已�
 class VisionWorker(QThread):
     """只处理最新采集帧，用单个结果缓存向界面交接。"""
 
-    def __init__(self, config, parent=None, hsv=None, fixed_hsv=None):
+    def __init__(self, config, parent=None, hsv=None):
         super().__init__(parent)
         self.config = config
         self.hsv = hsv
-        profile = (fixed_hsv or hsv).profile if fixed_hsv or hsv else None
-        self.fixed_hsv = (
-            HsvMaterialDetector(replace(profile, coordinate_space="raw_image_px", roi=None)) if profile else None
-        )
         self.lock = Lock()
-        self.request = (0, None, False, monotonic(), None, False, None, None)
+        self.request = (0, None, False, monotonic(), None, None, None, None)
         self.latest = None
 
-    def select(self, mode, raw, target_color=None, *, fixed=False, observation_roi=None,
+    def select(self, mode, raw, target_color=None, *, fixed_hsv=None, observation_roi=None,
                selected_colors=None):
         with self.lock:
             generation = self.request[0] + 1
             self.request = (
-                generation, mode, raw, monotonic(), target_color, fixed, observation_roi, selected_colors,
+                generation, mode, raw, monotonic(), target_color, fixed_hsv, observation_roi, selected_colors,
             )
             self.latest = None
             return generation
@@ -122,7 +118,8 @@ class VisionWorker(QThread):
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
-                    generation, mode, raw, started, target_color, fixed, roi, selected_colors = self.request
+                    generation, mode, raw, started, target_color, fixed_hsv, roi, selected_colors = self.request
+                fixed = fixed_hsv is not None
                 if generation != active:
                     material_confirmation.reset()
                     ring_confirmation.reset()
@@ -133,8 +130,8 @@ class VisionWorker(QThread):
                         camera = correction = yolo = qr = None
                         active_view = mode, raw
                     active = generation
-                    hsv = self.fixed_hsv if fixed else self.hsv
-                    if fixed and hsv is not None and roi is not None:
+                    hsv = fixed_hsv if fixed else self.hsv
+                    if fixed and roi is not None:
                         hsv = HsvMaterialDetector(replace(hsv.profile, roi=roi))
                     sequence, processed_at = None, None
                     failed = False
@@ -345,7 +342,7 @@ class CameraView(QWidget):
 
 class DebugWindow(QMainWindow):
     def __init__(self, config, raw=False, serial_port=None, serial_debug=False, hsv=None, hsv_path=None,
-                 fixed_hsv=None, fixed_hsv_path=None, *, follow_only=False):
+                 *, pick_profiles, follow_only=False):
         super().__init__()
         self.follow_only = follow_only
         title = "机械臂跟随调试" if follow_only else "视觉调试台"
@@ -354,19 +351,19 @@ class DebugWindow(QMainWindow):
         self.config = config
         self.hsv = hsv
         self.hsv_path = hsv_path
-        self.fixed_hsv_path = fixed_hsv_path or hsv_path
+        self.pick_profiles = pick_profiles
+        self.pick_stage = "observe"
         self.fixed_pick = False
         self.active_observation_roi = None
         self.active_pick_colors = None
-        self.pick_profile_base = DEFAULT_PROFILE
-        self.hsv_editor = None
+        self.hsv_editors = {}
         self.editor_frame = None
         self.last_pick_arrival = None
         self.pick_light_request = None
         self.raw_before_fixed = raw
         self.observing, self.closing = True, False
         self.last_render = None
-        self.worker = VisionWorker(config, self, hsv, fixed_hsv)
+        self.worker = VisionWorker(config, self, hsv)
         self.serial_session = (VisionSession(max_age_s=config["capture"]["max_frame_age_s"],
                                              poll_arm=True, track_send_hz=60)
                                if serial_port else None)
@@ -428,10 +425,15 @@ class DebugWindow(QMainWindow):
         self.roi_status = self.label("", "muted")
         self.open_hsv_editor = QPushButton("调阈值")
         self.open_hsv_editor.setCheckable(True)
+        self.hsv_stage = QComboBox()
+        for stage, name in PICK_STAGES.items():
+            self.hsv_stage.addItem(f"{name}阈值", stage)
+        self.hsv_stage.setVisible(False)
         roi_row.addWidget(self.select_roi)
         roi_row.addWidget(self.clear_roi)
         roi_row.addWidget(self.roi_status, 1)
         roi_row.addWidget(self.open_hsv_editor)
+        roi_row.addWidget(self.hsv_stage)
         preview_layout.addWidget(self.observation_controls)
         self.preview_pages = QStackedWidget()
         self.preview_pages.addWidget(self.preview)
@@ -472,6 +474,7 @@ class DebugWindow(QMainWindow):
         self.select_roi.toggled.connect(self.toggle_roi_selection)
         self.clear_roi.clicked.connect(lambda: self.set_observation_roi(None))
         self.open_hsv_editor.toggled.connect(self.show_hsv_editor)
+        self.hsv_stage.currentIndexChanged.connect(self.select_hsv_editor)
         self.worker.finished.connect(self.worker_finished)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -659,8 +662,7 @@ class DebugWindow(QMainWindow):
         self.observation_controls.setVisible(self.fixed_pick)
         self.ring_panel.active = mode == "ring" and self.observing
         self.ring_stop_shortcut.setEnabled(self.ring_panel.active)
-        hsv = self.worker.fixed_hsv if self.fixed_pick else self.hsv
-        hsv_path = self.fixed_hsv_path if self.fixed_pick else self.hsv_path
+        hsv = self.pick_profiles[self.pick_stage][1] if self.fixed_pick else self.hsv
         hsv_active = mode == "material" and hsv is not None
         if self.fixed_pick or hsv_active:
             self.raw.setChecked(self.fixed_pick or hsv.profile.coordinate_space == "raw_image_px")
@@ -670,16 +672,14 @@ class DebugWindow(QMainWindow):
                             "画面类型由 HSV 阈值配置指定" if hsv_active else "")
         self.material_profile.setVisible(hsv_active)
         if hsv_active:
-            colors = "、".join(COLORS[key] for key in sorted(hsv.profile.colors))
-            profile_name = hsv_path.name if hsv_path is not None else "HSV 配置"
-            self.material_profile.setText(f"{profile_name}\n已标定：{colors}")
-            self.material_profile.setToolTip(str(hsv_path) if hsv_path else "")
+            self.show_material_profile()
         tracking_page = mode == "material" and not self.fixed_pick
         target_color = self.bench_color.currentData() if tracking_page else None
         self.active_observation_roi = self.fixed_panel.observation_roi if self.fixed_pick and self.observing else None
         self.active_pick_colors = frozenset(self.fixed_panel.selected_colors()) if self.fixed_pick else None
         self.generation = self.worker.select(
-            mode if self.observing else None, self.raw.isChecked(), target_color, fixed=self.fixed_pick,
+            mode if self.observing else None, self.raw.isChecked(), target_color,
+            fixed_hsv=hsv if self.fixed_pick else None,
             observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors,
         )
         self.last_render = None
@@ -754,47 +754,76 @@ class DebugWindow(QMainWindow):
             arrived = (panel.at_view or panel.at_point) and panel.after != self.last_pick_arrival
             if arrived:
                 self.last_pick_arrival = panel.after
+                self.pick_stage = "observe" if panel.at_view else "wait"
                 self.light.apply(panel.view_light.value() if panel.at_view else panel.wait_light.value())
                 self.pick_light_request = self.light.request
-                if self.hsv_editor is not None:
-                    self.editor_frame = None
-                    self.hsv_editor.clear_frame()
+                self.show_material_profile()
+                if self.open_hsv_editor.isChecked():
+                    self.select_hsv_stage()
             if arrived or (roi, colors) != (self.active_observation_roi, self.active_pick_colors):
                 self.active_observation_roi, self.active_pick_colors = roi, colors
                 self.select_fixed_preview()
 
     def show_hsv_editor(self, visible):
-        if visible and self.hsv_editor is None:
-            capture = self.config["capture"]
-            base = (self.worker.fixed_hsv.profile if self.worker.fixed_hsv else
-                    HsvProfile(capture["width"], capture["height"], "raw_image_px", {}))
-            profile = replace(base, colors=dict(base.colors), roi=None, light_percent=None)
-            self.hsv_editor = Calibrator(
-                profile, self.pick_profile_base, None, None, None, capture["max_frame_age_s"],
-                shared_light=self.light,
+        self.open_hsv_editor.setText("返回识别画面" if visible else "调阈值")
+        self.hsv_stage.setVisible(visible)
+        if visible:
+            self.select_roi.setChecked(False)
+            self.select_hsv_stage()
+        else:
+            self.preview_pages.setCurrentWidget(self.preview)
+
+    def select_hsv_stage(self):
+        index = self.hsv_stage.findData(self.pick_stage)
+        if self.hsv_stage.currentIndex() == index:
+            self.select_hsv_editor()
+        else:
+            self.hsv_stage.setCurrentIndex(index)
+
+    def select_hsv_editor(self):
+        stage = self.hsv_stage.currentData()
+        if stage not in self.hsv_editors:
+            path, detector = self.pick_profiles[stage]
+            profile = replace(detector.profile, colors=dict(detector.profile.colors))
+            editor = Calibrator(profile, path, None, None, None, self.config["capture"]["max_frame_age_s"],
+                                shared_light=self.light)
+            editor.profile_saved.connect(
+                lambda saved, path, stage=stage: self.apply_saved_pick_profile(stage, saved, path)
             )
-            self.hsv_editor.profile_saved.connect(self.apply_saved_pick_profile)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
-            scroll.setWidget(self.hsv_editor)
+            scroll.setWidget(editor)
+            self.hsv_editors[stage] = scroll
             self.preview_pages.addWidget(scroll)
-        if visible:
-            self.select_roi.setChecked(False)
-        self.open_hsv_editor.setText("返回识别画面" if visible else "调阈值")
-        self.preview_pages.setCurrentIndex(int(visible))
+        scroll = self.hsv_editors[stage]
+        self.preview_pages.setCurrentWidget(scroll)
         self.editor_frame = None
-        if self.hsv_editor is not None:
-            self.hsv_editor.clear_frame()
+        scroll.widget().clear_frame()
 
-    def apply_saved_pick_profile(self, profile, path):
-        self.worker.fixed_hsv = HsvMaterialDetector(replace(profile, coordinate_space="raw_image_px", roi=None))
-        self.fixed_hsv_path = path
-        if self.fixed_pick:
-            names = "、".join(COLORS[key] for key in sorted(profile.colors))
-            self.material_profile.setText(f"{path.name}\n已标定：{names}")
-            self.material_profile.setToolTip(str(path))
+    @property
+    def hsv_editor(self):
+        scroll = self.hsv_editors.get(self.hsv_stage.currentData())
+        return scroll.widget() if scroll is not None else None
+
+    def apply_saved_pick_profile(self, stage, profile, path):
+        self.pick_profiles[stage] = path, HsvMaterialDetector(profile)
+        if self.fixed_pick and stage == self.pick_stage:
+            self.show_material_profile()
             self.select_fixed_preview()
+
+    def show_material_profile(self):
+        if self.fixed_pick:
+            path, detector = self.pick_profiles[self.pick_stage]
+            name = f"{PICK_STAGES[self.pick_stage]}阈值"
+            if not path.exists():
+                name += "（初始值）"
+        else:
+            path, detector = self.hsv_path, self.hsv
+            name = path.name if path is not None else "HSV 配置"
+        colors = "、".join(COLORS[key] for key in sorted(detector.profile.colors))
+        self.material_profile.setText(f"{name}\n已标定：{colors}")
+        self.material_profile.setToolTip(str(path) if path is not None else "")
 
     def refresh_hsv_editor(self, image=None, stamp=None):
         if not self.open_hsv_editor.isChecked():
@@ -809,7 +838,7 @@ class DebugWindow(QMainWindow):
 
     def select_fixed_preview(self):
         self.generation = self.worker.select(
-            "material" if self.observing else None, True, fixed=True,
+            "material" if self.observing else None, True, fixed_hsv=self.pick_profiles[self.pick_stage][1],
             observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors,
         )
         self.last_render = None
@@ -1059,7 +1088,7 @@ class DebugWindow(QMainWindow):
                 ) or "—")
             return
         detections = result["detections"]
-        hsv = self.mode == "material" and (self.worker.fixed_hsv if self.fixed_pick else self.hsv) is not None
+        hsv = self.mode == "material" and (self.fixed_pick or self.hsv is not None)
         if hsv:
             detections = sorted(detections, key=lambda item: (item["competition_id"], -item["shape_score"]))
         elif self.mode == "material":
@@ -1139,6 +1168,17 @@ QCheckBox::indicator:checked { background: #64d8ff; border: 1px solid #b9ecff; }
 """
 
 
+def load_pick_profiles(base_path, seed, capture):
+    profiles = {}
+    for stage in PICK_STAGES:
+        path = base_path.with_name(f"{base_path.stem}_{stage}.json")
+        profile = load_hsv_detector(path, capture, "raw_image_px").profile if path.exists() else seed
+        profiles[stage] = path, HsvMaterialDetector(
+            replace(profile, coordinate_space="raw_image_px", colors=dict(profile.colors), roi=None, light_percent=None)
+        )
+    return profiles
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
@@ -1163,11 +1203,14 @@ def main():
             hsv = load_hsv_detector(hsv_path, config["capture"], space if args.follow_only else profile.coordinate_space)
             if args.raw and profile.coordinate_space != space:
                 raise ValueError("原图模式需要原图 HSV 阈值配置")
-        fixed_hsv_path = hsv_path or material_profile_path(argparse.Namespace())
-        fixed_hsv = hsv
-        if fixed_hsv is None:
-            profile = HsvProfile.load(fixed_hsv_path)
-            fixed_hsv = load_hsv_detector(fixed_hsv_path, config["capture"], profile.coordinate_space)
+        seed = hsv
+        if seed is None:
+            seed_path = material_profile_path(argparse.Namespace())
+            profile = HsvProfile.load(seed_path)
+            seed = load_hsv_detector(seed_path, config["capture"], profile.coordinate_space)
+        pick_profiles = {} if args.follow_only else load_pick_profiles(
+            hsv_path if args.material_hsv else DEFAULT_PROFILE, seed.profile, config["capture"],
+        )
     except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
         parser.exit(1, f"无法读取视觉配置：{exc}\n")
     if args.device is not None:
@@ -1187,9 +1230,8 @@ def main():
     app.setStyleSheet(STYLES)
     window = DebugWindow(config, raw=args.raw, serial_port=args.serial_port,
                          serial_debug=args.serial_debug, hsv=hsv, hsv_path=hsv_path,
-                         fixed_hsv=fixed_hsv, fixed_hsv_path=fixed_hsv_path,
+                         pick_profiles=pick_profiles,
                          follow_only=args.follow_only)
-    window.pick_profile_base = hsv_path if args.material_hsv else DEFAULT_PROFILE
     window.show()
     return app.exec()
 

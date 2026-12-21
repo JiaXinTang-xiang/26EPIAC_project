@@ -14,7 +14,7 @@ from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.turntable_plan import POINTS, STILL_PX, TURN_PX, TurntablePlan
 from Vison.vision.uart_protocol import (
     BENCH_CLAW_OPEN, SETUP_ARM_READY, SETUP_BUSY, SETUP_CLAW_CLOSE, SETUP_CLAW_OPEN, SETUP_DONE, SETUP_FIXED,
-    SETUP_FIXED_GRAB, SETUP_FIXED_LOAD, SETUP_FIXED_POINT, SETUP_FIXED_STORE,
+    SETUP_FIXED_GRAB, SETUP_FIXED_LOAD, SETUP_FIXED_POINT, SETUP_FIXED_STORE, SETUP_FIXED_STORE_PREVIEW,
     SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM,
     SETUP_FAULT, SETUP_REJECTED, SETUP_STOP, SETUP_STOPPED,
 )
@@ -109,12 +109,13 @@ class FixedPickPanel(QWidget):
         for field in (self.yaw, self.out):
             field.setSpecialValueText("未设置")
         self.view = QPushButton("到观察位")
+        self.save_view = QPushButton("保存观察位")
+        self.save_view.setToolTip("保存观察位的伸出量、Z 和亮度")
         self.mark_slots = QPushButton("标记观察三点")
         self.wait_turn = QPushButton("等转动后到当前点")
         self.go_wait = QPushButton("到等待位")
         self.go = QPushButton("到抓取位")
         self.go_wait.setToolTip("按当前填写的云台角、伸出量和等待 Z 移动")
-        self.go.setToolTip("按当前填写的云台角、伸出量和抓取 Z 移动，夹爪保持张开")
         self.capture = QPushButton("读取当前位置")
         self.save = QPushButton("保存点位")
         self.grab, self.store = QPushButton("抓取"), QPushButton("入仓")
@@ -128,7 +129,7 @@ class FixedPickPanel(QWidget):
         layout.setContentsMargins(2, 4, 2, 4)
         layout.setVerticalSpacing(4)
         observation_actions = QHBoxLayout()
-        for button in (self.view, self.mark_slots):
+        for button in (self.view, self.save_view, self.mark_slots):
             observation_actions.addWidget(button)
         layout.addRow(observation_actions)
         cycle_actions = QHBoxLayout()
@@ -189,6 +190,7 @@ class FixedPickPanel(QWidget):
             field.valueChanged.connect(self.view_pose_edited)
 
         self.view.clicked.connect(self.go_to_view)
+        self.save_view.clicked.connect(self.save_observation_pose)
         self.mark_slots.clicked.connect(self.start_marking_slots)
         self.wait_turn.clicked.connect(self.wait_for_turn)
         self.go_wait.clicked.connect(self.go_to_wait)
@@ -290,6 +292,10 @@ class FixedPickPanel(QWidget):
             self.message.setText("已取消标点")
             self.refresh_controls()
 
+    def save_observation_pose(self):
+        if self.save_config(self.points, self.observation_roi):
+            self.message.setText("已保存观察位的伸出量、Z 和亮度")
+
     def save_point(self):
         if not self.point_xy_is_set():
             return
@@ -358,6 +364,7 @@ class FixedPickPanel(QWidget):
         self.at_view = False
         self.observation_anchors.clear()
         self.plan_text.setText("观察位已调整 · 请重新标记下／左／右")
+        self.refresh_controls()
 
     def capture_xy(self):
         if self.pose is None:
@@ -420,8 +427,7 @@ class FixedPickPanel(QWidget):
 
     def go_to_point(self):
         if self.current_point.currentText() == STORE_POINT:
-            self.command(SETUP_FIXED_POINT, (self.yaw.value(), self.out.value(), self.store_z.value()),
-                         point_stage="存储位")
+            self.command(SETUP_FIXED_STORE_PREVIEW, (self.yaw.value(), self.out.value(), self.store_z.value()))
         else:
             self.command(SETUP_FIXED_POINT, self.target_pose(), point_stage="抓取位")
 
@@ -524,7 +530,7 @@ class FixedPickPanel(QWidget):
                 lift_height=None, store_pose=None):
         if self.motion is not None:
             return
-        if action in (SETUP_FIXED_POINT, SETUP_FIXED_GRAB) and not self.point_xy_is_set():
+        if action in (SETUP_FIXED_POINT, SETUP_FIXED_GRAB, SETUP_FIXED_STORE_PREVIEW) and not self.point_xy_is_set():
             return
         if self.session is None:
             self.message.setText("启动 Qt 时加 --serial-port 才能发指令")
@@ -543,6 +549,7 @@ class FixedPickPanel(QWidget):
         self.motion_accepted = False
         self.message.setText({
             SETUP_FIXED_POINT: f"前往{point_stage} · 云台 {pose[0]:.2f}° · 伸出 {pose[1]:.2f} mm · Z {pose[2]:.2f} mm",
+            SETUP_FIXED_STORE_PREVIEW: f"前往存储位 · Z {pose[2]:.2f} mm · 保持夹爪",
             SETUP_FIXED_GRAB: f"抓取 · 下降到 Z {pose[2]:.2f} mm 后合爪",
         }.get(action, "等待 STM32 执行"))
         self.refresh_controls()
@@ -597,7 +604,7 @@ class FixedPickPanel(QWidget):
                     self.after = snapshot[0]
                     if action not in (SETUP_CLAW_OPEN, SETUP_CLAW_CLOSE):
                         self.at_view = action in (SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM)
-                        self.at_point = action in (SETUP_FIXED_POINT, SETUP_FIXED_STORE) and point_stage != "存储位"
+                        self.at_point = action in (SETUP_FIXED_POINT, SETUP_FIXED_STORE)
                     if action == SETUP_FIXED_STORE:
                         self.current_point.setCurrentText(name)
                         self.yaw.setValue(pose[0])
@@ -616,6 +623,7 @@ class FixedPickPanel(QWidget):
                         SETUP_FIXED_VIEW: "观察位就绪",
                         SETUP_FIXED_VIEW_CUSTOM: "观察位就绪",
                         SETUP_FIXED_POINT: f"已到{point_stage} · Z {pose[2]:.2f} mm",
+                        SETUP_FIXED_STORE_PREVIEW: f"已到存储位 · Z {pose[2]:.2f} mm · 保持夹爪",
                         SETUP_FIXED_GRAB: "已合爪并抬升 · 可点入仓",
                         SETUP_FIXED_STORE: f"已放料、换仓并到下一等待位 · Z {pose[2]:.2f} mm",
                         SETUP_CLAW_OPEN: "32 已执行张开夹爪",
@@ -763,10 +771,13 @@ class FixedPickPanel(QWidget):
             choice.setEnabled(can_command and not self.loaded)
         self.restart.setEnabled(can_command and not self.loaded and self.task_index > 0)
         self.view.setEnabled(can_command)
+        self.save_view.setEnabled(can_command)
         self.mark_slots.setEnabled(can_command and self.at_view)
         self.wait_turn.setEnabled(can_command and not at_store_selection)
         self.go_wait.setEnabled(can_command and not at_store_selection)
-        self.go.setEnabled(can_command)
+        self.go.setEnabled(can_command and (at_store_selection or not self.loaded))
+        self.go.setToolTip("按当前填写的云台角、伸出量和存储 Z 试走，保持夹爪" if at_store_selection else
+                           "按当前填写的云台角、伸出量和抓取 Z 移动，夹爪保持张开")
         self.grab.setEnabled(can_command and not at_store_selection)
         self.grab.setToolTip("确认物料在夹爪内后手动抓取")
         self.store.setEnabled(can_command)
