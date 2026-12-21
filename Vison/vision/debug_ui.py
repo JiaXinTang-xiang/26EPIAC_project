@@ -48,7 +48,8 @@ PAGES = (
     ("qr", "扫码测试", "Generic", "二维码任务"),
     ("material", "固定抓取", "HJ", "固定点位抓取调试"),
     ("material", "动态跟随", "HJ", "物料检测"),
-    ("ring", "放置调试", "HJ", "编号靶检测"),
+    ("ring", "识别与对车", "HJ", "编号靶检测"),
+    ("placement", "机械臂放置", "", ""),
 )
 FIXED_PICK_TAB = 1
 DYNAMIC_FOLLOW_TAB = 2
@@ -404,7 +405,7 @@ class DebugWindow(QMainWindow):
 
         workspace = QHBoxLayout()
         workspace.setSpacing(16)
-        preview_card = QFrame(objectName="card")
+        preview_card = self.preview_card = QFrame(objectName="card")
         preview_layout = QVBoxLayout(preview_card)
         preview_layout.setContentsMargins(13, 11, 13, 11)
         preview_head = QHBoxLayout()
@@ -440,7 +441,7 @@ class DebugWindow(QMainWindow):
         preview_layout.addWidget(self.preview_pages, 1)
         workspace.addWidget(preview_card, 2)
 
-        results_card = QFrame(objectName="card")
+        results_card = self.results_card = QFrame(objectName="card")
         results_card.setMinimumWidth(315)
         results_card.setMaximumWidth(390)
         results = QVBoxLayout(results_card)
@@ -650,6 +651,7 @@ class DebugWindow(QMainWindow):
         self.ring_panel.clear_measurement()
         mode, _, device, title = PAGES[self.tabs.currentIndex()]
         self.mode = mode
+        placement = mode == "placement"
         fixed_pick = self.tabs.currentIndex() == FIXED_PICK_TAB
         self.raw.blockSignals(True)
         if fixed_pick and not self.fixed_pick:
@@ -663,13 +665,18 @@ class DebugWindow(QMainWindow):
         self.fixed_panel.active = self.fixed_pick and self.observing
         self.select_roi.setChecked(False)
         self.observation_controls.setVisible(self.fixed_pick)
-        self.ring_panel.active = mode == "ring" and self.observing
+        self.ring_panel.active = placement or (mode == "ring" and self.observing)
+        self.ring_panel.set_placement(placement)
         self.ring_stop_shortcut.setEnabled(self.ring_panel.active)
         hsv = self.pick_profiles[self.pick_stage][1] if self.fixed_pick else self.hsv
         hsv_active = mode == "material" and hsv is not None
         if self.fixed_pick or hsv_active:
             self.raw.setChecked(self.fixed_pick or hsv.profile.coordinate_space == "raw_image_px")
         self.raw.blockSignals(False)
+        self.raw.setVisible(not placement and not self.follow_only)
+        self.toggle.setVisible(not placement)
+        self.preview_card.setVisible(not placement)
+        self.results_card.setMaximumWidth(660 if placement else 390)
         self.raw.setEnabled(not hsv_active and not self.fixed_pick)
         self.raw.setToolTip("固定抓取使用原图" if self.fixed_pick else
                             "画面类型由 HSV 阈值配置指定" if hsv_active else "")
@@ -681,7 +688,7 @@ class DebugWindow(QMainWindow):
         self.active_observation_roi = self.fixed_panel.observation_roi if self.fixed_pick and self.observing else None
         self.active_pick_colors = frozenset(self.fixed_panel.selected_colors()) if self.fixed_pick else None
         self.generation = self.worker.select(
-            mode if self.observing else None, self.raw.isChecked(), target_color,
+            mode if self.observing and not placement else None, self.raw.isChecked(), target_color,
             fixed_hsv=hsv if self.fixed_pick else None,
             observation_roi=self.active_observation_roi, selected_colors=self.active_pick_colors,
         )
@@ -701,9 +708,12 @@ class DebugWindow(QMainWindow):
                 title += " · STM32 抓取联调"
         self.results_title.setText(title)
         self.result_pages.setCurrentIndex(0 if mode == "qr" else 1)
+        self.count.setVisible(not placement)
+        self.target_table.setVisible(not placement)
+        self.status_label.setVisible(not placement)
         self.bench_panel.setVisible(tracking_page)
         self.fixed_scroll.setVisible(self.fixed_pick)
-        self.ring_scroll.setVisible(mode == "ring")
+        self.ring_scroll.setVisible(mode in ("ring", "placement"))
         self.reference_label.setVisible(tracking_page)
         self.clear_reference.setVisible(tracking_page)
         self.render_result(None, empty_result(mode, "waiting" if self.observing else "paused"), 0)
@@ -1056,6 +1066,9 @@ class DebugWindow(QMainWindow):
             self.pick_light_request = None
             if self.fixed_pick:
                 self.select_fixed_preview()
+        if self.mode == "placement":
+            self.ring_panel.refresh(None)
+            return
         if snapshot is None or snapshot[0] != self.generation:
             self.refresh_bench(now, None)
             if self.fixed_pick:

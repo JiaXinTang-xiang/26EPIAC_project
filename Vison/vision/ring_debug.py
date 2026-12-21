@@ -16,9 +16,9 @@ from PySide6.QtWidgets import (
 
 from Vison.vision.parking_control import ParkingControl
 from Vison.vision.ring_alignment import angle_delta, station_angle
-from Vison.vision.fixed_pick_debug import DEFAULT_STORE_POSE
+from Vison.vision.fixed_pick_debug import DEFAULT_STORE_POSE, MOTION_ERRORS
 from Vison.vision.uart_protocol import (
-    ARM_HAS_RING_MEASURE, BENCH_CLAW_OPEN, RING_PARKING, RING_PLACEMENT, SETUP_ABOVE, SETUP_ARM_READY,
+    ARM_HAS_RING_MEASURE, BENCH_CLAW_OPEN, RING_PARKING, SETUP_ABOVE, SETUP_ARM_READY,
     SETUP_BASE_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FAULT, SETUP_JOG, SETUP_NUDGE,
     SETUP_PARK_VIEW, SETUP_PICK, SETUP_PLACE, SETUP_REJECTED, SETUP_STOP, SETUP_STOPPED, SETUP_TRY,
     SETUP_TRAY_PICK, SETUP_TRAY_SELECT, SETUP_TRAY_STORE,
@@ -64,15 +64,12 @@ class RingDebugPanel(QWidget):
         self.after = 0.0
         self.parking_frame = None
         self.parking_samples = 0
-        self.aligned = False
         self.active = False
+        self.placement = False
         self.points = {}
         self.pose_text = QLabel()
         self.pose_text.setWordWrap(True)
 
-        self.mode = QComboBox()
-        self.mode.addItem("车身对齐测量", RING_PARKING)
-        self.mode.addItem("放置落点测量", RING_PLACEMENT)
         self.target = QComboBox()
         for number in (2, 1, 3):
             self.target.addItem(f"{number} 号靶", number)
@@ -89,12 +86,12 @@ class RingDebugPanel(QWidget):
         self.stop = QPushButton("停止")
         self.view = QPushButton("到对车观察位")
         self.claw = QPushButton("开合夹爪")
-        self.place = QPushButton("放到选中靶")
+        self.place = QPushButton("放置")
+        self.place.setToolTip("按当前靶点的云台角、伸出量和放置 Z 放下夹爪里的物块")
         self.pick = QPushButton("从选中靶抓回")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(4)
-        layout.addWidget(self.mode)
         row = QHBoxLayout()
         row.addWidget(self.view)
         row.addWidget(self.claw)
@@ -181,10 +178,14 @@ class RingDebugPanel(QWidget):
             self.tray_fields.append(field)
             tray.addRow(label, field)
         self.select_slot = QPushButton("转到选中仓")
-        self.tray_pick = QPushButton("从选中仓取料")
+        self.tray_pick = QPushButton("取物块")
+        self.tray_pick.setToolTip("托盘转到选中仓，取料后保持夹紧，方便带料调放置点")
         self.tray_store = QPushButton("存回选中仓")
         self.save_tray = QPushButton("保存仓口参数")
-        self.batch_place = QPushButton("全流程放置")
+        self.single_place = QPushButton("取仓并放 1 件")
+        self.single_place.setToolTip("从当前选中的仓取一块，再放到当前选中的靶")
+        self.batch_place = QPushButton("连续放 3 件")
+        self.batch_place.setToolTip("按 1、2、3 仓顺序取料，各自放到映射的靶")
         self.batch_pick = QPushButton("全流程抓回")
         self.batch_targets = []
         row = QHBoxLayout()
@@ -197,7 +198,7 @@ class RingDebugPanel(QWidget):
             row.addWidget(choice)
         tray.addRow("1／2／3 仓 → 靶号", row)
         for pair in ((self.select_slot, self.save_tray), (self.tray_pick, self.place),
-                     (self.pick, self.tray_store), (self.batch_place, self.batch_pick)):
+                     (self.pick, self.tray_store), (self.single_place, self.batch_place), (self.batch_pick,)):
             row = QHBoxLayout()
             for button in pair:
                 row.addWidget(button)
@@ -230,11 +231,12 @@ class RingDebugPanel(QWidget):
         try:
             if self.path.exists():
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
-                if saved["camera"] != self.camera or saved["size"] != [self.width, self.height]:
-                    raise ValueError("相机或分辨率已变，请重新保存基准")
+                same_camera = saved.get("camera") == self.camera and saved.get("size") == [self.width, self.height]
                 self.view_light.setValue(saved.get("view_light", 50))
                 for key, fields in (("parking_pose", self.view_fields), ("parking_uv", self.parking_uv),
                                     ("tray_pose", self.tray_fields)):
+                    if key == "parking_uv" and not same_camera:
+                        continue
                     values = saved.get(key, ())
                     if len(values) == len(fields) and all(
                         field.minimum() <= value <= field.maximum() for field, value in zip(fields, values)
@@ -254,10 +256,11 @@ class RingDebugPanel(QWidget):
                 if "parking_pose" not in saved and (pose := self.points.get("place2")):
                     for field, value in zip(self.view_fields[:2], pose[:2]):
                         field.setValue(value)
+                if not same_camera:
+                    self.message.setText("相机或分辨率已变，请重新保存 2 号靶心基准")
         except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
             self.message.setText(f"读取放置参数失败 · {exc}")
 
-        self.mode.currentIndexChanged.connect(self.select)
         self.target.currentIndexChanged.connect(self.select)
         self.record.clicked.connect(self.record_sample)
         self.send.clicked.connect(self.send_sample)
@@ -274,6 +277,7 @@ class RingDebugPanel(QWidget):
         self.select_slot.clicked.connect(lambda: self.move_piece(SETUP_TRAY_SELECT))
         self.tray_pick.clicked.connect(lambda: self.move_piece(SETUP_TRAY_PICK))
         self.tray_store.clicked.connect(lambda: self.move_piece(SETUP_TRAY_STORE))
+        self.single_place.clicked.connect(lambda: self.start_batch(retrieve=False, single=True))
         self.batch_place.clicked.connect(lambda: self.start_batch(retrieve=False))
         self.batch_pick.clicked.connect(lambda: self.start_batch(retrieve=True))
         self.save_tray.clicked.connect(self.save_tray_config)
@@ -290,6 +294,13 @@ class RingDebugPanel(QWidget):
             field.valueChanged.connect(self.target_edited)
         self.select()
 
+    def set_placement(self, enabled):
+        if enabled == self.placement:
+            return
+        self.placement = enabled
+        self.message.clear()
+        self.select()
+
     def select(self):
         if self.parking_phase is not None or self.motion or self.batch_name:
             self.stop_motion()
@@ -297,29 +308,19 @@ class RingDebugPanel(QWidget):
             self.session.cancel_ring_measurement()
             self.waiting = None
             self.message.clear()
-        parking = self.mode.currentData() == RING_PARKING
         number = self.target.currentData()
-        self.parking_panel.setVisible(parking)
-        self.point_panel.setVisible(not parking)
-        values = self.points.get(f"place{number}", (-90, 32, 0, 0))
-        center_target = number == 2
-        if center_target:
-            yaw, out = (field.value() for field in self.view_fields[:2])
-            values = (yaw, out, *values[2:])
-            self.jog_axis.setCurrentIndex(2)
-        for index, (field, value) in enumerate(zip(self.point_fields, values)):
-            field.setReadOnly(center_target and index < 2)
+        self.parking_panel.setVisible(not self.placement)
+        self.point_panel.setVisible(self.placement)
+        default = DEFAULT_PARKING_POSE[:2] if number == 2 else (-90, 32)
+        values = self.points.get(f"place{number}", (*default, 0, 0))
+        for field, value in zip(self.point_fields, values):
             field.setValue(value)
-        self.jog_axis.setEnabled(not center_target)
-        self.capture_point.setText("读取当前 Z" if center_target else "读取当前 XYZ")
         self.refresh(self.result)
-        self.changed.emit()
 
     def start_parking(self, *, align_heading):
         button = self.align if align_heading else self.position
         if not button.isEnabled():
             return
-        self.aligned = False
         self.positioned = False
         self.parking_phase = "heading" if align_heading else "position"
         self.parking.reset_attempts()
@@ -334,13 +335,13 @@ class RingDebugPanel(QWidget):
             self.light.apply(self.view_light.value())
 
     def view_edited(self, *_):
-        self.at_parking_view = self.positioned = self.aligned = False
+        self.at_parking_view = self.positioned = False
         self.base_ready = False
         self.parking = ParkingControl()
         self.message.setText("观察姿态已调整 · 点「到对车观察位」执行")
 
     def target_edited(self, *_):
-        self.positioned = self.aligned = False
+        self.positioned = False
         self.changed.emit()
 
     def capture_target_pixel(self):
@@ -355,14 +356,14 @@ class RingDebugPanel(QWidget):
             self.message.setText("已保存对车观察姿态、目标坐标和亮度")
 
     def go_to_view(self):
-        self.at_parking_view = self.positioned = self.aligned = False
+        self.at_parking_view = self.positioned = False
         self.parking = ParkingControl()
         self.apply_view_light()
         self.command(SETUP_PARK_VIEW, *(round(field.value() * 100) for field in self.view_fields))
 
     def stop_motion(self):
         if self.parking_phase is not None or (self.motion and self.motion[2] == SETUP_NUDGE):
-            self.positioned = self.aligned = False
+            self.positioned = False
         self.parking_phase = None
         self.pending_place_depth = None
         self.motion = None
@@ -376,14 +377,14 @@ class RingDebugPanel(QWidget):
                              else "已请求停止底盘和机械臂测试")
 
     def move_base_by_key(self, direction):
-        if not self.active or self.mode.currentData() != RING_PARKING:
+        if not self.active or self.placement:
             return
         if self.motion is not None or self.parking_phase is not None:
             return
         if not self.base_ready or not self.at_parking_view:
             self.message.setText("底盘未就绪 · 请到对车观察位并检查两板状态")
             return
-        self.positioned = self.aligned = False
+        self.positioned = False
         self.parking.reset_attempts()
         self.command(SETUP_NUDGE, direction, 4)
 
@@ -398,7 +399,7 @@ class RingDebugPanel(QWidget):
         self.motion = request, sent_at, action
         self.motion_label = label
         self.message.setText(f"{label} · 等待 32 完成" if label else "等待 STM32 执行")
-        self.update_controls(self.mode.currentData() == RING_PARKING, None, 0, None, None)
+        self.update_controls(not self.placement, None, 0, None, None)
 
     @staticmethod
     def transfer_command(action, slot, target, point, tray):
@@ -431,36 +432,40 @@ class RingDebugPanel(QWidget):
             return
         self.command(action, *pose, slot=slot if action in TRAY_ACTIONS else None, label=label)
 
-    def start_batch(self, *, retrieve):
-        targets = [choice.currentData() for choice in self.batch_targets]
-        if sorted(targets) != [1, 2, 3]:
-            self.message.setText("三个仓分别选 1、2、3 号靶，每个靶选一次")
-            return
+    def start_batch(self, *, retrieve, single=False):
         tray = [field.value() for field in self.tray_fields]
-        if any(f"place{target}" not in self.points for target in targets):
-            self.message.setText("先保存 1、2、3 号靶的固定点位")
-            return
+        if single:
+            point = tuple(field.value() for field in self.point_fields)
+            transfers = [(self.slot.currentData(), self.target.currentData(), point)]
+        else:
+            targets = [choice.currentData() for choice in self.batch_targets]
+            if sorted(targets) != [1, 2, 3]:
+                self.message.setText("三个仓分别选 1、2、3 号靶，每个靶选一次")
+                return
+            if any(f"place{target}" not in self.points for target in targets):
+                self.message.setText("先保存 1、2、3 号靶的固定点位")
+                return
+            transfers = []
+            for slot, target in enumerate(targets, start=1):
+                transfers.append((slot, target, self.points[f"place{target}"]))
         steps = deque()
         actions = (SETUP_PICK, SETUP_TRAY_STORE) if retrieve else (SETUP_TRAY_PICK, SETUP_PLACE)
-        for slot, target in enumerate(targets, start=1):
-            yaw, out, place, pick = self.points[f"place{target}"]
-            if target == 2:
-                yaw, out = (field.value() for field in self.view_fields[:2])
-            point = yaw, out, place, pick
+        for index, (slot, target, point) in enumerate(transfers, start=1):
             try:
                 for action in actions:
                     pose, label = self.transfer_command(action, slot, target, point, tray)
-                    steps.append((action, pose, slot, f"第 {slot}/3 件 · {label}"))
+                    steps.append((action, pose, slot, f"第 {index}/{len(transfers)} 件 · {label}"))
             except ValueError as exc:
                 self.message.setText(str(exc))
                 return
         self.batch_name = "抓回入仓" if retrieve else "放置"
+        self.batch_count = len(transfers)
         self.batch_steps = steps
         self.advance_batch()
 
     def advance_batch(self):
         if not self.batch_steps:
-            self.message.setText(f"全流程{self.batch_name}完成 · 3/3 件")
+            self.message.setText(f"{self.batch_name}完成 · {self.batch_count}/{self.batch_count} 件")
             self.batch_name = None
             return
         action, pose, slot, label = self.batch_steps.popleft()
@@ -480,9 +485,8 @@ class RingDebugPanel(QWidget):
     def capture_xyz(self):
         pose = self.arm_pose(self.link_status()[1])
         if pose:
-            if self.target.currentData() != 2:
-                for field, value in zip(self.point_fields, pose[:2]):
-                    field.setValue(value)
+            for field, value in zip(self.point_fields, pose[:2]):
+                field.setValue(value)
             self.point_fields[2 + self.try_kind.currentIndex()].setValue(pose[2])
 
     def jog(self, sign):
@@ -491,8 +495,6 @@ class RingDebugPanel(QWidget):
             return
         values = list(pose)
         axis = self.jog_axis.currentIndex()
-        if self.target.currentData() == 2 and axis < 2:
-            return
         values[axis] += sign
         values[0] = angle_delta(values[0], 0)
         values[1] = max(0, min(200, values[1]))
@@ -511,6 +513,8 @@ class RingDebugPanel(QWidget):
             self.message.setText("已保存仓口参数和批次靶号")
 
     def sample(self):
+        if self.placement:
+            return {}, None, None
         now = monotonic()
         result = self.result or {}
         stamp = result.get("read_time_monotonic_s")
@@ -520,7 +524,7 @@ class RingDebugPanel(QWidget):
         centers = result.get("ring_centers", {})
         angle = station_angle(centers)
         point = centers.get(2)
-        if point is None or self.mode.currentData() != RING_PARKING:
+        if point is None:
             return centers, angle, None
         u, v = point
         u0, v0 = (field.value() for field in self.parking_uv)
@@ -529,7 +533,7 @@ class RingDebugPanel(QWidget):
 
     def refresh(self, result):
         self.result = result
-        parking = self.mode.currentData() == RING_PARKING
+        parking = not self.placement
         centers, angle, error = self.sample()
         lines = ["  ·  ".join(
             f"{target} 号 ({centers[target][0]:.1f}, {centers[target][1]:.1f})" if target in centers
@@ -537,8 +541,6 @@ class RingDebugPanel(QWidget):
         if parking:
             u, v = (field.value() for field in self.parking_uv)
             lines.append(f"2 号目标 ({u:.1f}, {v:.1f}) px · 三靶水平")
-        elif self.target.currentData() == 2:
-            lines.append("2 号云台角和伸出量在「车身对齐测量」设置")
         if error is not None:
             du, dv, _ = error
             lines.append(f"Δu {du:+.1f}  Δv {dv:+.1f} px")
@@ -549,6 +551,7 @@ class RingDebugPanel(QWidget):
         if result and result.get("coordinate_space") == "raw_image_px" and result.get("frame_id") is not None:
             lines = ["切回畸变矫正画面后开始测量"]
         self.readout.setText("\n".join(lines))
+        self.readout.setVisible(parking)
         self.view.setVisible(parking)
         self.position.setVisible(parking)
         self.align.setVisible(parking)
@@ -584,7 +587,7 @@ class RingDebugPanel(QWidget):
         setup = snapshot[1] if snapshot is not None and now - snapshot[0] < 0.8 else None
         flags = setup[2] if setup else 0
         if setup is None:
-            self.at_parking_view = self.positioned = self.aligned = False
+            self.at_parking_view = self.positioned = False
         if self.motion:
             request, sent_at, action = self.motion
             if setup and snapshot[0] >= sent_at and setup[0] == request and setup[1] != SETUP_BUSY:
@@ -604,12 +607,9 @@ class RingDebugPanel(QWidget):
                     elif action == SETUP_ABOVE and self.pending_place_depth is not None:
                         pose = self.pending_place_depth
                         self.pending_place_depth = None
-                        self.command(SETUP_JOG, *pose)
-                        self.message.setText("到放置高度 · 夹爪保持原状态")
+                        self.command(SETUP_JOG, *pose, label="到放置高度（保持夹爪）")
                     elif action == SETUP_NUDGE:
                         self.message.setText("底盘停稳 · 等待新画面")
-                    elif action == SETUP_ABOVE and self.aligned:
-                        self.message.setText(f"车身已对齐 · 已到 {self.target.currentData()} 号靶上方")
                     else:
                         self.message.setText("STM32 动作完成")
                 else:
@@ -620,7 +620,9 @@ class RingDebugPanel(QWidget):
                     rejection = ("32 拒绝观察位 · 检查夹爪、坐标和固件是否更新" if action == SETUP_PARK_VIEW
                                  else "32 拒绝 · 检查姿态、深度和夹爪")
                     reason = {
-                        SETUP_REJECTED: rejection, SETUP_FAULT: "32 反馈运动故障", SETUP_STOPPED: "32 已停止",
+                        SETUP_REJECTED: rejection,
+                        SETUP_FAULT: f"32 · {MOTION_ERRORS.get(flags >> 4, '运动或位置反馈故障')}",
+                        SETUP_STOPPED: "32 已停止",
                     }.get(setup[1], "32 动作异常")
                     self.message.setText(f"{label} · {reason}，请核对实际料位" if label else reason)
             elif now - sent_at >= (2 if action == SETUP_NUDGE else 18) or setup is None:
@@ -661,7 +663,6 @@ class RingDebugPanel(QWidget):
         if direction is None:
             self.parking_phase = None
             self.positioned = True
-            self.aligned = align_heading
             self.message.setText("2 号位置和车身角度已对齐" if align_heading else
                                  "已到 2 号目标位置 · 请点「对齐车身」")
         elif direction == "angle":
@@ -673,7 +674,6 @@ class RingDebugPanel(QWidget):
         idle = self.motion is None and self.parking_phase is None and self.batch_name is None
         ready = self.active and idle and bool(flags & SETUP_ARM_READY)
         self.base_ready = ready and parking and self.at_parking_view and bool(flags & SETUP_BASE_READY)
-        self.mode.setEnabled(idle)
         self.target.setEnabled(idle and not parking)
         self.view.setEnabled(ready and parking)
         self.parking_panel.setEnabled(idle)
@@ -693,23 +693,19 @@ class RingDebugPanel(QWidget):
         fine_adjust = ready and pose is not None
         self.jog_minus.setEnabled(fine_adjust)
         self.jog_plus.setEnabled(fine_adjust)
-        self.to_place_depth.setEnabled(ready and self.aligned and self.point_fields[2].value() > 0)
+        self.to_place_depth.setEnabled(ready and not parking and self.point_fields[2].value() > 0)
         claw_open = arm is not None and bool(arm.flags & BENCH_CLAW_OPEN)
         claw_closed = arm is not None and not claw_open
         board_ready = ready and not parking
-        aligned_ready = board_ready and self.aligned
         self.try_down.setEnabled(ready and self.point_fields[2 + self.try_kind.currentIndex()].value() > 0)
-        self.place.setEnabled(aligned_ready and claw_closed)
-        self.pick.setEnabled(aligned_ready and claw_open)
+        self.place.setEnabled(board_ready and claw_closed)
+        self.pick.setEnabled(board_ready and claw_open)
         self.select_slot.setEnabled(board_ready and claw_open)
         self.tray_pick.setEnabled(board_ready and claw_open)
         self.tray_store.setEnabled(board_ready and claw_closed)
-        self.batch_place.setEnabled(aligned_ready and claw_open)
-        self.batch_pick.setEnabled(aligned_ready and claw_open)
-        if not parking:
-            hint = "" if self.aligned else "先在「车身对齐测量」完成对车"
-            self.place.setToolTip(hint)
-            self.pick.setToolTip(hint)
+        self.single_place.setEnabled(board_ready and claw_open)
+        self.batch_place.setEnabled(board_ready and claw_open)
+        self.batch_pick.setEnabled(board_ready and claw_open)
 
     def link_status(self):
         snapshot, _ = self.session.status_snapshot() if self.session is not None else (None, None)
@@ -723,7 +719,7 @@ class RingDebugPanel(QWidget):
         return None
 
     def clear_measurement(self):
-        self.at_parking_view = self.positioned = self.aligned = False
+        self.at_parking_view = self.positioned = False
         snapshot = self.session.setup_snapshot() if self.session is not None else None
         if self.motion or self.parking_phase is not None or self.batch_name or (snapshot and snapshot[1][1] == SETUP_BUSY):
             self.stop_motion()
@@ -789,10 +785,9 @@ class RingDebugPanel(QWidget):
             return image
         centers, angle, _ = self.sample()
         frame = image.copy()
-        if self.mode.currentData() == RING_PARKING:
-            u0, v0 = (round(field.value()) for field in self.parking_uv)
-            cv2.drawMarker(frame, (u0, v0), (255, 200, 60), cv2.MARKER_CROSS, 24, 2)
-            cv2.line(frame, (0, v0), (self.width - 1, v0), (255, 200, 60), 1)
+        u0, v0 = (round(field.value()) for field in self.parking_uv)
+        cv2.drawMarker(frame, (u0, v0), (255, 200, 60), cv2.MARKER_CROSS, 24, 2)
+        cv2.line(frame, (0, v0), (self.width - 1, v0), (255, 200, 60), 1)
         if (center := centers.get(2)) is not None:
             cv2.circle(frame, tuple(map(round, center)), 9, (0, 215, 255), 2, cv2.LINE_AA)
         if angle is not None:
