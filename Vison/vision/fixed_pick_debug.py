@@ -6,6 +6,7 @@ from math import dist, isfinite
 from pathlib import Path
 from time import monotonic
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox, QWidget,
 )
@@ -31,9 +32,13 @@ MOTION_ERRORS = {
     5: "电机位置无进展", 6: "电机运动超时", 7: "电机指令发送失败", 8: "停机指令发送失败",
     9: "回零后反馈交接超时", 10: "电机未停稳", 11: "运动被停止", 15: "云台运动故障",
 }
+RECOVERABLE_MOTION_ERRORS = (4, 10, 11)
+SETUP_FAILURE_REASONS = {4: "坐标反馈异常或运动未到位", 5: "串口心跳超时", 10: "点位动作超时"}
 
 
 class FixedPickPanel(QWidget):
+    vision_stage = Signal(str, bool)
+
     def __init__(self, session, *, frame_size=(640, 480), point_file=POINT_FILE):
         super().__init__()
         self.session = session
@@ -45,13 +50,18 @@ class FixedPickPanel(QWidget):
         self.pose = None
         self.motion = None
         self.motion_accepted = False
+        self.recoverable = False
         self.auto_running = False
         self.plan_only = False
+        self.single_color = None
         self.plan = None
         self.planned_point = None
         self.grab_started = None
         self.wait_started = None
         self.observation_anchors = {}
+        self.anchor_samples = deque(maxlen=3)
+        self.last_anchor_sample = None
+        self.auto_marking = False
         self.marking = False
         self.marked_slots = {}
         self.active = False
@@ -109,9 +119,11 @@ class FixedPickPanel(QWidget):
         for field in (self.yaw, self.out):
             field.setSpecialValueText("未设置")
         self.view = QPushButton("到观察位")
+        self.view.setToolTip("32 已回零且两轴停稳时，可解除部分运动故障并回观察位")
         self.save_view = QPushButton("保存观察位")
         self.save_view.setToolTip("保存观察位的伸出量、Z 和亮度")
-        self.mark_slots = QPushButton("标记观察三点")
+        self.auto_mark_slots = QPushButton("自动标三点")
+        self.mark_slots = QPushButton("手动标三点")
         self.wait_turn = QPushButton("等转动后到当前点")
         self.go_wait = QPushButton("到等待位")
         self.go = QPushButton("到抓取位")
@@ -123,19 +135,31 @@ class FixedPickPanel(QWidget):
         self.full_cycle.setToolTip("观察一次，按转向预测各件的等待点，自动抓取和入仓")
         self.dry_run = QPushButton("只试等料")
         self.dry_run.setToolTip("到观察位判方向，移动到预测点并显示停稳状态")
+        self.single_target = QComboBox()
+        self.single_target.setAccessibleName("单件目标色")
+        self.single_run = QPushButton("自动抓取一次")
+        self.single_run.setToolTip("观察三色并判断转向，抓取选定颜色一次，入仓后结束")
         self.open_claw, self.close_claw, self.stop = QPushButton("张开夹爪"), QPushButton("合上夹爪"), QPushButton("停止")
 
         layout = QFormLayout(self)
         layout.setContentsMargins(2, 4, 2, 4)
         layout.setVerticalSpacing(4)
         observation_actions = QHBoxLayout()
-        for button in (self.view, self.save_view, self.mark_slots):
+        for button in (self.view, self.save_view):
             observation_actions.addWidget(button)
         layout.addRow(observation_actions)
+        mark_actions = QHBoxLayout()
+        for button in (self.auto_mark_slots, self.mark_slots):
+            mark_actions.addWidget(button)
+        layout.addRow(mark_actions)
         cycle_actions = QHBoxLayout()
         for button in (self.dry_run, self.full_cycle, self.stop):
             cycle_actions.addWidget(button)
         layout.addRow(cycle_actions)
+        single_actions = QHBoxLayout()
+        single_actions.addWidget(self.single_target)
+        single_actions.addWidget(self.single_run)
+        layout.addRow("单件目标色", single_actions)
         layout.addRow(self.message)
         layout.addRow(self.point_status)
         layout.addRow(self.pose_text)
@@ -151,7 +175,7 @@ class FixedPickPanel(QWidget):
         layout.addRow("等待 Z 目标", self.wait_z)
         layout.addRow("等待位亮度", self.wait_light)
         layout.addRow("抓取 Z 目标", self.grab_z)
-        layout.addRow("抓后抬升 Z", self.lift_z)
+        layout.addRow("抓后停留 Z", self.lift_z)
         layout.addRow("当前点位", self.current_point)
         layout.addRow("入仓后去", self.next_point)
         layout.addRow("云台 °", self.yaw)
@@ -176,8 +200,9 @@ class FixedPickPanel(QWidget):
         self.wait_z.setToolTip("转盘转动时，到取料点后保持的下降量。数值越小，夹爪越高。")
         self.grab_z.setSuffix(" mm")
         self.lift_z.setSuffix(" mm")
-        self.lift_z.setToolTip("抓后抬到的 Z 坐标，从最高点向下量，0 mm 为最高点。")
+        self.lift_z.setToolTip("抓后停留的绝对 Z，从最高点向下量。带料缩回并转向仓口时沿用这个高度。")
         self.store_z.setSuffix(" mm")
+        self.store_z.setToolTip("实测仓口的绝对 Z，从最高点向下量。")
         self.grab_z.setToolTip("从最高点向下量。手动试走或点抓取时使用。")
         self.current_point.currentTextChanged.connect(self.select_point)
         self.next_point.currentTextChanged.connect(lambda: self.refresh_controls())
@@ -191,6 +216,7 @@ class FixedPickPanel(QWidget):
 
         self.view.clicked.connect(self.go_to_view)
         self.save_view.clicked.connect(self.save_observation_pose)
+        self.auto_mark_slots.clicked.connect(self.start_auto_marking)
         self.mark_slots.clicked.connect(self.start_marking_slots)
         self.wait_turn.clicked.connect(self.wait_for_turn)
         self.go_wait.clicked.connect(self.go_to_wait)
@@ -201,6 +227,7 @@ class FixedPickPanel(QWidget):
         self.store.clicked.connect(self.store_piece)
         self.full_cycle.clicked.connect(lambda: self.start_full_cycle())
         self.dry_run.clicked.connect(lambda: self.start_full_cycle(plan_only=True))
+        self.single_run.clicked.connect(lambda: self.start_full_cycle(single_color=self.single_target.currentData()))
         self.open_claw.clicked.connect(lambda: self.command(SETUP_CLAW_OPEN))
         self.close_claw.clicked.connect(lambda: self.command(SETUP_CLAW_CLOSE))
         self.stop.clicked.connect(self.stop_motion)
@@ -208,7 +235,7 @@ class FixedPickPanel(QWidget):
         self.claw_open = False
         self.read_config()
         self.select_point()
-        self.show_target()
+        self.restart_sequence()
 
     @staticmethod
     def spin(low, high, initial):
@@ -262,6 +289,8 @@ class FixedPickPanel(QWidget):
         if not self.at_view:
             self.message.setText("先到观察位，等转盘停下后再标记")
             return
+        self.auto_marking = False
+        self.reset_anchor_samples()
         self.marked_slots.clear()
         self.marking = True
         self.message.setText("在原图依次点下、左、右三处停稳物料的中心")
@@ -279,12 +308,76 @@ class FixedPickPanel(QWidget):
             self.marked_slots.clear()
             self.message.setText("请重新依次点三个分开的中心：下、左、右")
             return
-        if self.save_config(self.points, self.observation_roi, anchors=self.marked_slots):
-            self.observation_anchors = self.marked_slots.copy()
-            self.plan_text.setText("观察三点已保存")
-            self.message.setText("已保存下／左／右观察点")
+        self.save_observation_anchors(self.marked_slots, "已手动保存下／左／右观察点")
         self.marking = False
         self.refresh_controls()
+
+    def save_observation_anchors(self, anchors, message):
+        if not self.save_config(self.points, self.observation_roi, anchors=anchors):
+            return False
+        self.observation_anchors = anchors.copy()
+        self.plan_text.setText("观察三点已保存")
+        self.message.setText(message)
+        return True
+
+    def start_auto_marking(self):
+        if not self.at_view:
+            return
+        if len(set(self.selected_colors())) != 3:
+            self.message.setText("自动标点需要在抓取顺序里选三种不同颜色")
+            return
+        self.auto_marking = True
+        self.plan = None
+        self.reset_anchor_samples()
+        self.message.setText("等待三色停稳 · 自动标记下／左／右")
+
+    def reset_anchor_samples(self):
+        self.anchor_samples.clear()
+        self.last_anchor_sample = None
+
+    def observe_anchors(self, centers, stamp):
+        colors = set(self.selected_colors())
+        if set(centers) != colors or len(colors) != 3:
+            self.reset_anchor_samples()
+            return
+        if any(dist(centers[color], previous[color]) > STILL_PX
+               for previous in self.anchor_samples for color in colors):
+            self.reset_anchor_samples()
+        if self.last_anchor_sample is not None and stamp - self.last_anchor_sample < STILL_SAMPLE_INTERVAL_S:
+            return
+        self.anchor_samples.append(centers)
+        self.last_anchor_sample = stamp
+        if len(self.anchor_samples) < self.anchor_samples.maxlen:
+            return
+
+        points = [tuple(round(sum(sample[color][axis] for sample in self.anchor_samples) / len(self.anchor_samples))
+                        for axis in (0, 1)) for color in colors]
+        width, height = self.frame_size
+        if not all(0 <= u < width and 0 <= v < height for u, v in points):
+            return
+        down = points.pop(max(range(len(points)), key=lambda index: points[index][1]))
+        left, right = sorted(points)
+        anchors = {"下": down, "左": left, "右": right}
+        if (down[1] - max(left[1], right[1]) <= STILL_PX or right[0] - left[0] <= STILL_PX
+                or not TurntablePlan.valid_anchors(anchors)):
+            self.auto_marking = False
+            self.auto_running = False
+            self.single_color = None
+            self.reset_anchor_samples()
+            self.message.setText("三个中心无法区分下／左／右 · 可手动标点")
+            return
+        self.auto_marking = False
+        if self.save_observation_anchors(anchors, "已自动保存下／左／右观察点"):
+            if self.auto_running:
+                self.plan = TurntablePlan(anchors)
+                for sample in self.anchor_samples:
+                    self.plan.observe(sample, colors)
+                self.show_plan()
+                self.message.setText("已自动保存三点和颜色位置 · 等转盘起转判方向")
+        elif self.auto_running:
+            self.auto_running = False
+            self.single_color = None
+        self.reset_anchor_samples()
 
     def cancel_marking(self):
         if self.marking:
@@ -380,7 +473,19 @@ class FixedPickPanel(QWidget):
 
     def restart_sequence(self, *_):
         self.task_index = 0
+        previous = self.single_target.currentData()
+        self.single_target.clear()
+        for color in dict.fromkeys(self.selected_colors()):
+            self.single_target.addItem(COLORS[color], color)
+        if (index := self.single_target.findData(previous)) >= 0:
+            self.single_target.setCurrentIndex(index)
         self.show_target()
+
+    def target_color(self):
+        if self.auto_running and self.single_color is not None:
+            return self.single_color
+        colors = self.selected_colors()
+        return colors[self.task_index] if self.task_index < len(colors) else None
 
     def show_target(self):
         self.reset_samples()
@@ -409,6 +514,7 @@ class FixedPickPanel(QWidget):
         self.waiting_for_turn = True
         self.turn_origins.clear()
         self.last_frame = None
+        self.vision_stage.emit("observe", False)
         self.message.setText("等待转盘转动 · 检出物料移动后去当前点")
         self.refresh_controls()
 
@@ -440,34 +546,38 @@ class FixedPickPanel(QWidget):
             return
         self.command(SETUP_FIXED_GRAB, self.target_pose(), lift_height=self.lift_z.value())
 
-    def start_full_cycle(self, *, plan_only=False):
+    def start_full_cycle(self, *, plan_only=False, single_color=None):
         if not self.ready or self.loaded or not self.claw_open:
-            self.message.setText("全流程需要 32 就绪、空爪张开")
+            self.message.setText("自动抓取需要 32 就绪、空爪张开")
             return
-        if self.task_index >= len(self.selected_colors()):
+        colors = self.selected_colors()
+        if single_color is not None and len(colors) != 3:
+            self.message.setText("单件测试从三色中选一块，请先设置三种观察颜色")
+            return
+        if single_color is None and self.task_index >= len(colors):
             self.message.setText("本轮已完成 · 清空车载托盘后点「从第一件开始」")
             return
-        if len(set(self.selected_colors())) != len(self.selected_colors()):
+        if len(set(colors)) != len(colors):
             self.message.setText("抓取顺序请选不同颜色")
             return
         if any(name not in self.points for name in POINTS):
             self.message.setText("先保存下／左／右三个机械臂点位")
             return
-        if not TurntablePlan.valid_anchors(self.observation_anchors):
-            self.message.setText("先到观察位，点「标记观察三点」保存画面上的下／左／右")
-            return
         if max(self.wait_z.value(), self.lift_z.value()) >= self.grab_z.value():
             self.message.setText("等待 Z 和抓后抬升 Z 都应小于抓取 Z")
             return
         self.plan_only = plan_only
+        self.single_color = single_color
         self.auto_running = True
-        self.plan = TurntablePlan(self.observation_anchors)
+        self.plan = (TurntablePlan(self.observation_anchors)
+                     if TurntablePlan.valid_anchors(self.observation_anchors) else None)
         self.planned_point = None
         self.grab_started = None
         self.wait_started = None
         self.cycle_text.clear()
         self.cycle_text.hide()
-        self.show_plan()
+        if self.plan is not None:
+            self.show_plan()
         self.go_to_view()
 
     def show_plan(self):
@@ -475,19 +585,20 @@ class FixedPickPanel(QWidget):
         direction = {1: "顺时针", -1: "逆时针"}.get(self.plan.direction, "待判断")
         next_point = f" · 等料点 {self.planned_point}" if self.planned_point else ""
         colors = self.selected_colors()
-        if self.planned_point and self.task_index + 1 < len(colors):
+        if self.single_color is None and self.planned_point and self.task_index + 1 < len(colors):
             next_point += f" · 下件预计 {self.plan.next_point(colors[self.task_index + 1])}"
         self.plan_text.setText(f"{slots} · {direction}{next_point}")
 
     def observe_turntable(self, centers):
-        colors = self.selected_colors()
-        self.plan.observe(centers, set(colors[self.task_index:]))
+        colors = set(self.selected_colors() if self.single_color is not None
+                     else self.selected_colors()[self.task_index:])
+        self.plan.observe({color: point for color, point in centers.items() if color in colors}, colors)
         if not self.plan.direction:
             self.show_plan()
             if self.plan.colors:
                 self.message.setText("已记录颜色点位 · 等转盘起转判方向")
             return
-        self.planned_point = self.plan.next_point(colors[self.task_index])
+        self.planned_point = self.plan.next_point(self.target_color())
         self.plan.advance()
         self.show_plan()
         if self.current_point.currentText() == self.planned_point:
@@ -498,8 +609,7 @@ class FixedPickPanel(QWidget):
 
     def wait_for_auto_pick(self):
         self.wait_started = monotonic()
-        color = self.selected_colors()[self.task_index]
-        self.message.setText(f"在{self.planned_point}位等{COLORS[color]}色停稳")
+        self.message.setText(f"在{self.planned_point}位等{COLORS[self.target_color()]}色停稳")
 
     def point_xy_is_set(self):
         if self.yaw.value() < -180 or self.out.value() < 0:
@@ -509,13 +619,16 @@ class FixedPickPanel(QWidget):
 
     def store_piece(self):
         colors = self.selected_colors()
-        if self.auto_running:
+        if self.auto_running and self.single_color is None:
             name = (self.plan.next_point(colors[self.task_index + 1])
                     if self.task_index + 1 < len(colors) else self.planned_point)
             self.cycle_text.setText(f"入仓换仓后去{name}位")
             self.cycle_text.show()
         else:
             name = self.next_point.currentText()
+            if self.auto_running:
+                self.cycle_text.setText(f"正在入仓、换仓 · 完成后去{name}等待位")
+                self.cycle_text.show()
         if name not in self.points:
             self.message.setText("先保存「入仓后去」选中的点位")
             return
@@ -539,6 +652,8 @@ class FixedPickPanel(QWidget):
         self.reset_samples()
         if action not in (SETUP_CLAW_OPEN, SETUP_CLAW_CLOSE):
             self.at_view = self.at_point = False
+            self.auto_marking = False
+            self.reset_anchor_samples()
         sent_at = monotonic()
         request = self.session.setup_command(
             action, *(round(value * 100) for value in pose),
@@ -548,11 +663,24 @@ class FixedPickPanel(QWidget):
         self.motion = request, action, next_name, pose, sent_at, point_stage
         self.motion_accepted = False
         self.message.setText({
+            SETUP_FIXED_VIEW: f"前往观察位 · 伸出 {DEFAULT_VIEW_OUT_MM:g} mm · Z {pose[2]:.2f} mm",
+            SETUP_FIXED_VIEW_CUSTOM: f"前往观察位 · 伸出 {pose[1]:.2f} mm · Z {pose[2]:.2f} mm",
             SETUP_FIXED_POINT: f"前往{point_stage} · 云台 {pose[0]:.2f}° · 伸出 {pose[1]:.2f} mm · Z {pose[2]:.2f} mm",
             SETUP_FIXED_STORE_PREVIEW: f"前往存储位 · Z {pose[2]:.2f} mm · 保持夹爪",
+            SETUP_FIXED_STORE: f"入仓后去{next_name}位 · 等待 Z {pose[2]:.2f} mm",
             SETUP_FIXED_GRAB: f"抓取 · 下降到 Z {pose[2]:.2f} mm 后合爪",
         }.get(action, "等待 STM32 执行"))
         self.refresh_controls()
+        if stage := self.stage_for_action(action):
+            self.vision_stage.emit(stage, False)
+
+    @staticmethod
+    def stage_for_action(action):
+        if action in (SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM):
+            return "observe"
+        if action in (SETUP_FIXED_POINT, SETUP_FIXED_STORE):
+            return "wait"
+        return None
 
     def stop_motion(self):
         if self.marking:
@@ -563,8 +691,11 @@ class FixedPickPanel(QWidget):
             self.ready = False
         self.motion = None
         self.auto_running = False
+        self.single_color = None
+        self.auto_marking = False
         self.waiting_for_turn = self.at_view = self.at_point = False
         self.reset_samples()
+        self.reset_anchor_samples()
         self.message.setText("已取消等待或发出停止")
         self.refresh_controls()
 
@@ -573,6 +704,8 @@ class FixedPickPanel(QWidget):
         if self.motion is not None or self.waiting_for_turn or self.auto_running:
             self.stop_motion()
         self.active = self.at_view = self.at_point = False
+        self.auto_marking = False
+        self.reset_anchor_samples()
         self.reset_samples()
 
     def refresh(self, now, result, arm):
@@ -584,7 +717,10 @@ class FixedPickPanel(QWidget):
             if self.pose else "等待机械臂位置反馈"
         )
         flags = setup[2] if setup else 0
-        motion_error = MOTION_ERRORS.get(flags >> 4, "")
+        error_code = flags >> 4
+        motion_error = MOTION_ERRORS.get(error_code, "")
+        self.recoverable = error_code in RECOVERABLE_MOTION_ERRORS
+        setup_failure = SETUP_FAILURE_REASONS.get(arm.reason) if arm and setup and setup[1] == SETUP_FAULT else None
         self.supported = bool(flags & SETUP_FIXED)
         self.loaded = bool(flags & SETUP_FIXED_LOAD)
         self.ready = self.active and self.supported and bool(flags & SETUP_ARM_READY) and self.pose is not None
@@ -600,7 +736,7 @@ class FixedPickPanel(QWidget):
                 self.motion_accepted = True
             if matching and setup[1] != SETUP_BUSY:
                 self.motion = None
-                if setup[1] == SETUP_DONE:
+                if setup[1] == SETUP_DONE and not motion_error:
                     self.after = snapshot[0]
                     if action not in (SETUP_CLAW_OPEN, SETUP_CLAW_CLOSE):
                         self.at_view = action in (SETUP_FIXED_VIEW, SETUP_FIXED_VIEW_CUSTOM)
@@ -610,18 +746,30 @@ class FixedPickPanel(QWidget):
                         self.yaw.setValue(pose[0])
                         self.out.setValue(pose[1])
                         self.at_point = True
-                        if self.auto_running:
+                        if self.auto_running and self.single_color is not None:
+                            self.cycle_text.setText(
+                                f"抓取 {sent_at - self.grab_started:.2f} s · "
+                                f"入仓、换仓及到{name}等待位 {snapshot[0] - sent_at:.2f} s · "
+                                f"合计 {snapshot[0] - self.grab_started:.2f} s"
+                            )
+                        elif self.auto_running:
                             picked = self.selected_colors()[self.task_index]
                             self.plan.advance(picked)
                             self.planned_point = name if self.plan.colors else None
                             self.cycle_text.setText(f"下降到入仓换仓完成 {snapshot[0] - self.grab_started:.1f} s")
-                        self.task_index = min(self.task_index + 1, len(self.selected_colors()))
-                        self.show_target()
-                        if self.auto_running:
-                            self.show_plan()
+                        if self.single_color is None:
+                            self.task_index = min(self.task_index + 1, len(self.selected_colors()))
+                            self.show_target()
+                            if self.auto_running:
+                                self.show_plan()
+                        else:
+                            self.reset_samples()
+                    if stage := self.stage_for_action(action):
+                        self.vision_stage.emit(stage, True)
+                        result = None
                     self.message.setText({
-                        SETUP_FIXED_VIEW: "观察位就绪",
-                        SETUP_FIXED_VIEW_CUSTOM: "观察位就绪",
+                        SETUP_FIXED_VIEW: f"观察位就绪 · Z {pose[2]:.2f} mm",
+                        SETUP_FIXED_VIEW_CUSTOM: f"观察位就绪 · Z {pose[2]:.2f} mm",
                         SETUP_FIXED_POINT: f"已到{point_stage} · Z {pose[2]:.2f} mm",
                         SETUP_FIXED_STORE_PREVIEW: f"已到存储位 · Z {pose[2]:.2f} mm · 保持夹爪",
                         SETUP_FIXED_GRAB: "已合爪并抬升 · 可点入仓",
@@ -629,12 +777,26 @@ class FixedPickPanel(QWidget):
                         SETUP_CLAW_OPEN: "32 已执行张开夹爪",
                         SETUP_CLAW_CLOSE: "32 已执行合上夹爪",
                     }.get(action, "动作完成"))
+                    if self.at_view and not self.observation_anchors:
+                        self.start_auto_marking()
                     if self.auto_running:
                         if self.at_view:
-                            self.message.setText("观察位就绪 · 等剩余任务色停在标记点")
+                            if self.plan is None and not self.auto_marking:
+                                self.auto_running = False
+                                self.single_color = None
+                                self.message.setText(
+                                    f"已到观察位 · Z {pose[2]:.2f} mm · 请标记下／左／右三点，再启动自动抓取"
+                                )
+                            elif self.plan is not None:
+                                self.message.setText(f"观察位就绪 · Z {pose[2]:.2f} mm · 等任务色停在标记点")
                             result = None
                         elif action == SETUP_FIXED_GRAB:
                             self.store_piece()
+                        elif action == SETUP_FIXED_STORE and self.single_color is not None:
+                            color = COLORS[self.single_color]
+                            self.auto_running = False
+                            self.single_color = None
+                            self.message.setText(f"单件完成 · 已抓取{color}料并入仓")
                         elif action == SETUP_FIXED_STORE and self.task_index >= len(self.selected_colors()):
                             self.auto_running = False
                             self.message.setText(f"全流程完成 · 已入仓 {self.task_index} 件")
@@ -643,10 +805,15 @@ class FixedPickPanel(QWidget):
                             result = None
                 else:
                     self.auto_running = False
+                    self.single_color = None
                     if action in (SETUP_CLAW_OPEN, SETUP_CLAW_CLOSE) and setup[1] == SETUP_FAULT:
                         detail = "STM32 夹爪舵机输出失败"
-                    elif motion_error:
+                    elif setup[1] == SETUP_REJECTED and self.stage_for_action(action) == "observe" and self.recoverable:
+                        detail = "恢复未通过 · 检查空爪、位置反馈和两轴停稳状态"
+                    elif motion_error and (not setup_failure or motion_error != MOTION_ERRORS[11]):
                         detail = f"STM32 · {motion_error}"
+                    elif setup_failure:
+                        detail = f"STM32 · {setup_failure}"
                     elif setup[1] == SETUP_REJECTED and action == SETUP_FIXED_STORE and not self.loaded:
                         detail = "32 未报告固定抓取夹料 · 用「抓取」完成抬升后再入仓"
                     else:
@@ -655,6 +822,8 @@ class FixedPickPanel(QWidget):
                             SETUP_FAULT: "STM32 运动或反馈故障",
                             SETUP_STOPPED: "STM32 已停止",
                         }.get(setup[1], "动作异常")
+                    if action == SETUP_FIXED_STORE:
+                        detail = f"入仓／去{name}位（等待 Z {pose[2]:.2f} mm）中断 · {detail}"
                     self.message.setText(detail)
             elif now - sent_at >= (18 if self.motion_accepted else 1):
                 self.stop_motion()
@@ -664,7 +833,8 @@ class FixedPickPanel(QWidget):
             self.message.setText("当前固件没有固定抓取接口，请烧录新版机械臂固件")
         if self.auto_running and self.motion is None and not self.ready:
             self.auto_running = False
-            self.message.setText("32 未就绪 · 全流程已停止")
+            self.single_color = None
+            self.message.setText("32 未就绪 · 自动抓取已停止")
         self.observe(result or {})
         if self.auto_running and self.at_point and self.wait_started is not None:
             self.message.setText(self.wait_message(now - self.wait_started))
@@ -677,6 +847,10 @@ class FixedPickPanel(QWidget):
             reason = "正在等转盘转动 · 点停止可退出"
         elif self.motion is not None or setup[1] == SETUP_BUSY:
             reason = "动作执行中 · 完成后可继续试走"
+        elif setup_failure and motion_error and motion_error != MOTION_ERRORS[11]:
+            reason = f"STM32 · {setup_failure} · {motion_error}"
+        elif setup_failure:
+            reason = f"STM32 · {setup_failure}"
         elif motion_error:
             reason = f"STM32 · {motion_error}"
         elif self.loaded:
@@ -697,11 +871,14 @@ class FixedPickPanel(QWidget):
     def observe(self, result):
         stamp = result.get("read_time_monotonic_s")
         planning = self.auto_running and self.at_view
-        if (not (self.waiting_for_turn or self.at_point or planning) or not result.get("valid") or stamp is None
+        marking = self.at_view and self.auto_marking
+        if (not (self.waiting_for_turn or self.at_point or planning or marking) or not result.get("valid") or stamp is None
                 or result.get("recognition_roi") != self.observation_roi):
             self.reset_samples()
             self.turn_origins.clear()
-            if planning:
+            if marking:
+                self.reset_anchor_samples()
+            if planning and self.plan is not None:
                 self.plan.samples.clear()
                 self.plan.last_vote = 0
             return
@@ -713,10 +890,12 @@ class FixedPickPanel(QWidget):
             center = tuple(item["center"])
             if all(isfinite(value) for value in center):
                 by_color.setdefault(item["competition_id"], []).append(center)
+        if marking:
+            self.observe_anchors({color: points[0] for color, points in by_color.items() if len(points) == 1}, stamp)
+            return
         if planning:
-            remaining = set(self.selected_colors()[self.task_index:])
             self.observe_turntable({color: points[0] for color, points in by_color.items()
-                                    if color in remaining and len(points) == 1})
+                                    if len(points) == 1})
             return
         if self.waiting_for_turn:
             unambiguous = {color: points[0] for color, points in by_color.items() if len(points) == 1}
@@ -726,8 +905,7 @@ class FixedPickPanel(QWidget):
             if any(dist(point, self.turn_origins[color]) >= TURN_PX for color, point in unambiguous.items()):
                 self.go_to_wait()
             return
-        colors = self.selected_colors()
-        targets = by_color.get(colors[self.task_index], []) if self.task_index < len(colors) else []
+        targets = by_color.get(self.target_color(), [])
         if len(targets) != 1:
             self.reset_samples()
             return
@@ -753,7 +931,7 @@ class FixedPickPanel(QWidget):
             self.grab_piece()
 
     def wait_message(self, elapsed):
-        color = COLORS[self.selected_colors()[self.task_index]]
+        color = COLORS[self.target_color()]
         return f"{self.planned_point}位等{color}色停稳 · 已等 {max(0, elapsed):.1f} s"
 
     def refresh_controls(self):
@@ -771,7 +949,9 @@ class FixedPickPanel(QWidget):
             choice.setEnabled(can_command and not self.loaded)
         self.restart.setEnabled(can_command and not self.loaded and self.task_index > 0)
         self.view.setEnabled(can_command)
+        self.view.setText("恢复到观察位" if self.recoverable else "到观察位")
         self.save_view.setEnabled(can_command)
+        self.auto_mark_slots.setEnabled(can_command and self.at_view)
         self.mark_slots.setEnabled(can_command and self.at_view)
         self.wait_turn.setEnabled(can_command and not at_store_selection)
         self.go_wait.setEnabled(can_command and not at_store_selection)
@@ -783,6 +963,8 @@ class FixedPickPanel(QWidget):
         self.store.setEnabled(can_command)
         self.full_cycle.setEnabled(can_command)
         self.dry_run.setEnabled(can_command)
+        self.single_target.setEnabled(can_command)
+        self.single_run.setEnabled(can_command)
         self.capture.setEnabled(can_command)
         self.open_claw.setEnabled(can_command)
         self.close_claw.setEnabled(can_command)

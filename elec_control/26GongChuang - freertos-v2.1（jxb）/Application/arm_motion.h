@@ -84,7 +84,7 @@ typedef enum {
     ARM_MOTION_ERROR_ABORTED
 } ArmMotionError;
 
-/* 只读状态；错误锁存，复位并重新回零后才能再接收运动请求。
+/* 只读状态；错误锁存。固定抓取回观察位可以恢复已停稳的部分故障。
  * DONE只表示本次毫米请求完成；IDLE仅表示回零后尚无运动请求。
  * STOP错误表示停机指令发送失败，不能据此认为实机已停止。 */
 extern volatile ArmMotionState arm_motion_state;
@@ -114,6 +114,9 @@ HAL_StatusTypeDef Arm_MoveBothToMm(float down_mm, float out_mm,
 uint8_t Arm_IsBusy(void);
 /* 由运动任务撤销待执行动作或停止当前两轴运动，供协同动作故障时调用。 */
 void Arm_RequestMotionStop(void);
+
+/* 已回零且两轴有停机后的新反馈时，解除可恢复的运动锁存。 */
+uint8_t Arm_TryRecoverStoppedMotion(void);
 
 /* 要求回零DONE；新鲜度沿用驱动300ms，过期/未收到返回HAL_BUSY。
  * 非法地址、空指针、未回零或超出标定范围返回HAL_ERROR，失败时不修改输出。 */

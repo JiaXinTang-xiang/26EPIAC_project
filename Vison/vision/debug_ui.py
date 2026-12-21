@@ -358,7 +358,6 @@ class DebugWindow(QMainWindow):
         self.active_pick_colors = None
         self.hsv_editors = {}
         self.editor_frame = None
-        self.last_pick_arrival = None
         self.pick_light_request = None
         self.raw_before_fixed = raw
         self.observing, self.closing = True, False
@@ -428,6 +427,7 @@ class DebugWindow(QMainWindow):
         self.hsv_stage = QComboBox()
         for stage, name in PICK_STAGES.items():
             self.hsv_stage.addItem(f"{name}阈值", stage)
+        self.hsv_stage.setToolTip("切换预览使用的阈值和亮度。机械臂移动后按目标位置自动切换。")
         self.hsv_stage.setVisible(False)
         roi_row.addWidget(self.select_roi)
         roi_row.addWidget(self.clear_roi)
@@ -474,7 +474,10 @@ class DebugWindow(QMainWindow):
         self.select_roi.toggled.connect(self.toggle_roi_selection)
         self.clear_roi.clicked.connect(lambda: self.set_observation_roi(None))
         self.open_hsv_editor.toggled.connect(self.show_hsv_editor)
-        self.hsv_stage.currentIndexChanged.connect(self.select_hsv_editor)
+        self.hsv_stage.currentIndexChanged.connect(self.preview_hsv_stage)
+        self.fixed_panel.vision_stage.connect(self.apply_pick_stage)
+        for stage, field in (("observe", self.fixed_panel.view_light), ("wait", self.fixed_panel.wait_light)):
+            field.valueChanged.connect(lambda percent, stage=stage: self.pick_brightness_edited(stage))
         self.worker.finished.connect(self.worker_finished)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -724,9 +727,13 @@ class DebugWindow(QMainWindow):
         active = self.fixed_pick and self.observing
         roi = panel.observation_roi if active else None
         marking = active and panel.marking
-        can_edit = active and not marking and not panel.waiting_for_turn and panel.motion is None and not panel.auto_running
+        can_edit = (
+            active and not marking and not panel.auto_marking and not panel.waiting_for_turn
+            and panel.motion is None and not panel.auto_running
+        )
         self.select_roi.setEnabled(can_edit)
         self.clear_roi.setEnabled(can_edit and roi is not None)
+        self.hsv_stage.setEnabled(can_edit)
         if not can_edit:
             self.select_roi.setChecked(False)
         if marking:
@@ -751,18 +758,34 @@ class DebugWindow(QMainWindow):
             self.preview.update()
         if self.fixed_pick:
             colors = frozenset(panel.selected_colors())
-            arrived = (panel.at_view or panel.at_point) and panel.after != self.last_pick_arrival
-            if arrived:
-                self.last_pick_arrival = panel.after
-                self.pick_stage = "observe" if panel.at_view else "wait"
-                self.light.apply(panel.view_light.value() if panel.at_view else panel.wait_light.value())
-                self.pick_light_request = self.light.request
-                self.show_material_profile()
-                if self.open_hsv_editor.isChecked():
-                    self.select_hsv_stage()
-            if arrived or (roi, colors) != (self.active_observation_roi, self.active_pick_colors):
+            if (roi, colors) != (self.active_observation_roi, self.active_pick_colors):
                 self.active_observation_roi, self.active_pick_colors = roi, colors
                 self.select_fixed_preview()
+
+    def apply_pick_stage(self, stage, arrived=False):
+        if not self.fixed_pick:
+            return
+        self.pick_stage = stage
+        panel = self.fixed_panel
+        brightness = (panel.view_light if stage == "observe" else panel.wait_light).value()
+        # 发送动作时先切场景，到位时丢掉运动中的画面。
+        light_pending = self.light.request is not None and self.light.percent == brightness
+        if not arrived or (not light_pending and self.light.applied_percent != brightness):
+            self.light.apply(brightness)
+        self.pick_light_request = self.light.request
+        self.show_material_profile()
+        if self.open_hsv_editor.isChecked():
+            self.select_hsv_stage()
+        panel.reset_samples()
+        self.select_fixed_preview()
+        self.render_result(None, empty_result("material", "waiting" if self.observing else "paused"), 0)
+
+    def pick_brightness_edited(self, stage):
+        if stage == self.pick_stage:
+            self.apply_pick_stage(stage)
+
+    def preview_hsv_stage(self):
+        self.apply_pick_stage(self.hsv_stage.currentData())
 
     def show_hsv_editor(self, visible):
         self.open_hsv_editor.setText("返回识别画面" if visible else "调阈值")
@@ -774,11 +797,10 @@ class DebugWindow(QMainWindow):
             self.preview_pages.setCurrentWidget(self.preview)
 
     def select_hsv_stage(self):
-        index = self.hsv_stage.findData(self.pick_stage)
-        if self.hsv_stage.currentIndex() == index:
-            self.select_hsv_editor()
-        else:
-            self.hsv_stage.setCurrentIndex(index)
+        self.hsv_stage.blockSignals(True)
+        self.hsv_stage.setCurrentIndex(self.hsv_stage.findData(self.pick_stage))
+        self.hsv_stage.blockSignals(False)
+        self.select_hsv_editor()
 
     def select_hsv_editor(self):
         stage = self.hsv_stage.currentData()

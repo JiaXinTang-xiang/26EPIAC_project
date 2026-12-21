@@ -11,6 +11,7 @@ class LightControls(QWidget):
         self.session = session
         self.request = None
         self.percent = 50
+        self.applied_percent = None
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.brightness = QSpinBox()
@@ -38,6 +39,7 @@ class LightControls(QWidget):
             self.brightness.setValue(percent)
             self.brightness.blockSignals(False)
         if self.session is not None:
+            self.applied_percent = None
             raw = round(percent * 255 / 100) if percent not in (0, 50) else None
             request = self.session.set_light(percent != 0, brightness=raw)
             self.request = request, monotonic() + 1.0
@@ -53,6 +55,7 @@ class LightControls(QWidget):
             if status:
                 self.status.setText("灯光控制失败")
             else:
+                self.applied_percent = self.percent if enabled else 0
                 self.status.setText(f"灯已开 · {self.percent}%" if enabled else "灯已关")
         elif now >= deadline:
             self.status.setText("灯光指令无回执")

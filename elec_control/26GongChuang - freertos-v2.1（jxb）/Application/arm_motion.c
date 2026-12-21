@@ -26,6 +26,7 @@ typedef struct {
 static ArmMoveRequest motion_request;
 static uint32_t motion_request_tick;
 static volatile uint8_t motion_stop_requested;
+static uint32_t motion_fault_tick;
 static uint8_t clearance_locked;
 static uint8_t extend_tracking, extend_target_pending;
 
@@ -268,10 +269,45 @@ static HAL_StatusTypeDef Arm_StopBoth(void)
 static void Arm_MotionFail(ArmMotionError error)
 {
     HAL_StatusTypeDef stopped = Arm_StopBoth();
+    motion_fault_tick = HAL_GetTick();
     arm_motion_error = error;
     if (stopped != HAL_OK)
         arm_motion_error = ARM_MOTION_ERROR_STOP;
     arm_motion_state = ARM_MOTION_ERROR;
+}
+
+uint8_t Arm_TryRecoverStoppedMotion(void)
+{
+    StepMotorMotionFeedback lift, extend;
+    if (!Arm_HomingSucceeded() || arm_motion_state != ARM_MOTION_ERROR ||
+        StepMotor_GetMotionFeedback(1U, &lift) != HAL_OK ||
+        StepMotor_GetMotionFeedback(2U, &extend) != HAL_OK ||
+        (int32_t)(lift.position_tick_ms - motion_fault_tick) <= 0 ||
+        (int32_t)(extend.position_tick_ms - motion_fault_tick) <= 0 ||
+        (int32_t)(lift.speed_tick_ms - motion_fault_tick) <= 0 ||
+        (int32_t)(extend.speed_tick_ms - motion_fault_tick) <= 0 ||
+        lift.speed_rpm != 0 || extend.speed_rpm != 0 ||
+        lift.position < STEP_MOTOR1_RIGHT_LIMIT_COUNTS || lift.position > STEP_MOTOR_LEFT_LIMIT_COUNTS ||
+        extend.position < STEP_MOTOR2_RIGHT_LIMIT_COUNTS || extend.position > STEP_MOTOR_LEFT_LIMIT_COUNTS ||
+        (lift.position <= ARM_CLEARANCE_RELEASE_COUNTS && extend.position > ARM_CLEARANCE_EXTEND_COUNTS))
+        return 0U;
+
+    uint8_t recovered = 0U;
+    taskENTER_CRITICAL();
+    if (arm_motion_state == ARM_MOTION_ERROR &&
+        (arm_motion_error == ARM_MOTION_ERROR_ABORTED ||
+         arm_motion_error == ARM_MOTION_ERROR_FEEDBACK_LOST ||
+         arm_motion_error == ARM_MOTION_ERROR_NOT_SETTLED))
+    {
+        motion_stop_requested = 0U;
+        extend_tracking = extend_target_pending = 0U;
+        clearance_locked = lift.position <= ARM_CLEARANCE_RELEASE_COUNTS;
+        arm_motion_error = ARM_MOTION_ERROR_NONE;
+        arm_motion_state = ARM_MOTION_IDLE;
+        recovered = 1U;
+    }
+    taskEXIT_CRITICAL();
+    return recovered;
 }
 
 /* 移动许可和目标范围由调用方检查，再转成驱动器方向和脉冲数。 */

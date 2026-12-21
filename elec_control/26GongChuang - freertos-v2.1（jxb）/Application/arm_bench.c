@@ -32,6 +32,9 @@ static uint8_t setup_action, setup_result = SETUP_DONE, setup_tray_slot;
 static float setup_yaw, setup_out, setup_down;
 static float next_yaw, next_out, next_down;
 static float grab_lift_down;
+static float setup_transfer_down;
+static float setup_turn_deg;
+static uint8_t setup_tray_turning;
 static uint32_t setup_tick, tray_tick;
 static uint8_t fixed_load;
 
@@ -60,11 +63,13 @@ static void Bench_ReadPose(void)
 {
     float yaw = -g_gimbal_motion.actual_pos * BENCH_RAD_TO_DEG;
     float out, down;
+    /* 先取反馈时间。中断在 HAL_GetTick() 后刷新时间会让无符号帧龄下溢。 */
+    const uint32_t yaw_feedback_tick = g_gimbal_can.rx.last_feedback_tick;
     status.pose_valid = Arm_GetPositionMm(2U, &out) == HAL_OK &&
                         Arm_GetPositionMm(1U, &down) == HAL_OK &&
                         g_gimbal_home.phase == 2U && g_gimbal_motion.error == GIMBAL_MOTION_OK &&
                         g_gimbal_can.rx.feedback_count != 0U &&
-                        HAL_GetTick() - g_gimbal_can.rx.last_feedback_tick <= 300U &&
+                        HAL_GetTick() - yaw_feedback_tick <= 300U &&
                         isfinite(yaw);
     if (status.pose_valid)
     {
@@ -363,7 +368,13 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
     Bench_ReadPose();
     const uint8_t tray_action = action >= SETUP_TRAY_SELECT && action <= SETUP_TRAY_STORE;
     const uint8_t store_preview = action == SETUP_FIXED_STORE_PREVIEW;
-    if (!ArmBench_SetupReady() || action < SETUP_VIEW || action == SETUP_NUDGE ||
+    const uint8_t store_motion = action == SETUP_FIXED_STORE || store_preview;
+    const uint8_t fixed_view = action == SETUP_FIXED_VIEW || action == SETUP_FIXED_VIEW_CUSTOM;
+    const uint8_t recover_view = fixed_view && arm_motion_state == ARM_MOTION_ERROR &&
+                                 setup_result != SETUP_BUSY && status.pose_valid && Bench_YawReady() &&
+                                 !status.z_held && !ArmBench_Tracking() && !Bench_MovingZ() &&
+                                 status.state != ARM_BENCH_PREPARING && Claw_GetState() == CLAW_STATE_OPEN;
+    if ((!ArmBench_SetupReady() && !recover_view) || action < SETUP_VIEW || action == SETUP_NUDGE ||
         (action > SETUP_FIXED_VIEW_CUSTOM && action != SETUP_PARK_VIEW && !tray_action && !store_preview) ||
         (fixed_load && action != SETUP_FIXED_STORE && action != SETUP_TRAY_STORE &&
          action != SETUP_CLAW && !store_preview) ||
@@ -376,7 +387,7 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
     }
     else if (action == SETUP_ABOVE)
         down = ARM_PICK_PLACE_OBSERVE_DOWN_MM;
-    else if (action == SETUP_FIXED_VIEW || action == SETUP_FIXED_VIEW_CUSTOM)
+    else if (fixed_view)
     {
         yaw = ARM_BENCH_OBSERVE_ANGLE_DEG;
         if (action == SETUP_FIXED_VIEW) out = ARM_BENCH_OUT_MM;
@@ -402,6 +413,8 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
             ((action == SETUP_PICK || action == SETUP_FIXED_POINT || action == SETUP_FIXED_GRAB ||
               action == SETUP_PARK_VIEW || action == SETUP_TRAY_SELECT || action == SETUP_TRAY_PICK) &&
              Claw_GetState() != CLAW_STATE_OPEN))
+            return SETUP_REJECTED;
+        if (recover_view && !Arm_TryRecoverStoppedMotion())
             return SETUP_REJECTED;
         setup_step = SETUP_MOVE;
         if (fabsf(remainderf(yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
@@ -432,10 +445,10 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
             yaw = target.yaw;
             out = target.out;
             down = target.down;
-            if (Bench_AtSetupXY(yaw, out) && fabsf(status.down_mm - down) <= 0.2f)
-                setup_step = SETUP_WAIT;
+            if (Bench_AtSetupXY(yaw, out))
+                setup_step = fabsf(status.down_mm - down) <= 0.2f ? SETUP_WAIT : SETUP_POINT_LOWER;
             else
-                setup_step = Bench_AxesStowed() ? SETUP_TURN : SETUP_STOW;
+                setup_step = SETUP_STOW;
         }
     }
     status.state = ARM_BENCH_STOPPED;
@@ -445,6 +458,9 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
     setup_yaw = yaw;
     setup_out = out;
     setup_down = down;
+    /* 固定抓取后带料转运沿用示教高度，重新试走仓口时仍回到该高度。 */
+    setup_transfer_down = store_motion && fixed_load ? grab_lift_down : 0.0f;
+    setup_tray_turning = 0U;
     setup_tick = host_ms = now;
     setup_result = SETUP_BUSY;
     return setup_result;
@@ -452,29 +468,47 @@ uint8_t ArmBench_SetupStart(uint8_t action, float yaw, float out, float down,
 
 static void Bench_PollSetup(uint32_t now)
 {
-    if (!status.pose_valid || arm_motion_state == ARM_MOTION_ERROR ||
-        now - host_ms > ARM_BENCH_Z_HEARTBEAT_MS || now - setup_tick > ARM_BENCH_Z_TIMEOUT_MS)
+    uint8_t failure = ARM_BENCH_NO_REASON;
+    if (!status.pose_valid || arm_motion_state == ARM_MOTION_ERROR)
+        failure = ARM_BENCH_MOTION_FAULT;
+    else if (now - host_ms > ARM_BENCH_Z_HEARTBEAT_MS)
+        failure = ARM_BENCH_TIMEOUT;
+    else if (now - setup_tick > ARM_BENCH_Z_TIMEOUT_MS)
+        failure = ARM_BENCH_SETUP_TIMEOUT;
+    if (failure != ARM_BENCH_NO_REASON)
     {
         ArmBench_SetupStop();
+        status.reason = failure;
         setup_result = SETUP_FAULT;
         return;
     }
-    if (!Bench_Settled()) return;
     const uint8_t table_action = setup_action >= SETUP_TRY && setup_action <= SETUP_PICK;
     const uint8_t storing = setup_action == SETUP_FIXED_STORE;
     const uint8_t grabbing = setup_action == SETUP_FIXED_GRAB;
     const uint8_t store_preview = setup_action == SETUP_FIXED_STORE_PREVIEW;
+    const uint8_t store_motion = storing || store_preview;
     const uint8_t tray_action = setup_action >= SETUP_TRAY_SELECT && setup_action <= SETUP_TRAY_STORE;
     const uint8_t retract_after_claw = grabbing || tray_action;
     const float above = table_action ? ARM_PICK_PLACE_OBSERVE_DOWN_MM : setup_down;
     const float retract_down = grabbing ? grab_lift_down : 0.0f;
+    const float transfer_down = setup_transfer_down;
+    const uint8_t transfer_ready = status.out_mm <= 1.0f && status.down_mm <= transfer_down + 0.2f;
+    const uint8_t overlap = store_motion || setup_tray_turning;
+    const uint8_t wait_tray = setup_tray_turning && now - tray_tick < TRAY_AFTER_PLACE_WAIT_MS;
+    if (!Bench_LinearReady() || (!Bench_YawReady() && !(overlap && setup_step == SETUP_MOVE)))
+        return;
     HAL_StatusTypeDef result = HAL_OK;
     switch (setup_step)
     {
     case SETUP_STOW:
-        if (store_preview && status.down_mm > 0.2f)
+        if (store_motion)
         {
-            result = Arm_LiftOnlyToMm(0.0f, ARM_BENCH_LIFT_RPM);
+            if (status.down_mm > transfer_down + 0.2f)
+                result = Arm_LiftOnlyToMm(transfer_down, ARM_PICK_PLACE_LIFT_RPM);
+            else if (status.out_mm > 1.0f)
+                result = Arm_ExtendToMm(0.0f, ARM_PICK_PLACE_EXTEND_RPM);
+            else
+                setup_step = SETUP_TURN;
             break;
         }
         result = Arm_MoveBothToMm(0, 0, ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM);
@@ -501,19 +535,45 @@ static void Bench_PollSetup(uint32_t now)
             setup_step = SETUP_TURN;
         break;
     case SETUP_TURN:
-        result = Bench_AxesStowed() && Gimbal_MoveTo(setup_yaw, ARM_BENCH_OBSERVE_SPEED_DEG_S)
+        setup_turn_deg = fabsf(remainderf(setup_yaw - status.yaw_deg, 360.0f));
+        result = (store_motion || setup_action == SETUP_FIXED_POINT ? transfer_ready : Bench_AxesStowed()) &&
+                 Gimbal_MoveTo(setup_yaw, ARM_BENCH_OBSERVE_SPEED_DEG_S)
             ? HAL_OK : HAL_ERROR;
         setup_step = SETUP_MOVE;
         break;
     case SETUP_MOVE:
-        if (fabsf(remainderf(setup_yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
+        if (wait_tray) return;
+        if (!Bench_YawReady())
+        {
+            if (status.down_mm > transfer_down + 0.2f) return;
+            if (Gimbal_IsApproachingTarget(ARM_BENCH_OVERLAP_FINAL_DEG))
+            {
+                /* 只有上升可以与剩余转向、伸出一起走，最终下降留到 XY 到位。 */
+                if (setup_down < status.down_mm - 0.2f)
+                    result = Arm_MoveBothToMm(setup_down, setup_out,
+                                              ARM_BENCH_LIFT_RPM, ARM_BENCH_EXTEND_RPM);
+                else if (fabsf(setup_out - status.out_mm) > 1.0f)
+                    result = Arm_ExtendToMm(setup_out, ARM_BENCH_EXTEND_RPM);
+                setup_step = SETUP_POINT_LOWER;
+                setup_tick = now;
+            }
+            else if (setup_turn_deg >= ARM_BENCH_OVERLAP_LARGE_TURN_DEG &&
+                     Gimbal_IsApproachingTarget(setup_turn_deg * 0.5f))
+            {
+                const float early_out = fminf(setup_out, ARM_BENCH_OVERLAP_EARLY_OUT_MM);
+                if (early_out > status.out_mm + 1.0f)
+                    result = Arm_ExtendToMm(early_out, ARM_BENCH_EXTEND_RPM);
+            }
+            break;
+        }
+        else if (fabsf(remainderf(setup_yaw - status.yaw_deg, 360.0f)) > GIMBAL_ARRIVAL_TOLERANCE_DEG)
             result = HAL_ERROR;
         else if (setup_action == SETUP_FIXED_POINT || setup_action == SETUP_PARK_VIEW ||
                  storing || tray_action || store_preview)
         {
-            /* 水平坐标变化时在高位先做伸缩，XY 到位后才下降。 */
-            if (!Bench_AtSetupXY(setup_yaw, setup_out) && status.down_mm > 0.2f)
-                result = Arm_LiftOnlyToMm(0.0f, ARM_BENCH_LIFT_RPM);
+            /* 保持转运高度完成伸缩，XY 到位后再走到最终 Z。 */
+            if (!Bench_AtSetupXY(setup_yaw, setup_out) && status.down_mm > transfer_down + 0.2f)
+                result = Arm_LiftOnlyToMm(transfer_down, ARM_BENCH_LIFT_RPM);
             setup_step = SETUP_POINT_EXTEND;
             setup_tick = now;
             break;
@@ -525,7 +585,7 @@ static void Bench_PollSetup(uint32_t now)
     case SETUP_POINT_EXTEND:
         if (!Bench_AtSetupXY(setup_yaw, setup_out))
         {
-            if (status.down_mm > 0.2f)
+            if (status.down_mm > transfer_down + 0.2f)
                 result = HAL_ERROR;
             else
                 result = Arm_ExtendToMm(setup_out, ARM_BENCH_EXTEND_RPM);
@@ -589,7 +649,10 @@ static void Bench_PollSetup(uint32_t now)
         }
         else if (storing)
         {
-            result = Arm_MoveBothToMm(0, 0, ARM_PICK_PLACE_LIFT_RPM, ARM_PICK_PLACE_EXTEND_RPM);
+            /* 仓口高于转运位时维持仓口高度，退出时只抬升或保持。 */
+            setup_transfer_down = fminf(setup_down, transfer_down);
+            result = Arm_MoveBothToMm(setup_transfer_down, 0.0f,
+                                      ARM_PICK_PLACE_LIFT_RPM, ARM_PICK_PLACE_EXTEND_RPM);
             setup_step = SETUP_STORE_TRAY;
             setup_tick = now;
         }
@@ -615,12 +678,12 @@ static void Bench_PollSetup(uint32_t now)
             setup_result = SETUP_DONE;
         break;
     case SETUP_STORE_TRAY:
-        result = Bench_AxesStowed() ? Tray_AdvanceAfterPick() : HAL_ERROR;
+        result = transfer_ready ? Tray_AdvanceAfterPick() : HAL_ERROR;
         tray_tick = now;
+        setup_tray_turning = 1U;
         setup_step = SETUP_STORE_NEXT;
         break;
     case SETUP_STORE_NEXT:
-        if (now - tray_tick < TRAY_AFTER_PLACE_WAIT_MS) return;
         setup_action = SETUP_FIXED_POINT;
         setup_yaw = next_yaw;
         setup_out = next_out;
@@ -632,6 +695,7 @@ static void Bench_PollSetup(uint32_t now)
     if (result != HAL_OK)
     {
         ArmBench_SetupStop();
+        status.reason = ARM_BENCH_MOTION_FAULT;
         setup_result = SETUP_FAULT;
     }
 }

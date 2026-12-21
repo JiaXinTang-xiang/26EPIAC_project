@@ -368,21 +368,25 @@ HAL_StatusTypeDef StepMotor_GetMotionFeedback(uint8_t addr, StepMotorMotionFeedb
     if (addr < 1 || addr > STEP_MOTOR_MAX_ADDR || feedback == NULL)
         return HAL_ERROR;
     uint8_t index = (uint8_t)(addr - 1);
-    uint32_t before = g_motion_sequence[index];
-    if ((before & 1U) || !g_read_slots[index].valid || !g_read_slots[index].pos_valid)
-        return HAL_BUSY;
-    StepMotorMotionFeedback snapshot;
-    snapshot.position = g_read_slots[index].pos;
-    snapshot.speed_rpm = g_read_slots[index].rpm;
-    snapshot.position_tick_ms = g_position_tick_ms[index];
-    snapshot.speed_tick_ms = g_speed_tick_ms[index];
-    if (before != g_motion_sequence[index])
-        return HAL_BUSY;
-    uint32_t now = HAL_GetTick();
-    if ((now - snapshot.position_tick_ms) > 300U || (now - snapshot.speed_tick_ms) > 300U)
-        return HAL_BUSY;
-    *feedback = snapshot;
-    return HAL_OK;
+    /* 读取途中收到 CAN 应答时重读，避免把一次缓存更新当成反馈丢失。 */
+    for (uint8_t attempt = 0; attempt < 3U; ++attempt)
+    {
+        uint32_t before = g_motion_sequence[index];
+        if (before & 1U) continue;
+        uint8_t valid = g_read_slots[index].valid && g_read_slots[index].pos_valid;
+        StepMotorMotionFeedback snapshot;
+        snapshot.position = g_read_slots[index].pos;
+        snapshot.speed_rpm = g_read_slots[index].rpm;
+        snapshot.position_tick_ms = g_position_tick_ms[index];
+        snapshot.speed_tick_ms = g_speed_tick_ms[index];
+        if (before != g_motion_sequence[index]) continue;
+        uint32_t now = HAL_GetTick();
+        if (!valid || now - snapshot.position_tick_ms > 300U || now - snapshot.speed_tick_ms > 300U)
+            return HAL_BUSY;
+        *feedback = snapshot;
+        return HAL_OK;
+    }
+    return HAL_BUSY;
 }
 
 /* ===================== 应答解析（接收回调专用，不用手动调用） ===================== */

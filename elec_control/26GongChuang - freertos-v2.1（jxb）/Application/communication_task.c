@@ -645,7 +645,8 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint8_t len, uint32_t now)
         setup_result = SETUP_REJECTED;
         if (ARM_QT_BENCH_MODE && job == JOB_IDLE && (action == SETUP_CLAW_OPEN || action == SETUP_CLAW_CLOSE))
             setup_result = ArmBench_SetClaw(action == SETUP_CLAW_OPEN);
-        else if (ARM_QT_BENCH_MODE && job == JOB_IDLE && ArmBench_SetupReady() &&
+        else if (ARM_QT_BENCH_MODE && job == JOB_IDLE &&
+            (ArmBench_SetupReady() || action == SETUP_FIXED_VIEW || action == SETUP_FIXED_VIEW_CUSTOM) &&
             (action < SETUP_FIXED_VIEW ||
              (!tray_startup_pending && now - tray_startup_tick >= TRAY_STARTUP_SETTLE_MS &&
               (!ArmLink_PeerFresh(now) || peer == LINK_IDLE || peer == LINK_NOT_READY || peer == LINK_STOPPED))))

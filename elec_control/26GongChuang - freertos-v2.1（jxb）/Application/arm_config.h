@@ -185,6 +185,9 @@
 #define ARM_BENCH_OBSERVE_SPEED_DEG_S ARM_PICK_PLACE_GIMBAL_DEG_S
 #define ARM_BENCH_LIFT_RPM 500U
 #define ARM_BENCH_EXTEND_RPM 300U
+#define ARM_BENCH_OVERLAP_FINAL_DEG 5.0f /* 转向接近目标时提前完成剩余伸出。 */
+#define ARM_BENCH_OVERLAP_LARGE_TURN_DEG 60.0f /* 大转角过半后允许短伸。 */
+#define ARM_BENCH_OVERLAP_EARLY_OUT_MM 16.0f /* 转到一半时的试车伸出量，0 关闭短伸。 */
 #define ARM_BENCH_YAW_DEG_S 30.0f
 #define ARM_BENCH_YAW_ARRIVAL_TOLERANCE_DEG 0.20f /* 仅用于视觉跟随的云台停稳判定。 */
 #define ARM_BENCH_FEEDBACK_SLOT_MS 10U /* 4项轮询，跟随中每项约40ms。 */
