@@ -69,12 +69,13 @@
     {0U, 0.0f}, \
     {(uint32_t)(-STEP_MOTOR1_RIGHT_LIMIT_COUNTS), ARM_LIFT_MAX_DOWN_MM}
 
-/* 2号同步带仍按实测点分段插值，毫米接口的上限为最后一个实测点158毫米。 */
-#define ARM_EXTEND_MAX_OUT_MM 158.0f
+/* 2号同步带按实测点分段插值，70000至90000计数沿最后一段斜率外推，205毫米待实测确认，任务上限200毫米，预留约5毫米。 */
+#define ARM_EXTEND_MAX_OUT_MM 200.0f
 #define ARM_EXTEND_DISTANCE_POINTS \
     {0U, 0.0f}, \
     {50000U, 111.0f}, \
-    {70000U, ARM_EXTEND_MAX_OUT_MM}
+    {70000U, 158.0f}, \
+    {90000U, 205.0f}
 
 /* 五、3号云台启动和运动边界。
  * AUTO_HOME=1：使用驱动器已保存的零点回零，不把每次当前位置重新设为零。
@@ -220,6 +221,6 @@
 #define ARM_FILL_LIGHT_GREEN 175U       /* 绿色分量，0~255。 */
 #define ARM_FILL_LIGHT_BLUE 50U         /* 蓝色分量，0~255；与红绿分量组合形成暖白色。 */
 #define ARM_FILL_LIGHT_BRIGHTNESS 128U  /* 全局亮度，0为熄灯，128约50%，255为满亮度。 */
-#define ARM_FILL_LIGHT_AUTO_ON 1U       /* 1为上电发送默认颜色；0为仅初始化，任务可调用开灯函数。 */
+#define ARM_FILL_LIGHT_AUTO_ON 0U       /* 1为上电发送默认颜色；0为仅初始化，任务可调用开灯函数。 */
 
 #endif /* ARM_CONFIG_H */

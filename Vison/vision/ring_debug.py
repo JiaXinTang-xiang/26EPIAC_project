@@ -118,7 +118,7 @@ class RingDebugPanel(QWidget):
         settings = QFormLayout(self.parking_panel)
         settings.setContentsMargins(0, 0, 0, 0)
         self.view_fields = []
-        axes = (("云台 °", -180, 180), ("伸出 mm", 0, 158), ("下降 mm", 0, 171.87))
+        axes = (("云台 °", -180, 180), ("伸出 mm", 0, 200), ("下降 mm", 0, 171.87))
         for (label, minimum, maximum), value in zip(axes, DEFAULT_PARKING_POSE):
             field = QDoubleSpinBox()
             field.setRange(minimum, maximum)
@@ -155,7 +155,7 @@ class RingDebugPanel(QWidget):
         self.point_fields = []
         form = QFormLayout()
         form.addRow("目标", self.target)
-        for label, minimum, maximum in (("云台 °", -180, 180), ("伸出 mm", 0, 158),
+        for label, minimum, maximum in (("云台 °", -180, 180), ("伸出 mm", 0, 200),
                                         ("放置下降 mm", 0, 171.87), ("抓取下降 mm", 0, 171.87)):
             field = QDoubleSpinBox()
             field.setRange(minimum, maximum)
@@ -171,7 +171,7 @@ class RingDebugPanel(QWidget):
         self.tray_fields = []
         yaw, out, down = tray_pose
         for label, low, high, value in (
-            ("仓口云台 °", -180, 180, yaw), ("仓口伸出 mm", 0, 158, out),
+            ("仓口云台 °", -180, 180, yaw), ("仓口伸出 mm", 0, 200, out),
             ("出仓抓取 Z mm", 0, 171.87, down), ("回仓放置 Z mm", 0, 171.87, down),
         ):
             field = QDoubleSpinBox()
@@ -495,7 +495,7 @@ class RingDebugPanel(QWidget):
             return
         values[axis] += sign
         values[0] = angle_delta(values[0], 0)
-        values[1] = max(0, min(158, values[1]))
+        values[1] = max(0, min(200, values[1]))
         values[2] = max(0, min(171.87, values[2]))
         self.command(SETUP_JOG, *(round(value * 100) for value in values))
 

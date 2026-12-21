@@ -93,7 +93,7 @@ class FixedPickPanel(QWidget):
             sequence_row.addWidget(choice)
         self.restart = QPushButton("从第一件开始")
         self.view_z = self.spin(0, 171.87, 0)
-        self.view_out = self.spin(0, 158, DEFAULT_VIEW_OUT_MM)
+        self.view_out = self.spin(0, 200, DEFAULT_VIEW_OUT_MM)
         self.wait_z = self.spin(0, 171.87, 50)
         self.view_light, self.wait_light = QSpinBox(), QSpinBox()
         for control, value in ((self.view_light, 50), (self.wait_light, 5)):
@@ -105,7 +105,7 @@ class FixedPickPanel(QWidget):
         self.lift_z = self.spin(0, 171.87, 0)
         self.store_z = self.spin(0, 171.87, DEFAULT_STORE_POSE[2])
         self.store_z_label = QLabel("存储 Z 目标")
-        self.yaw, self.out = self.spin(-180.01, 180, -180.01), self.spin(-0.01, 158, -0.01)
+        self.yaw, self.out = self.spin(-180.01, 180, -180.01), self.spin(-0.01, 200, -0.01)
         for field in (self.yaw, self.out):
             field.setSpecialValueText("未设置")
         self.view = QPushButton("到观察位")
@@ -221,7 +221,7 @@ class FixedPickPanel(QWidget):
         try:
             saved = json.loads(self.point_file.read_text(encoding="utf-8"))
             for key, (yaw, out) in saved["points"].items():
-                if key in POINTS and -180 <= yaw <= 180 and 0 <= out <= 158:
+                if key in POINTS and -180 <= yaw <= 180 and 0 <= out <= 200:
                     self.points[key] = (yaw, out)
             self.view_z.setValue(saved["view_z"])
             self.view_out.setValue(saved.get("view_out", self.view_out.value()))
@@ -231,7 +231,7 @@ class FixedPickPanel(QWidget):
             self.grab_z.setValue(saved["grab_z"])
             self.lift_z.setValue(saved.get("lift_z", self.lift_z.value()))
             yaw, out, down = saved.get("store_point", DEFAULT_STORE_POSE)
-            if -180 <= yaw <= 180 and 0 <= out <= 158 and 0 <= down <= 171.87:
+            if -180 <= yaw <= 180 and 0 <= out <= 200 and 0 <= down <= 171.87:
                 self.store_point = (yaw, out, down)
             if saved.get("observation_size") == list(self.frame_size):
                 self.observation_roi = self.valid_roi(saved.get("observation_roi"))

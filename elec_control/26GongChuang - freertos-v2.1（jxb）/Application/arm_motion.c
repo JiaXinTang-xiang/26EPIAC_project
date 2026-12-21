@@ -68,7 +68,10 @@ HAL_StatusTypeDef Arm_MmToCounts(uint8_t addr, float distance_mm, int32_t *count
     if (points == NULL)
         return HAL_ERROR;
     /* 这种比较同时拒绝负值、超量程、非数和无穷大，不静默截断运动目标。 */
-    if (!(distance_mm >= 0.0f && distance_mm <= points[count - 1].distance_mm))
+    float max_distance_mm = points[count - 1].distance_mm;
+    if (addr == 2)
+        max_distance_mm = ARM_EXTEND_MAX_OUT_MM;
+    if (!(distance_mm >= 0.0f && distance_mm <= max_distance_mm))
         return HAL_ERROR;
 
     for (uint8_t i = 1; i < count; i++)
