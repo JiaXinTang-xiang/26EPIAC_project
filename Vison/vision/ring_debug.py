@@ -27,6 +27,7 @@ DEFAULT_PARKING_POSE = (90.0, 32.0, 20.0)
 TABLE_ABOVE_Z_MM = 20.0  # ARM_PICK_PLACE_OBSERVE_DOWN_MM
 DEFAULT_PLACE_Z_MM = 50.0  # ARM_PICK_PLACE_PLACE_DOWN_MM
 BASE_DIRECTIONS = ("前进 W", "后退 S", "左移 A", "右移 D", "左转 Q", "右转 E")
+SIDE_VIEW_DIRECTIONS = (2, 3, 5)  # 正 U 向 3 号，正 V 远离靶。
 TRANSFER_LABELS = {
     SETUP_TRAY_SELECT: "转到 {slot} 仓",
     SETUP_TRAY_PICK: "从 {slot} 仓取料",
@@ -88,7 +89,7 @@ class RingDebugPanel(QWidget):
         self.test_x = QPushButton("只测 X")
         self.test_y = QPushButton("只测 Y")
         self.align = QPushButton("对齐车身")
-        self.align.setToolTip("按三靶拟合线修航向，并继续修正 2 号靶心位置")
+        self.align.setToolTip("按三靶拟合线连续修航向，并同步修正 2 号靶心位置")
         self.stop = QPushButton("停止")
         self.view = QPushButton("到对车观察位")
         self.view.setToolTip("空爪到位后可对车，夹着物料也可回观察位")
@@ -162,7 +163,7 @@ class RingDebugPanel(QWidget):
 
         self.parking_panel = QGroupBox("2 号靶定位与车身对齐")
         settings = QFormLayout(self.parking_panel)
-        settings.addRow(QLabel("按住 W/S/A/D 或方向键平移 · Q/E 转向 · 松键或 Esc 停止"))
+        settings.addRow(QLabel("W 向 1 号 · S 向 3 号 · D 靠近靶 · A 远离靶"))
         self.parking_uv = []
         for label, limit in (("2 号目标 U", self.width), ("2 号目标 V", self.height)):
             field = QDoubleSpinBox()
@@ -199,11 +200,11 @@ class RingDebugPanel(QWidget):
                 self.parking_gains.append(field)
             settings.addRow(label, row)
         self.parking_directions = []
-        for label, choices, initial in (
-            ("X（ΔU）为正", (3, 4, 1, 2), 4),
-            ("Y（ΔV）为正", (1, 2, 3, 4), 1),
-            ("拟合角为正", (5, 6), 5),
-        ):
+        for (label, choices), initial in zip((
+            ("X（ΔU）为正", (3, 4, 1, 2)),
+            ("Y（ΔV）为正", (1, 2, 3, 4)),
+            ("拟合角为正", (5, 6)),
+        ), SIDE_VIEW_DIRECTIONS):
             field = QComboBox()
             for direction in choices:
                 field.addItem(BASE_DIRECTIONS[direction - 1], direction)
@@ -299,11 +300,15 @@ class RingDebugPanel(QWidget):
                     ):
                         for field, value in zip(fields, values):
                             field.setValue(value)
-                for field, direction in zip(self.parking_directions, saved.get("parking_directions", ())):
+                verified = saved.get("parking_directions_verified")
+                directions = saved.get("parking_directions", ())
+                if (isinstance(directions, list) and len(directions) == 3 and directions[:2] == [4, 1]
+                        and (verified is None or isinstance(verified, list) and verified[:2] == [False, False])):
+                    directions = [*SIDE_VIEW_DIRECTIONS[:2], directions[2]]
+                for field, direction in zip(self.parking_directions, directions):
                     index = field.findData(direction)
                     if index >= 0:
                         field.setCurrentIndex(index)
-                verified = saved.get("parking_directions_verified")
                 if same_camera and isinstance(verified, list) and len(verified) == 3 and all(
                     isinstance(value, bool) for value in verified
                 ):
@@ -896,6 +901,7 @@ class RingDebugPanel(QWidget):
             align_heading=self.parking_phase == "heading",
             position_tolerance=position_tolerance, yaw_tolerance=yaw_tolerance,
             translation_axis={"x": 0, "y": 1}.get(self.parking_phase),
+            combined=self.session.supports_base_drive(now, combined=True),
         )
         if velocity is None:
             self.parking_samples = 0
@@ -929,7 +935,8 @@ class RingDebugPanel(QWidget):
                 self.drive_started = False
         if self.drive_request is not None:
             self.session.drive_base(self.drive_request, stamp, velocity)
-            self.message.setText(f"连续 PID · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
+            label = "连续对齐车身" if self.parking_phase == "heading" else "连续 PID"
+            self.message.setText(f"{label} · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
 
     def complete_parking(self):
         phase, self.parking_phase = self.parking_phase, None

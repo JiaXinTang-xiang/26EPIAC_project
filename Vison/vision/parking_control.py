@@ -124,18 +124,18 @@ class ParkingPID:
         self.integral[:] = (0.0, 0.0, 0.0)
 
     def velocity(self, error, stamp, gains, directions, *, align_heading,
-                 position_tolerance, yaw_tolerance, translation_axis=None):
+                 position_tolerance, yaw_tolerance, translation_axis=None, combined=False):
         """每张新画面更新一次速度，输出百分比。"""
         u, v, angle = error
         distance = math.hypot(u, v)
         if translation_axis is not None:
             axes = (translation_axis,) if abs(error[translation_axis]) > position_tolerance else ()
-        elif distance > position_tolerance:
-            axes = (0, 1)
         elif align_heading and angle is None:
             return None
+        elif align_heading and abs(angle) > yaw_tolerance:
+            axes = (0, 1, 2) if combined and distance > position_tolerance else (2,)
         else:
-            axes = (2,) if align_heading and abs(angle) > yaw_tolerance else ()
+            axes = (0, 1) if distance > position_tolerance else ()
         output = [0, 0, 0]
         for axis in range(3):
             if axis not in axes:

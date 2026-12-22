@@ -329,8 +329,13 @@ static HAL_StatusTypeDef Motor_SendPlanar(float forward_rpm, float left_rpm, flo
 
 HAL_StatusTypeDef Motor_MovePlanar(float forward_rpm, float left_rpm)
 {
+    return Motor_MovePlanarWithYaw(forward_rpm, left_rpm, 0.0f);
+}
+
+HAL_StatusTypeDef Motor_MovePlanarWithYaw(float forward_rpm, float left_rpm, float ccw_rpm)
+{
     float wheel[4];
-    return Motor_SendPlanar(forward_rpm, left_rpm, 0.0f, wheel);
+    return Motor_SendPlanar(forward_rpm, left_rpm, -ccw_rpm, wheel);
 }
 
 /**

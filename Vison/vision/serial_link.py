@@ -6,7 +6,8 @@ import threading
 import time
 
 from Vison.vision.uart_protocol import (
-    ARM_STATUS, BASE_DRIVE, BASE_DRIVE_MAX_AGE_S, BENCH_BASE_DRIVE_FLAG, CMD_BASE_CAPABILITY, CMD_BASE_DRIVE,
+    ARM_STATUS, BASE_COMBINED_DRIVE_FLAG, BASE_DRIVE, BASE_DRIVE_MAX_AGE_S, BENCH_BASE_DRIVE_FLAG,
+    CMD_BASE_CAPABILITY, CMD_BASE_DRIVE,
     BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
     CMD_QUERY, CMD_RING_MEASURE, CMD_RING_MEASURE_ACK, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP,
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
@@ -129,9 +130,10 @@ class VisionSession:
         with self.lock:
             self.base_drive = None
 
-    def supports_base_drive(self, now):
+    def supports_base_drive(self, now, *, combined=False):
         with self.lock:
-            return bool(self.base_capability is not None and now - self.base_capability < 0.8)
+            return bool(self.base_capability is not None and now - self.base_capability[0] < 0.8
+                        and self.base_capability[1] & (BASE_COMBINED_DRIVE_FLAG if combined else BENCH_BASE_DRIVE_FLAG))
 
     def setup_snapshot(self):
         with self.lock:
@@ -215,7 +217,7 @@ class VisionSession:
                     self.setup_id = reported[0]
                 self.setup_status = now, reported
             elif command == CMD_BASE_CAPABILITY and len(payload) == 1:
-                self.base_capability = now if payload[0] & BENCH_BASE_DRIVE_FLAG else None
+                self.base_capability = now, payload[0]
             elif command == CMD_LIGHT_ACK and len(payload) == LIGHT_ACK.size:
                 result = LIGHT_ACK.unpack(payload)
                 if result[0] == self.light_request_id:

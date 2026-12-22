@@ -534,6 +534,16 @@ static void nudge_tests(void)
     Runmap_Update();
     check(near(motor_rpm[0], RUNMAP_NUDGE_TRANSLATION_RPM / 2) &&
           Runmap_NudgeStatus(&result) == 26 && result == 0, "continuous drive consumes latest speed");
+    Runmap_SetDriveSpeed(26, 50, 0, 50);
+    Runmap_Update();
+    check(near(motor_rpm[0], 11.0f) && near(motor_rpm[2], 1.0f) &&
+          motor_dir[0] == 1U && motor_dir[2] == 1U,
+          "continuous drive applies forward and counterclockwise motion in one cycle");
+    Runmap_SetDriveSpeed(26, 100, 100, 100);
+    Runmap_Update();
+    check(near(motor_rpm[0], RUNMAP_NUDGE_ROTATION_RPM) &&
+          near(motor_rpm[2], 2.0f * RUNMAP_NUDGE_ROTATION_RPM / 22.0f),
+          "combined wheel speeds scale proportionally at the debug limit");
     for (unsigned i = 0; i < 6; ++i)
     {
         tick += 70;

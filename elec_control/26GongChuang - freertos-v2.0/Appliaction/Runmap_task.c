@@ -287,7 +287,7 @@ void Runmap_StartDrive(uint32_t id)
 void Runmap_SetDriveSpeed(uint8_t token, int8_t forward, int8_t left, int8_t ccw)
 {
     if (abs((int)forward) > RUNMAP_DRIVE_SCALE || abs((int)left) > RUNMAP_DRIVE_SCALE ||
-        abs((int)ccw) > RUNMAP_DRIVE_SCALE || (ccw && (forward || left))) return;
+        abs((int)ccw) > RUNMAP_DRIVE_SCALE) return;
     taskENTER_CRITICAL();
     if (nudge.streaming && nudge.phase == 2U && (uint8_t)nudge.id == token &&
         !nudge.finish && !nudge.cancel)
@@ -361,9 +361,13 @@ static void Runmap_PollNudge(uint32_t now, uint8_t stop)
         {
             float scale = RUNMAP_NUDGE_TRANSLATION_RPM /
                           fmaxf(RUNMAP_DRIVE_SCALE, abs((int)forward) + abs((int)left));
-            HAL_StatusTypeDef sent = ccw ?
-                Motor_RotateAtRpm(-ccw * RUNMAP_NUDGE_ROTATION_RPM / RUNMAP_DRIVE_SCALE) :
-                (forward || left ? Motor_MovePlanar(forward * scale, left * scale) : Motor_Stop());
+            float turn = ccw * RUNMAP_NUDGE_ROTATION_RPM / RUNMAP_DRIVE_SCALE;
+            float peak = (abs((int)forward) + abs((int)left)) * scale + fabsf(turn);
+            float limit = fmaxf(RUNMAP_NUDGE_TRANSLATION_RPM, RUNMAP_NUDGE_ROTATION_RPM);
+            float ratio = limit / fmaxf(limit, peak);
+            HAL_StatusTypeDef sent = forward || left || ccw ?
+                Motor_MovePlanarWithYaw(forward * scale * ratio, left * scale * ratio, turn * ratio) :
+                Motor_Stop();
             if (sent == HAL_OK) return;
             nudge.result = 3U;
         }

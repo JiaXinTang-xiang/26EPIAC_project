@@ -704,7 +704,8 @@ static void ArmLink_BaseDrive(const uint8_t *data, uint32_t now)
     uint8_t finish = data[5];
     if (!request || finish > 1U || forward < -LINK_DRIVE_SCALE || forward > LINK_DRIVE_SCALE ||
         left < -LINK_DRIVE_SCALE || left > LINK_DRIVE_SCALE ||
-        ccw < -LINK_DRIVE_SCALE || ccw > LINK_DRIVE_SCALE || (ccw && (forward || left)) ||
+        ccw < -LINK_DRIVE_SCALE || ccw > LINK_DRIVE_SCALE ||
+        (setup_drive_supported < 2U && ccw && (forward || left)) ||
         (finish && (forward || left || ccw))) return;
     if (setup_drive_active && setup_id == request)
     {
@@ -821,7 +822,7 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
                 ArmLink_SendSetupStatus(now);
                 if (setup_drive_supported)
                 {
-                    const uint8_t capability = 1U;
+                    const uint8_t capability = setup_drive_supported >= 2U ? 3U : 1U;
                     (void)ArmLink_SendVision(VISION_BASE_CAPABILITY, &capability, 1U);
                 }
             }
@@ -1183,7 +1184,7 @@ static void ArmLink_ScreenPoll(void)
 
 static void ArmLink_Receive(uint8_t type, uint32_t id, uint8_t received_station)
 {
-    if (type == LINK_SETUP_READY && received_station <= 1U)
+    if (type == LINK_SETUP_READY && received_station <= 2U)
     {
         setup_base_seen = 1U;
         setup_drive_supported = received_station;

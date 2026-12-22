@@ -62,6 +62,9 @@ HAL_StatusTypeDef Motor_RotateAtRpm(float rpm);
 /* 台架短步直接发平移轮速，单位RPM，前进/左移为正。仅运动任务调用并负责停轮。
  * 例：Motor_MovePlanar(0.0f, RUNMAP_NUDGE_TRANSLATION_RPM) 向左短移。 */
 HAL_StatusTypeDef Motor_MovePlanar(float forward_rpm, float left_rpm);
+/* 同周期合成平移和转向轮速。前、左、逆时针为正，单位RPM。
+ * 例：Motor_MovePlanarWithYaw(3.0f, 0.0f, 2.0f) 边前移边左转。 */
+HAL_StatusTypeDef Motor_MovePlanarWithYaw(float forward_rpm, float left_rpm, float ccw_rpm);
 
 /**
  * @brief  锁定绝对目标航向（当前实测HWT101顺时针减小、逆时针增大），开始新的直行航向控制段

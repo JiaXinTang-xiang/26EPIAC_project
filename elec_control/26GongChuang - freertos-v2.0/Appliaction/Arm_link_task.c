@@ -174,7 +174,7 @@ void ChassisArmLink_Task(void *argument)
             uint32_t setup_id = Runmap_NudgeStatus(&setup_result);
             if (setup_id) Link_Send(&huart1, LINK_SETUP_STATUS, setup_id, setup_result);
             if ((!task_id || completed) && Runmap_CanNudge())
-                Link_Send(&huart1, LINK_SETUP_READY, setup_id, 1U);
+                Link_Send(&huart1, LINK_SETUP_READY, setup_id, 2U);
             if (id == 0U && station >= LINK_IMU_CHECK && station <= LINK_IMU_ERR)
             {
                 /* 单独发显示数据，保留原空闲握手和任务工位字段；链路重连后会收到同一结果。 */
