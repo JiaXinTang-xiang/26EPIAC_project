@@ -479,7 +479,7 @@ class Buf2Panel(QWidget):
                     self.advance()
                 else:
                     self.message.setText(f"{label} · 32 动作完成")
-            elif setup is None or now - sent > (2 if action == SETUP_NUDGE else 12):
+            elif setup is None or (action == SETUP_NUDGE and now - sent > 2):
                 self.cancel(f"{label} · 无完成回执，已停止", send_stop=True)
         if self.at_view and self.motion is None:
             self.observe_center(result, now, setup)

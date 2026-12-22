@@ -494,8 +494,6 @@ static void Bench_PollSetup(uint32_t now)
         failure = ARM_BENCH_MOTION_FAULT;
     else if (now - host_ms > ARM_BENCH_Z_HEARTBEAT_MS)
         failure = ARM_BENCH_TIMEOUT;
-    else if (now - setup_tick > ARM_BENCH_Z_TIMEOUT_MS)
-        failure = ARM_BENCH_SETUP_TIMEOUT;
     if (failure != ARM_BENCH_NO_REASON)
     {
         ArmBench_SetupStop();
@@ -758,7 +756,7 @@ static void Bench_PollZ(uint32_t now)
         ArmBench_Stop(ARM_BENCH_TIMEOUT);
         return;
     }
-    if (!status.pose_valid || now - z_step_ms > ARM_BENCH_Z_TIMEOUT_MS ||
+    if (!status.pose_valid ||
         (status.state != ARM_BENCH_Z_RESET_WAIT && !Bench_YawReady()))
     {
         ArmBench_Stop(ARM_BENCH_MOTION_FAULT);

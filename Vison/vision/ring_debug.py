@@ -621,7 +621,7 @@ class RingDebugPanel(QWidget):
                         SETUP_STOPPED: "32 已停止",
                     }.get(setup[1], "32 动作异常")
                     self.message.setText(f"{label} · {reason}，请核对实际料位" if label else reason)
-            elif now - sent_at >= (2 if action == SETUP_NUDGE else 18) or setup is None:
+            elif setup is None or (action == SETUP_NUDGE and now - sent_at >= 2):
                 label = self.motion_label
                 self.stop_motion()
                 self.message.setText(f"{label} · 未收到完成回执，请核对实际料位" if label else "动作回执超时")

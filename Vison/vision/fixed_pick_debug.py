@@ -54,7 +54,6 @@ class FixedPickPanel(QWidget):
         self.pose = None
         self.motion = None
         self.motion_accepted = False
-        self.track_active_at = 0.0
         self.track_supported = False
         self.store_view_supported = False
         self.recoverable = False
@@ -684,7 +683,6 @@ class FixedPickPanel(QWidget):
         )
         self.motion = request, action, next_name, pose, sent_at, point_stage
         self.motion_accepted = False
-        self.track_active_at = sent_at
         self.message.setText({
             SETUP_FIXED_VIEW: f"前往观察位 · 伸出 {DEFAULT_VIEW_OUT_MM:g} mm · Z {pose[2]:.2f} mm",
             SETUP_FIXED_VIEW_CUSTOM: f"前往观察位 · 伸出 {pose[1]:.2f} mm · Z {pose[2]:.2f} mm",
@@ -762,7 +760,6 @@ class FixedPickPanel(QWidget):
             if matching and setup[1] == SETUP_BUSY:
                 self.motion_accepted = True
                 if action == SETUP_FIXED_TRACK_GRAB and arm and arm.state in (BENCH_FOLLOW, BENCH_ALIGNED):
-                    self.track_active_at = now
                     aligned = arm.aligned_frames & BENCH_ALIGNED_COUNT_MASK
                     self.still_text.setText(f"停稳 {aligned}/3 · Δu {arm.du:+d} · Δv {arm.dv:+d} px"
                                             if arm.track_status == OK else "停稳 0/3 · 等目标色重新入镜")
@@ -866,13 +863,10 @@ class FixedPickPanel(QWidget):
                     elif action == SETUP_FIXED_STORE_VIEW:
                         detail = f"最后一件入仓／回观察位中断 · {detail}"
                     self.message.setText(detail)
-            if self.motion is not None and self.motion[0] == request and (
-                (not self.motion_accepted and now - sent_at >= 1)
-                or (self.motion_accepted and now - self.track_active_at >= 18)
-            ):
+            if (self.motion is not None and self.motion[0] == request and
+                    not self.motion_accepted and now - sent_at >= 1):
                 self.stop_motion()
-                self.message.setText("动作回执超时 · 请核对机械臂和仓位" if self.motion_accepted
-                                     else "未收到 STM32 指令回执 · 可重试")
+                self.message.setText("未收到 STM32 指令回执 · 可重试")
         if setup and not self.supported:
             self.message.setText("当前固件没有固定抓取接口，请烧录新版机械臂固件")
         if self.auto_running and self.motion is None and not self.ready:
