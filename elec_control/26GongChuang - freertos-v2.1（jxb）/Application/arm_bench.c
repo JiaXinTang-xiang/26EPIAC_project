@@ -60,6 +60,30 @@ static uint8_t Bench_Settled(void)
     return Bench_LinearReady() && Bench_YawReady();
 }
 
+static uint8_t Bench_MoveYaw(float yaw_deg, float *turn_deg)
+{
+    const float current_yaw = -g_gimbal_motion.actual_pos * BENCH_RAD_TO_DEG;
+    const float held_yaw = -g_gimbal_motion.target_pos * BENCH_RAD_TO_DEG;
+    float turn = remainderf(yaw_deg - current_yaw, 360.0f);
+
+    /* 从初始位起步时沿逻辑角递减，用连续角度避免走正方向的近路。 */
+    if (fabsf(held_yaw - GIMBAL_INITIAL_ANGLE_DEG) <= GIMBAL_ARRIVAL_TOLERANCE_DEG)
+    {
+        if (fabsf(turn) <= GIMBAL_ARRIVAL_TOLERANCE_DEG)
+        {
+            if (turn_deg != NULL) *turn_deg = 0.0f;
+            return 1U;
+        }
+        if (turn > 0.0f) turn -= 360.0f;
+        if (turn_deg != NULL) *turn_deg = -turn;
+        return Gimbal_MoveToRecordedPosition(-(current_yaw + turn) / BENCH_RAD_TO_DEG,
+                                              ARM_BENCH_OBSERVE_SPEED_DEG_S);
+    }
+
+    if (turn_deg != NULL) *turn_deg = fabsf(turn);
+    return Gimbal_MoveTo(yaw_deg, ARM_BENCH_OBSERVE_SPEED_DEG_S);
+}
+
 static void Bench_ReadPose(void)
 {
     float yaw = -g_gimbal_motion.actual_pos * BENCH_RAD_TO_DEG;
@@ -146,7 +170,7 @@ static uint8_t Bench_MoveObserveAxes(void)
 
 static uint8_t Bench_TurnToObserve(void)
 {
-    if (!Gimbal_MoveTo(ARM_BENCH_OBSERVE_ANGLE_DEG, ARM_BENCH_OBSERVE_SPEED_DEG_S))
+    if (!Bench_MoveYaw(ARM_BENCH_OBSERVE_ANGLE_DEG, NULL))
         return 0U;
     prepare_step = BENCH_PREP_TURN;
     return 1U;
@@ -554,9 +578,8 @@ static void Bench_PollSetup(uint32_t now)
             setup_step = SETUP_TURN;
         break;
     case SETUP_TURN:
-        setup_turn_deg = fabsf(remainderf(setup_yaw - status.yaw_deg, 360.0f));
         result = (store_motion || setup_action == SETUP_FIXED_POINT ? transfer_ready : Bench_AxesStowed()) &&
-                 Gimbal_MoveTo(setup_yaw, ARM_BENCH_OBSERVE_SPEED_DEG_S)
+                 Bench_MoveYaw(setup_yaw, &setup_turn_deg)
             ? HAL_OK : HAL_ERROR;
         setup_step = SETUP_MOVE;
         break;
