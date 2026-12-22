@@ -83,9 +83,10 @@ void Runmap_RequestStop(void);         // 串口STOP请求停车，优先于开�
  * 状态 0运行、1已停、2拒绝、3故障、4停止；Runmap_Update 独占轮速。 */
 void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks);
 void Runmap_StopNudge(uint32_t id);
-/* 连续调试速度，前/左/逆时针为正，单位为各轴短步最大轮速的百分比。
- * 例：开始请求 42 后，周期刷新 Runmap_SetDriveSpeed(42, 50, 0, 0)；结束由唯一运动任务停轮。 */
-void Runmap_StartDrive(uint32_t id);
+/* 连续对车速度，前/左/逆时针为正，单位为各轴短步最大轮速的百分比。
+ * station=0 在台架空闲时启动；非零须匹配正式停车工位。
+ * 例：Runmap_StartDrive(42, 2) 后刷新 Runmap_SetDriveSpeed(42, 50, 0, 0)。 */
+void Runmap_StartDrive(uint32_t id, uint8_t station);
 void Runmap_SetDriveSpeed(uint8_t token, int8_t forward, int8_t left, int8_t ccw);
 void Runmap_FinishDrive(uint32_t id);
 uint32_t Runmap_NudgeStatus(uint8_t *result);

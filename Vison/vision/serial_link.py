@@ -16,13 +16,15 @@ from Vison.vision.uart_protocol import (
     SETUP_FIXED_STORE_VIEW, SETUP_GRAB_HEIGHT,
     SETUP_STATUS, SETUP_STOP, SETUP_STORE_POSE, SETUP_TRAY_PICK, SETUP_TRAY_SELECT, SETUP_TRAY_SLOT, SETUP_TRAY_STORE,
     CMD_LIGHT, CMD_LIGHT_ACK, LIGHT_COMMAND, LIGHT_BRIGHTNESS_COMMAND, LIGHT_ACK,
+    CMD_WORK, CMD_WORK_STATUS, WORK_PACKET,
 )
 
 
 class VisionSession:
     """独立于硬件的通信会话，锁保护模式/结果，不缓存待发送视频帧。"""
 
-    def __init__(self, send_hz=10, max_age_s=0.5, poll_arm=False, formal=False, *, track_send_hz=30):
+    def __init__(self, send_hz=10, max_age_s=0.5, poll_arm=False, formal=False, *, track_send_hz=30,
+                 course=False):
         self.interval = 1 / send_hz
         self.track_interval = 1 / track_send_hz
         self.max_age_s = max_age_s
@@ -39,6 +41,8 @@ class VisionSession:
         self.poll_next = 0.0
         self.poll_arm = poll_arm
         self.formal = formal
+        self.course = course
+        self.work_status = None
         self.arm_status = None
         self.arm_poll_next = 0.0
         self.reference = None
@@ -139,6 +143,14 @@ class VisionSession:
         with self.lock:
             return self.setup_status
 
+    def work_snapshot(self):
+        with self.lock:
+            return self.work_status
+
+    def work_command(self, job, station, operation):
+        with self.lock:
+            self.controls.append(pack_frame(CMD_WORK, WORK_PACKET.pack(job, station, operation)))
+
     def set_light(self, enabled, *, brightness=None):
         with self.lock:
             self.light_request_id = self.light_request_id % 65535 + 1
@@ -218,6 +230,8 @@ class VisionSession:
                 self.setup_status = now, reported
             elif command == CMD_BASE_CAPABILITY and len(payload) == 1:
                 self.base_capability = now, payload[0]
+            elif command == CMD_WORK_STATUS and len(payload) == WORK_PACKET.size:
+                self.work_status = now, WORK_PACKET.unpack(payload)
             elif command == CMD_LIGHT_ACK and len(payload) == LIGHT_ACK.size:
                 result = LIGHT_ACK.unpack(payload)
                 if result[0] == self.light_request_id:
@@ -241,6 +255,7 @@ class VisionSession:
             self.controls.clear()
             self.stop_frame = None
             self.setup_stop = self.setup_status = None
+            self.work_status = None
             self.base_drive = None
             self.base_drive_next = 0.0
             self.base_drive_sent = None
@@ -272,7 +287,7 @@ class VisionSession:
                 return pack_frame(CMD_RING_MEASURE, payload)
         if self.poll_arm and now >= self.arm_poll_next:
             self.arm_poll_next = now + 0.2
-            return pack_frame(CMD_DEBUG, struct.pack("<HBB", 0, DEBUG_STATUS, int(self.formal)))
+            return pack_frame(CMD_DEBUG, struct.pack("<HBB", 0, DEBUG_STATUS, 2 if self.course else int(self.formal)))
         if self.base_drive is not None and now >= self.base_drive_next:
             self.base_drive_next = now + 0.04
             request, stamp, velocity, finish = self.base_drive

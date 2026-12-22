@@ -172,7 +172,7 @@
 
 /* 1：Qt 直接启动台架；0：恢复原整车/KEY2 入口。 */
 #ifndef ARM_QT_BENCH_MODE
-#define ARM_QT_BENCH_MODE 1U
+#define ARM_QT_BENCH_MODE 0U
 #endif
 #if ARM_QT_BENCH_MODE && ARM_PICK_PLACE_KEY2_MODE
 #error ARM_QT_BENCH_MODE and ARM_PICK_PLACE_KEY2_MODE cannot both be enabled

@@ -73,7 +73,7 @@ class YoloDetector:
             from ultralytics import YOLO
 
             weights = self.configs[mode]["weights"]
-            model = YOLO(str(weights))
+            model = YOLO(str(weights), task="detect")
             self.models[mode] = model
         device = self.inference["device"]
         if device == "auto":

@@ -16,6 +16,10 @@ CMD_RING_MEASURE, CMD_RING_MEASURE_ACK = 0x15, 0x24
 CMD_SETUP, CMD_SETUP_STATUS = 0x05, 0x25
 CMD_LIGHT, CMD_LIGHT_ACK = 0x06, 0x26
 CMD_BASE_DRIVE, CMD_BASE_CAPABILITY = 0x07, 0x27
+CMD_WORK, CMD_WORK_STATUS = 0x08, 0x28
+WORK_PACKET = struct.Struct("<IBB")
+WORK_BEGIN, WORK_FINISH, WORK_ABORT = 1, 2, 3
+WORK_TRANSIT, WORK_PARKED, WORK_ACTIVE, WORK_RELEASED, WORK_STOPPED = range(5)
 BASE_DRIVE = struct.Struct("<HbbbB")
 BASE_DRIVE_MAX_AGE_S = 0.5
 BASE_DRIVE_SCALE = 100
@@ -162,7 +166,8 @@ class FrameParser:
             # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
             expected = {CMD_MODE: 4, CMD_QUERY: 2, CMD_ARM_STATUS: ARM_STATUS.size,
                         CMD_ECHO_REPORT: 3, CMD_RING_MEASURE_ACK: RING_MEASUREMENT_ACK.size,
-                        CMD_SETUP_STATUS: SETUP_STATUS.size, CMD_LIGHT_ACK: LIGHT_ACK.size, CMD_BASE_CAPABILITY: 1}
+                        CMD_SETUP_STATUS: SETUP_STATUS.size, CMD_LIGHT_ACK: LIGHT_ACK.size,
+                        CMD_BASE_CAPABILITY: 1, CMD_WORK_STATUS: WORK_PACKET.size}
             if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
                 if self.on_error is not None:
                     self.on_error("载荷长度错误", bytes(self.buffer[:3]))

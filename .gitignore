@@ -27,6 +27,7 @@ env/
 .ipynb_checkpoints/
 *.annotated.png
 runs/
+Vison/best_ring.engine
 
 # ================= C / C++ / CMake =================
 CMakeCache.txt

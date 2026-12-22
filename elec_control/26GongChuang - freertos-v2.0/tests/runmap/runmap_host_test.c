@@ -529,7 +529,7 @@ static void nudge_tests(void)
     tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
     check(stopped() && Runmap_NudgeStatus(&result) == 25 && result == 4,
           "bench rotation can still be stopped at the increased wheel speed");
-    Runmap_StartDrive(26);
+    Runmap_StartDrive(26, 0);
     Runmap_SetDriveSpeed(26, 50, 0, 0);
     Runmap_Update();
     check(near(motor_rpm[0], RUNMAP_NUDGE_TRANSLATION_RPM / 2) &&
@@ -558,7 +558,7 @@ static void nudge_tests(void)
     tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
     check(stopped() && Runmap_NudgeStatus(&result) == 26 && result == 1,
           "finishing drive stops before reporting completion");
-    Runmap_StartDrive(27);
+    Runmap_StartDrive(27, 0);
     Runmap_SetDriveSpeed(27, 0, 0, 50);
     Runmap_Update();
     check(near(motor_rpm[0], RUNMAP_NUDGE_ROTATION_RPM / 2), "continuous rotation uses signed speed");

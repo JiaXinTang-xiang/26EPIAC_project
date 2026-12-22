@@ -272,16 +272,20 @@ def parse_args():
     """命令行只提供调参和有界诊断；默认进入等待按键界面。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
+    parser.add_argument("--ring-weights", type=Path, help="覆盖编号靶模型，例如 Jetson 本机导出的 .engine")
     parser.add_argument("--mode", choices=("qr", "material", "ring"), help="启动时直接进入指定模式")
     parser.add_argument("--device", help="覆盖推理设备，如 cpu 或 0；默认自动选择")
     add_material_options(parser)
     parser.add_argument("--serial-port", help="启用115200串口，例如 /dev/serial/by-id/...；不指定则不开串口")
     parser.add_argument("--serial-debug", action="store_true", help="手动开启串口HEX抓包；默认不输出收发数据")
     parser.add_argument("--arm-link", action="store_true", help="主动向机械臂 STM32 查询状态，启用整车视觉链路")
+    parser.add_argument("--course", action="store_true", help="等串口屏启动正式六站作业")
+    parser.add_argument("--work-config-dir", type=Path, default=DEFAULT_PROFILE.parent,
+                        help="已保存的原料、编号靶和 BUF2 参数目录")
     parser.add_argument("--raw", action="store_true", help="显式关闭两台相机畸变矫正，仅用于原图对照/旧协议")
     parser.add_argument("--serial-coordinate-space", choices=("raw_image_px", "undistorted_image_px"),
                         help="启用串口时确认接收端坐标约定；矫正图必须显式选择undistorted_image_px")
-    parser.add_argument("--headless", action="store_true", help="不显示窗口，仅用于终端诊断")
+    parser.add_argument("--headless", action="store_true", help="不显示窗口；配合 --arm-link 可持续运行")
     parser.add_argument("--max-frames", type=int, default=0, help="处理指定帧数后退出，0 为不限")
     parser.add_argument("--duration", type=float, default=0, help="运行指定秒数后退出，0 为不限")
     args = parser.parse_args()
@@ -289,14 +293,16 @@ def parse_args():
         parser.error("--serial-debug 需要同时指定 --serial-port")
     if args.arm_link and (not args.serial_port or args.raw):
         parser.error("--arm-link 需要 --serial-port 并使用畸变矫正坐标")
+    if args.course and (not args.arm_link or args.mode is not None):
+        parser.error("--course 需要 --arm-link，由串口屏启动和切换作业")
     space = "raw_image_px" if args.raw else "undistorted_image_px"
     if args.serial_coordinate_space and args.serial_coordinate_space != space:
         parser.error("串口坐标约定与 --raw/畸变矫正状态不一致")
     if args.serial_port and not args.raw and args.serial_coordinate_space != space:
         parser.error("矫正图串口请显式指定 --serial-coordinate-space undistorted_image_px（v0.3坐标约定）")
     if args.headless and ((args.mode is None and not args.serial_port)
-                          or (args.max_frames <= 0 and args.duration <= 0)):
-        parser.error("headless 须指定 --mode 或 --serial-port，另指定正数 --max-frames 或 --duration")
+                          or (not args.arm_link and args.max_frames <= 0 and args.duration <= 0)):
+        parser.error("headless 诊断须指定 --mode 或 --serial-port，并设置时长或帧数；--arm-link 可持续运行")
     if args.max_frames < 0 or args.duration < 0 or not np.isfinite(args.duration):
         parser.error("诊断帧数/时长不能为负数，时长须为有限数")
     return args
@@ -306,6 +312,11 @@ def run(args):
     """当前模式独占采集和识别；模式切换清历史。"""
     hsv_path = material_profile_path(args)
     config = load_config(args.config, material_hsv=hsv_path is not None)
+    if args.ring_weights is not None:
+        weights = args.ring_weights.resolve()
+        if not weights.is_file():
+            raise ValueError(f"编号靶模型不存在: {weights}")
+        config["models"]["ring"]["weights"] = weights
     if args.device is not None:
         config["inference"]["device"] = args.device
     capture = config["capture"]
@@ -316,7 +327,13 @@ def run(args):
     qr = QrDetector(config["qr"])
     arm_link = getattr(args, "arm_link", False)
     session = VisionSession(send_hz=10, max_age_s=capture["max_frame_age_s"],
-                            poll_arm=arm_link, formal=arm_link)
+                            poll_arm=arm_link, formal=arm_link, course=args.course,
+                            track_send_hz=60 if args.course else 30)
+    course = None
+    if args.course:
+        from Vison.vision.course_run import CourseRun
+
+        course = CourseRun(session, config, load_hsv_detector, args.work_config_dir)
     trace = HexTrace() if args.serial_debug else None
     link = SerialLink(args.serial_port, session, trace=trace) if args.serial_port else None
     generation = session.keyboard_mode(args.mode).generation if args.mode is not None else 0
@@ -326,12 +343,19 @@ def run(args):
     last_sequence = None
     last_problem, last_processed = None, None
     arm_online = False
+    work_online = False
     fps, processed = 0.0, 0
     camera = correction = None
     started = time.monotonic()
     mode_started = started
-    print("按图像窗口中的 1 扫码 / 2 物料 / 3 空靶 / Esc 退出。", flush=True)
-    print("图像：原图对照，未去畸变。" if args.raw else "图像：两台相机独立畸变矫正，坐标为矫正图像素。", flush=True)
+    view_key = None
+    active_view = None
+    if not args.headless:
+        print("按图像窗口中的 1 扫码 / 2 物料 / 3 空靶 / Esc 退出。", flush=True)
+    if course is not None:
+        print("正式点位和阈值已载入，等待串口屏发车。", flush=True)
+    else:
+        print("图像：原图对照，未去畸变。" if args.raw else "图像：两台相机独立畸变矫正，坐标为矫正图像素。", flush=True)
     if mode is not None:
         print(f"当前模式：{MODE_NAMES[mode]}。", flush=True)
     try:
@@ -352,24 +376,45 @@ def run(args):
                 if online != arm_online:
                     print("机械臂 STM32 已应答。" if online else "机械臂 STM32 状态超时。", flush=True)
                     arm_online = online
+                if course is not None:
+                    report = session.work_snapshot()
+                    ready = report is not None and now - report[0] < .8
+                    if ready != work_online:
+                        print("正式工位握手已应答。" if ready else "正式工位状态超时。", flush=True)
+                        work_online = ready
             if args.duration and now - started >= args.duration:
                 break
             request = session.take_request()
+            if course is not None:
+                course.tick(now)
             if request is not None:
+                generation = request.generation
+            serial_mode = session.status_snapshot()[1].mode
+            course_view = bool(course and course.owns_camera())
+            selected_mode = course.mode if course_view else serial_mode
+            if course_view and selected_mode == "track" and serial_mode != "track":
+                selected_mode = "material"
+            raw = course.raw if course_view else args.raw
+            selected_hsv = course.hsv if course_view else hsv
+            coordinate_space = "raw_image_px" if raw else "undistorted_image_px"
+            view = ("qr" if selected_mode == "qr" else "work", raw) if selected_mode else None
+            next_view_key = (generation, course.scene if course_view else -1, selected_mode, raw)
+            if next_view_key != view_key:
                 material_confirmation.reset()
-                mode, generation = request.mode, request.generation
-                if camera is not None:
+                mode = selected_mode
+                view_key = next_view_key
+                if camera is not None and view != active_view:
                     if not camera.close():
                         raise RuntimeError(f"等待相机释放超时：{camera.device}")
                     camera = None
-                correction = None
-                yolo = YoloDetector(config["models"], config["inference"])
+                    correction = None
+                active_view = view
                 qr.reset()
                 result = empty_result(mode, "waiting")
                 view_image, last_sequence, last_processed = None, None, None
                 mode_started = time.monotonic()
                 fps = 0.0
-                if request.source != "keyboard":
+                if request is not None and request.source != "keyboard":
                     source = "串口断开" if request.source == "disconnect" else "主控指令"
                     print(f"{source}：{MODE_NAMES[mode]}。", flush=True)
             if mode is not None:
@@ -392,13 +437,19 @@ def run(args):
                 elif packet.sequence != last_sequence and packet.timestamp >= mode_started:
                     last_sequence = packet.sequence
                     preparation_started = time.monotonic()
-                    if not args.raw:
+                    if not raw:
                         if correction is None:
                             correction = ImageCorrection(config["correction"][camera_name],
                                                          capture["width"], capture["height"],
                                                          camera.device)
                         packet = correction.apply(packet)
-                    result = process_frame(packet, mode, yolo, qr, hsv, material_confirmation)
+                    result = process_frame(
+                        packet, mode, yolo, qr, selected_hsv,
+                        course.bottom_confirmation if course_view and course.station == 6 else
+                        None if course_view else material_confirmation,
+                        selected_colors=course.colors if course_view else None,
+                        one_per_color=course_view and course.station == 6,
+                    )
                     result["processing_ms"] = round((time.monotonic() - preparation_started) * 1000, 1)
                     view_image = packet.image
                     processed += 1
@@ -406,6 +457,8 @@ def run(args):
                     if last_processed is not None:
                         fps = 1.0 / max(finished - last_processed, 1e-6)
                     last_processed = finished
+                    if course_view:
+                        course.capture_result(result, packet)
                 result["coordinate_space"] = coordinate_space
                 result = expire_result(result, time.monotonic(), capture["max_frame_age_s"])
                 # 推理过程中相机可能已经断开；本轮结果也应作废。
@@ -416,9 +469,12 @@ def run(args):
                 if result["status"] in ("stale", "camera_error"):
                     qr.reset()
                     material_confirmation.reset()
+                    if course_view:
+                        course.result = None
                 result["coordinate_space"] = coordinate_space
                 last_problem = report_camera_problem(result, last_problem)
-                session.publish(generation, result)
+                if course is None or mode != "qr" or course.observe_qr(result):
+                    session.publish(generation, result)
             if args.headless:
                 time.sleep(0.005)
             else:
@@ -430,12 +486,14 @@ def run(args):
                 if key == 27 or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                     break
                 selected = MODES.get(chr(key))
-                if selected is not None:
+                if selected is not None and not args.course:
                     session.keyboard_mode(selected)
                     print(f"已切换：{MODE_NAMES[selected]}。", flush=True)
             if args.max_frames and processed >= args.max_frames:
                 break
     finally:
+        if course is not None and course.routine is not None:
+            course.fail("视觉程序退出")
         if link is not None:
             link.close()
         if camera is not None:

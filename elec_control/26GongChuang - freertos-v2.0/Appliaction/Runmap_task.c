@@ -147,6 +147,7 @@ static uint8_t distance_tracking;
 static uint8_t stop_retry; // 零速未全部发送成功时，下一周期补发；不新增任务或超时
 static RunmapLeg active_leg; // 段开始锁定参数，中途不会因修改参数表而跳变
 static uint8_t after_planned_turn;
+static uint8_t workstation_aligned; // 正式视觉对车结束后，用对车位置完成离站原地转向
 static uint8_t planned_yaw_valid;
 static float planned_yaw_deg; // 由地图目标航向和起步基准换算，不继承实测停车残差
 static float move_sign = 1.0f, move_max_rpm;
@@ -208,7 +209,7 @@ uint8_t Runmap_RequestArmStart(RunmapRouteId route_id)
 void Runmap_RequestArmFinish(void)
 {
     taskENTER_CRITICAL();
-    if (command != 2U && route.arm_coordinated &&
+    if (command != 2U && !nudge.phase && route.arm_coordinated &&
         (route.state == RUNMAP_ARM_WAIT ||
          (route.state == RUNMAP_STOPPED && route.arm_stop_confirmed)))
         command = 4U;
@@ -269,10 +270,13 @@ void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks)
     taskEXIT_CRITICAL();
 }
 
-void Runmap_StartDrive(uint32_t id)
+void Runmap_StartDrive(uint32_t id, uint8_t station)
 {
     taskENTER_CRITICAL();
-    if (id != 0U && (nudge.id == 0U || (int32_t)(id - nudge.id) > 0) && Runmap_NudgeIdle())
+    const uint8_t station_ready = station != 0U && command == 0U && !stop_retry && !nudge.phase &&
+        route.arm_coordinated && route.state == RUNMAP_ARM_WAIT && route.arm_station == station;
+    if (id != 0U && (nudge.id == 0U || (int32_t)(id - nudge.id) > 0) &&
+        (station == 0U ? Runmap_NudgeIdle() : station_ready))
     {
         nudge.id = id;
         nudge.streaming = 1U;
@@ -333,6 +337,8 @@ static void Runmap_PollNudge(uint32_t now, uint8_t stop)
         {
             taskENTER_CRITICAL();
             if (nudge.result == 0U) nudge.result = nudge.cancel ? 4U : 1U;
+            if (route.state == RUNMAP_ARM_WAIT && nudge.streaming && nudge.result == 1U)
+                workstation_aligned = 1U;
             nudge.phase = 0U;
             taskEXIT_CRITICAL();
         }
@@ -633,6 +639,12 @@ static void Runmap_ContinueAfterPause(void)
     pose_corrections = 0U;
     route.goal_heading_deg = Runmap_Wrap(waypoints[route.step_index].goal.heading_deg -
                                        active_leg.turn_deg);
+    if (workstation_aligned)
+    {
+        route.goal_x_mm = odometry.x_mm;
+        route.goal_y_mm = odometry.y_mm;
+        workstation_aligned = 0U;
+    }
     planned_yaw_deg = ChassisOdometry_ImuTarget(&odometry, route.goal_heading_deg);
     route.target_yaw_deg = planned_yaw_deg;
     previous_turn_error_deg = 0.0f;
@@ -741,6 +753,7 @@ static void Runmap_CheckSettled(const StepcontrolPositionBatch *batch, const IMU
     }
     if (route.arm_coordinated && Runmap_IsWorkstation(&active_leg))
     {
+        workstation_aligned = 0U;
         route.arm_prepare = 1U;
         route.state = RUNMAP_ARM_WAIT;
         return;
@@ -923,6 +936,8 @@ void Runmap_Update(void)
     if (nudge.phase)
     {
         Runmap_PollNudge(now, request == 2U);
+        if (request == 2U && route.arm_coordinated)
+            Runmap_RequestStop();
         return;
     }
     if (request == 2U)
@@ -958,6 +973,7 @@ void Runmap_Update(void)
         {
             route.arm_station++;
             Runmap_ContinueAfterPause();
+            workstation_aligned = 0U;
         }
         else
         {

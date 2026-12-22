@@ -48,7 +48,7 @@ $linkStubs = @'
 #include <stdint.h>
 #include <stdio.h>
 
-typedef enum { RUNMAP_READY, RUNMAP_FORWARD, RUNMAP_STOPPED, RUNMAP_DONE, RUNMAP_QR_WAIT } RunmapState;
+typedef enum { RUNMAP_READY, RUNMAP_FORWARD, RUNMAP_STOPPED, RUNMAP_DONE, RUNMAP_QR_WAIT, RUNMAP_ARM_WAIT } RunmapState;
 typedef struct { RunmapState state; uint8_t arm_station; } RunmapStatus;
 typedef enum { RUNMAP_ROUTE_START2, RUNMAP_ROUTE_START1 } RunmapRouteId;
 
@@ -74,7 +74,7 @@ static void Runmap_StopNudge(uint32_t id) { stopped_nudge = id; }
 static uint32_t drive_id, finished_drive;
 static uint8_t drive_token;
 static int8_t drive_forward, drive_left, drive_ccw;
-static void Runmap_StartDrive(uint32_t id) { drive_id = id; }
+static void Runmap_StartDrive(uint32_t id, uint8_t station) { (void)station; drive_id = id; }
 static void Runmap_SetDriveSpeed(uint8_t token, int8_t forward, int8_t left, int8_t ccw)
 {
     drive_token = token;

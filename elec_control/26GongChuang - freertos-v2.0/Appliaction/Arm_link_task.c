@@ -52,9 +52,12 @@ static void ChassisArmLink_Receive(uint8_t type, uint32_t id, uint8_t station, c
     }
     if (type == LINK_DRIVE_START)
     {
-        if ((!task_id || completed) && setup_still_seen &&
+        if (station == 0U && (!task_id || completed) && setup_still_seen &&
             HAL_GetTick() - setup_still_tick <= LINK_FRESH_MS)
-            Runmap_StartDrive(id);
+            Runmap_StartDrive(id, 0U);
+        else if (station != 0U && task_id && !completed &&
+                 status->state == RUNMAP_ARM_WAIT && status->arm_station == station)
+            Runmap_StartDrive(id, station);
         return;
     }
     if (type == LINK_DRIVE_SPEED)
@@ -173,7 +176,8 @@ void ChassisArmLink_Task(void *argument)
             uint8_t setup_result;
             uint32_t setup_id = Runmap_NudgeStatus(&setup_result);
             if (setup_id) Link_Send(&huart1, LINK_SETUP_STATUS, setup_id, setup_result);
-            if ((!task_id || completed) && Runmap_CanNudge())
+            if (((!task_id || completed) && Runmap_CanNudge()) ||
+                (task_id && !completed && status.state == RUNMAP_ARM_WAIT))
                 Link_Send(&huart1, LINK_SETUP_READY, setup_id, 2U);
             if (id == 0U && station >= LINK_IMU_CHECK && station <= LINK_IMU_ERR)
             {
