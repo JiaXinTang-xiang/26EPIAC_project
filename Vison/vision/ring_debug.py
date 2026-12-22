@@ -16,8 +16,8 @@ from Vison.vision.parking_control import ParkingControl
 from Vison.vision.ring_alignment import station_angle
 from Vison.vision.fixed_pick_debug import DEFAULT_STORE_POSE, MOTION_ERRORS
 from Vison.vision.uart_protocol import (
-    BENCH_CLAW_OPEN, SETUP_ABOVE, SETUP_ARM_READY,
-    SETUP_BASE_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FAULT, SETUP_FIXED, SETUP_JOG, SETUP_NUDGE,
+    BENCH_CLAW_OPEN, SETUP_ARM_READY,
+    SETUP_BASE_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FAULT, SETUP_FIXED, SETUP_FIXED_STORE_PREVIEW, SETUP_NUDGE,
     SETUP_PARK_VIEW, SETUP_PICK, SETUP_PLACE, SETUP_REJECTED, SETUP_STOP, SETUP_STOPPED,
     SETUP_TRAY_PICK, SETUP_TRAY_SELECT, SETUP_TRAY_STORE,
 )
@@ -55,7 +55,6 @@ class RingDebugPanel(QWidget):
         self.at_parking_view = False
         self.positioned = False
         self.base_ready = False
-        self.pending_preview_pose = None
         self.motion = None
         self.motion_label = None
         self.batch_steps = deque()
@@ -83,6 +82,7 @@ class RingDebugPanel(QWidget):
         self.align.setToolTip("按三靶拟合线修航向，并继续修正 2 号靶心位置")
         self.stop = QPushButton("停止")
         self.view = QPushButton("到对车观察位")
+        self.view.setToolTip("空爪到位后可对车，夹着物料也可回观察位")
         self.claw = QPushButton("开合夹爪")
         self.tray_pick = QPushButton("取仓")
         self.tray_pick.setToolTip("托盘转到选中仓，取料后保持夹紧")
@@ -207,7 +207,7 @@ class RingDebugPanel(QWidget):
         self.to_place_depth = QPushButton("到放置高度")
         self.to_pick_depth = QPushButton("到抓回高度")
         for button in (self.to_place_depth, self.to_pick_depth):
-            button.setToolTip("先到所选靶上方，再降到目标 Z 并保持夹爪状态")
+            button.setToolTip("走到所选靶的设定点位，保持夹爪状态。Z 为 0 时到最高位。")
         for buttons in ((self.to_place_depth, self.to_pick_depth), (self.store_point, self.claw),
                         (self.pick, self.tray_store)):
             row = QHBoxLayout()
@@ -395,13 +395,17 @@ class RingDebugPanel(QWidget):
         self.at_parking_view = self.positioned = False
         self.parking = ParkingControl()
         self.apply_view_light()
-        self.command(SETUP_PARK_VIEW, *(round(field.value() * 100) for field in self.view_fields))
+        pose = tuple(round(field.value() * 100) for field in self.view_fields)
+        snapshot, _ = self.session.status_snapshot()
+        if snapshot and not snapshot[1].flags & BENCH_CLAW_OPEN:
+            self.command(SETUP_FIXED_STORE_PREVIEW, *pose, label="带料到对车观察位")
+        else:
+            self.command(SETUP_PARK_VIEW, *pose)
 
     def stop_motion(self):
         if self.parking_phase is not None or (self.motion and self.motion[2] == SETUP_NUDGE):
             self.positioned = False
         self.parking_phase = None
-        self.pending_preview_pose = None
         self.motion = None
         label, self.motion_label = self.motion_label, None
         self.batch_steps.clear()
@@ -519,8 +523,10 @@ class RingDebugPanel(QWidget):
     def go_to_depth(self, use_pick):
         yaw, out, place, pick = (field.value() for field in self.point_fields)
         depth = (pick or place) if use_pick else place
-        self.pending_preview_pose = tuple(round(value * 100) for value in (yaw, out, depth))
-        self.command(SETUP_ABOVE, *self.pending_preview_pose[:2])
+        pose = tuple(round(value * 100) for value in (yaw, out, depth))
+        label = "抓回" if use_pick else "放置"
+        self.command(SETUP_FIXED_STORE_PREVIEW, *pose,
+                     label=f"到 {self.target.currentData()} 号靶{label}高度 · Z {depth:g} mm")
 
     def save_point(self):
         key = f"place{self.target.currentData()}"
@@ -602,15 +608,10 @@ class RingDebugPanel(QWidget):
                         self.advance_batch()
                     elif label:
                         self.message.setText(f"{label} · 32 动作完成")
-                    elif action == SETUP_ABOVE and self.pending_preview_pose is not None:
-                        pose = self.pending_preview_pose
-                        self.pending_preview_pose = None
-                        self.command(SETUP_JOG, *pose, label="到靶点试走高度")
                     else:
                         self.message.setText("STM32 动作完成")
                 else:
                     self.parking_phase = None
-                    self.pending_preview_pose = None
                     self.batch_steps.clear()
                     self.batch_name = None
                     rejection = ("32 拒绝观察位 · 检查夹爪、坐标和固件是否更新" if action == SETUP_PARK_VIEW
@@ -697,11 +698,11 @@ class RingDebugPanel(QWidget):
         self.position.setToolTip("按 2 号靶心的像素偏差平移底盘" if self.base_ready else
                                  "需两块 32 就绪，机械臂空爪到对车观察位")
         self.stop.setEnabled(self.session is not None and (not idle or bool(setup and setup[1] == SETUP_BUSY)))
-        self.to_place_depth.setEnabled(ready and self.point_fields[2].value() > 0)
-        self.to_pick_depth.setEnabled(ready and (self.point_fields[3].value() or self.point_fields[2].value()) > 0)
+        self.to_place_depth.setEnabled(ready)
+        self.to_pick_depth.setEnabled(ready)
         claw_open = arm is not None and bool(arm.flags & BENCH_CLAW_OPEN)
         claw_closed = arm is not None and not claw_open
-        self.view.setEnabled(ready and claw_open)
+        self.view.setEnabled(ready)
         self.full_cycle.setEnabled(ready and claw_open)
         self.place.setEnabled(ready and claw_closed)
         self.pick.setEnabled(ready and claw_open)
