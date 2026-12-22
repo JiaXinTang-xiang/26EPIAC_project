@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from Vison.vision.fixed_pick_debug import MOTION_ERRORS
+from Vison.vision.fixed_pick_debug import MOTION_ERRORS, SETUP_FAILURE_REASONS
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.parking_control import ParkingControl
 from Vison.vision.ring_debug import TABLE_ABOVE_Z_MM
@@ -507,8 +507,13 @@ class Buf2Panel(QWidget):
                     self.advance()
                 else:
                     self.message.setText(f"{label} · 32 动作完成")
-            elif setup is None or now - sent > (2 if action == SETUP_NUDGE else 12):
+            elif snapshot is None:
+                self.cancel(f"{label} · 串口断开，请核对实际料位")
+            elif action == SETUP_NUDGE and (setup is None or now - sent > 2):
                 self.cancel(f"{label} · 无完成回执，已停止", send_stop=True)
+            else:
+                detail = "等待串口状态更新" if setup is None else "等待 32 完成"
+                self.message.setText(f"{label} · {detail}")
         if self.at_view and self.motion is None:
             self.observe_center(result, now, setup)
         self.controls(setup, arm)
@@ -585,6 +590,9 @@ class Buf2Panel(QWidget):
             text = "机械臂串口未启用"
         elif not idle:
             text = "正在执行 BUF2 测试"
+        elif (setup and setup[1] == SETUP_FAULT and arm and setup[2] >> 4 in (0, 11)
+              and arm.reason in SETUP_FAILURE_REASONS):
+            text = f"机械臂 32 · {SETUP_FAILURE_REASONS[arm.reason]}"
         elif ready:
             text = "机械臂 32 已就绪"
         else:

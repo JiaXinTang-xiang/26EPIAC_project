@@ -232,7 +232,7 @@ void Runmap_RequestStop(void)
 /* 点动只占用空闲底盘，正式路线的运动入口保持唯一。 */
 static uint8_t Runmap_NudgeIdle(void)
 {
-    return IMU_GetBootCalState() == IMU_BOOT_READY && command == 0U && !stop_retry &&
+    return command == 0U && !stop_retry &&
            !route.arm_coordinated && !nudge.phase &&
            (route.state == RUNMAP_READY || route.state == RUNMAP_DONE || route.state == RUNMAP_STOPPED);
 }
@@ -281,55 +281,44 @@ uint32_t Runmap_NudgeStatus(uint8_t *result)
     return id;
 }
 
-/* 每次发一段低速短脉冲，零速后再通过视觉判断是否到位。 */
-static void Runmap_PollNudge(uint32_t now, const IMUFeedback *imu, uint8_t angle_fresh, uint8_t stop)
+/* 台架短步直接用低速轮速，停轮后等待画面稳定。地图仍使用IMU校准和航向控制。 */
+static void Runmap_PollNudge(uint32_t now, uint8_t stop)
 {
     if (nudge.phase == 3U)
     {
         if (stop) nudge.cancel = 1U;
-        if (now - nudge.started_ms >= RUNMAP_POST_TURN_PAUSE_MS && angle_fresh &&
-            imu->rate_sequence && now - imu->rate_tick_ms <= HEADING_HOLD_IMU_TIMEOUT_MS &&
-            fabsf(imu->rate_deg_s) <= RUNMAP_SETTLE_MAX_DEG_S)
+        if (now - nudge.started_ms >= RUNMAP_POST_TURN_PAUSE_MS)
         {
             taskENTER_CRITICAL();
-            if (nudge.result == 0U) nudge.result = nudge.cancel || stop ? 4U : 1U;
-            nudge.phase = 0U;
-            taskEXIT_CRITICAL();
-        }
-        else if (now - nudge.started_ms >= HEADING_HOLD_IMU_TIMEOUT_MS * 4U)
-        {
-            taskENTER_CRITICAL();
-            nudge.result = 3U;
+            if (nudge.result == 0U) nudge.result = nudge.cancel ? 4U : 1U;
             nudge.phase = 0U;
             taskEXIT_CRITICAL();
         }
         return;
     }
-    HAL_StatusTypeDef sent = HAL_OK;
     uint8_t cancel = nudge.cancel || stop;
     if (nudge.phase == 1U)
     {
         nudge.started_ms = now;
         nudge.phase = 2U;
-        if (nudge.direction <= 4U && !cancel && angle_fresh)
-            sent = HeadingHold_Start(imu->yaw_deg);
     }
-    if (!cancel && angle_fresh && sent == HAL_OK && now - nudge.started_ms < nudge.duration_ms)
+    if (!cancel && now - nudge.started_ms < nudge.duration_ms)
     {
         const float rpm = RUNMAP_APPROACH_RPM;
+        HAL_StatusTypeDef sent;
         switch (nudge.direction)
         {
-        case 1U: sent = HeadingHold_UpdatePlanar(rpm, 0); break;
-        case 2U: sent = HeadingHold_UpdatePlanar(-rpm, 0); break;
-        case 3U: sent = HeadingHold_UpdatePlanar(0, rpm); break;
-        case 4U: sent = HeadingHold_UpdatePlanar(0, -rpm); break;
+        case 1U: sent = Motor_MovePlanar(rpm, 0); break;
+        case 2U: sent = Motor_MovePlanar(-rpm, 0); break;
+        case 3U: sent = Motor_MovePlanar(0, rpm); break;
+        case 4U: sent = Motor_MovePlanar(0, -rpm); break;
         default: sent = Motor_TrimHeading(nudge.direction == 5U); break;
         }
         if (sent == HAL_OK) return;
+        nudge.result = 3U;
     }
-    if (cancel) nudge.result = 4U;
-    else if (!angle_fresh || sent != HAL_OK) nudge.result = 3U;
-    if (HeadingHold_Stop() != HAL_OK)
+    else if (cancel && nudge.result == 0U) nudge.result = 4U;
+    if (Motor_Stop() != HAL_OK)
     {
         nudge.result = 3U;
         nudge.cancel = 1U;
@@ -859,7 +848,7 @@ void Runmap_Update(void)
     }
     if (nudge.phase)
     {
-        Runmap_PollNudge(now, &imu, angle_fresh, request == 2U);
+        Runmap_PollNudge(now, request == 2U);
         return;
     }
     if (request == 2U)

@@ -12,9 +12,9 @@ from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from Vison.vision.parking_control import ParkingControl
+from Vison.vision.parking_control import ParkingPID
 from Vison.vision.ring_alignment import station_angle
-from Vison.vision.fixed_pick_debug import DEFAULT_STORE_POSE, MOTION_ERRORS
+from Vison.vision.fixed_pick_debug import DEFAULT_STORE_POSE, MOTION_ERRORS, SETUP_FAILURE_REASONS
 from Vison.vision.uart_protocol import (
     BENCH_CLAW_OPEN, SETUP_ARM_READY,
     SETUP_BASE_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FAULT, SETUP_FIXED, SETUP_FIXED_STORE_PREVIEW, SETUP_NUDGE,
@@ -26,6 +26,7 @@ DIRECTORY = Path(__file__).resolve().parents[2] / "runs"
 DEFAULT_PARKING_POSE = (90.0, 32.0, 20.0)
 TABLE_ABOVE_Z_MM = 20.0  # ARM_PICK_PLACE_OBSERVE_DOWN_MM
 DEFAULT_PLACE_Z_MM = 50.0  # ARM_PICK_PLACE_PLACE_DOWN_MM
+BASE_DIRECTIONS = ("前进 W", "后退 S", "左移 A", "右移 D", "左转 Q", "右转 E")
 TRANSFER_LABELS = {
     SETUP_TRAY_SELECT: "转到 {slot} 仓",
     SETUP_TRAY_PICK: "从 {slot} 仓取料",
@@ -50,7 +51,7 @@ class RingDebugPanel(QWidget):
         self.camera = config["cameras"]["work"]
         self.path = DIRECTORY / "ring_debug.json"
         self.result = None
-        self.parking = ParkingControl()
+        self.parking = ParkingPID()
         self.parking_phase = None
         self.at_parking_view = False
         self.positioned = False
@@ -152,6 +153,7 @@ class RingDebugPanel(QWidget):
 
         self.parking_panel = QGroupBox("2 号靶定位与车身对齐")
         settings = QFormLayout(self.parking_panel)
+        settings.addRow(QLabel("W/S 前后 · A/D 横移 · Q/E 转向 · Esc 停止"))
         self.parking_uv = []
         for label, limit in (("2 号目标 U", self.width), ("2 号目标 V", self.height)):
             field = QDoubleSpinBox()
@@ -173,6 +175,32 @@ class RingDebugPanel(QWidget):
             field.setKeyboardTracking(False)
             settings.addRow(label, field)
             self.parking_tolerance.append(field)
+        self.parking_gains = []
+        for label, kp in (("平移 PID", 0.12), ("转角 PID", 1.0)):
+            row = QHBoxLayout()
+            for name, default in zip(("P", "I", "D"), (kp, 0.0, 0.0)):
+                field = QDoubleSpinBox()
+                field.setRange(0, 20)
+                field.setDecimals(3)
+                field.setSingleStep(0.01)
+                field.setKeyboardTracking(False)
+                field.setValue(default)
+                row.addWidget(QLabel(name))
+                row.addWidget(field)
+                self.parking_gains.append(field)
+            settings.addRow(label, row)
+        self.parking_directions = []
+        for label, choices, initial in (
+            ("ΔU 为正", (3, 4, 1, 2), 3),
+            ("ΔV 为正", (1, 2, 3, 4), 2),
+            ("拟合角为正", (5, 6), 6),
+        ):
+            field = QComboBox()
+            for direction in choices:
+                field.addItem(BASE_DIRECTIONS[direction - 1], direction)
+            field.setCurrentIndex(field.findData(initial))
+            settings.addRow(label, field)
+            self.parking_directions.append(field)
         self.capture_uv = QPushButton("读取 2 号靶心")
         self.store_parking = QPushButton("保存对车参数")
         row = QHBoxLayout()
@@ -247,6 +275,7 @@ class RingDebugPanel(QWidget):
                 self.view_light.setValue(saved.get("view_light", 50))
                 for key, fields in (("parking_pose", self.view_fields), ("parking_uv", self.parking_uv),
                                     ("parking_tolerance", self.parking_tolerance),
+                                    ("parking_gains", self.parking_gains),
                                     ("tray_pose", self.tray_fields)):
                     if key == "parking_uv" and not same_camera:
                         continue
@@ -256,6 +285,10 @@ class RingDebugPanel(QWidget):
                     ):
                         for field, value in zip(fields, values):
                             field.setValue(value)
+                for field, direction in zip(self.parking_directions, saved.get("parking_directions", ())):
+                    index = field.findData(direction)
+                    if index >= 0:
+                        field.setCurrentIndex(index)
                 targets = saved.get("batch_targets", (1, 2, 3))
                 if sorted(targets) == [1, 2, 3]:
                     for choice, number in zip(self.batch_targets, targets):
@@ -356,7 +389,7 @@ class RingDebugPanel(QWidget):
     def begin_parking(self, phase):
         self.positioned = False
         self.parking_phase = phase
-        self.parking.reset_attempts()
+        self.parking = ParkingPID()
         self.after = monotonic()
         self.parking_frame = None
         self.parking_samples = 0
@@ -369,7 +402,7 @@ class RingDebugPanel(QWidget):
     def view_edited(self, *_):
         self.at_parking_view = self.positioned = False
         self.base_ready = False
-        self.parking = ParkingControl()
+        self.parking = ParkingPID()
         if self.target.currentData() == 2:
             for field, observation in zip(self.point_fields[:2], self.view_fields[:2]):
                 field.setValue(observation.value())
@@ -393,7 +426,7 @@ class RingDebugPanel(QWidget):
 
     def go_to_view(self):
         self.at_parking_view = self.positioned = False
-        self.parking = ParkingControl()
+        self.parking = ParkingPID()
         self.apply_view_light()
         pose = tuple(round(field.value() * 100) for field in self.view_fields)
         snapshot, _ = self.session.status_snapshot()
@@ -402,7 +435,7 @@ class RingDebugPanel(QWidget):
         else:
             self.command(SETUP_PARK_VIEW, *pose)
 
-    def stop_motion(self):
+    def stop_motion(self, *, send_stop=True):
         if self.parking_phase is not None or (self.motion and self.motion[2] == SETUP_NUDGE):
             self.positioned = False
         self.parking_phase = None
@@ -411,7 +444,7 @@ class RingDebugPanel(QWidget):
         self.batch_steps.clear()
         self.batch_name = None
         self.base_ready = False
-        if self.session is not None:
+        if send_stop and self.session is not None:
             self.session.setup_command(SETUP_STOP)
         self.message.setText(f"已请求停止 · 核对{label}时的实际料位" if label
                              else "已请求停止底盘和机械臂测试")
@@ -425,8 +458,7 @@ class RingDebugPanel(QWidget):
             self.message.setText("底盘未就绪 · 请到对车观察位并检查两板状态")
             return
         self.positioned = False
-        self.parking.reset_attempts()
-        self.command(SETUP_NUDGE, direction, 4)
+        self.command(SETUP_NUDGE, direction, 4, label=BASE_DIRECTIONS[direction - 1])
 
     def command(self, action, yaw=0, out=0, down=0, *, slot=None, label=None):
         if self.session is None or self.motion is not None:
@@ -603,7 +635,8 @@ class RingDebugPanel(QWidget):
                         else:
                             self.message.setText("对车观察位就绪 · 识别 2 号后可到目标位置")
                     elif action == SETUP_NUDGE:
-                        self.message.setText("底盘停稳 · 等待新画面")
+                        self.message.setText(f"{label} · 底盘已停" if self.parking_phase is None else
+                                             "底盘停稳 · 等待新画面")
                     elif self.batch_name:
                         self.advance_batch()
                     elif label:
@@ -622,10 +655,18 @@ class RingDebugPanel(QWidget):
                         SETUP_STOPPED: "32 已停止",
                     }.get(setup[1], "32 动作异常")
                     self.message.setText(f"{label} · {reason}，请核对实际料位" if label else reason)
-            elif now - sent_at >= (2 if action == SETUP_NUDGE else 18) or setup is None:
+            elif snapshot is None:
+                label = self.motion_label or "当前动作"
+                self.stop_motion(send_stop=False)
+                self.message.setText(f"{label} · 串口断开，请核对实际料位")
+            elif action == SETUP_NUDGE and (setup is None or now - sent_at >= 2):
                 label = self.motion_label
                 self.stop_motion()
                 self.message.setText(f"{label} · 未收到完成回执，请核对实际料位" if label else "动作回执超时")
+            else:
+                label = self.motion_label or "当前动作"
+                detail = "等待串口状态更新" if setup is None else "等待 32 完成"
+                self.message.setText(f"{label} · {detail}")
         if self.parking_phase in ("position", "heading") and self.motion is None:
             self.continue_parking(now, setup, flags, error)
         self.update_controls(error, flags, setup, arm)
@@ -642,6 +683,7 @@ class RingDebugPanel(QWidget):
         stamp = (self.result or {}).get("read_time_monotonic_s")
         if stamp is None or error is None:
             self.parking_samples = 0
+            self.parking = ParkingPID()
             return
         if (not flags & SETUP_BASE_READY or stamp <= self.after
                 or (self.parking_frame is not None and stamp <= self.parking_frame)):
@@ -653,8 +695,12 @@ class RingDebugPanel(QWidget):
         align_heading = self.parking_phase == "heading"
         try:
             position_tolerance, yaw_tolerance = (field.value() for field in self.parking_tolerance)
+            gains = tuple(field.value() for field in self.parking_gains)
+            directions = tuple(field.currentData() for field in self.parking_directions)
+            if directions[0] in (directions[1], ((directions[1] - 1) ^ 1) + 1):
+                raise ValueError("ΔU 和 ΔV 请分别选前后方向和横移方向")
             direction, ticks = self.parking.next_move(
-                error, align_heading=align_heading,
+                error, stamp, (gains[:3], gains[3:]), directions, align_heading=align_heading,
                 position_tolerance=position_tolerance, yaw_tolerance=yaw_tolerance,
             )
         except ValueError as exc:
@@ -675,7 +721,8 @@ class RingDebugPanel(QWidget):
         elif direction == "angle":
             self.message.setText("等待三个稳定靶心，确认车身角度")
         else:
-            self.command(SETUP_NUDGE, direction, ticks)
+            self.command(SETUP_NUDGE, direction, ticks,
+                         label=f"视觉 PID · {BASE_DIRECTIONS[direction - 1]} {ticks * 40} ms")
 
     def update_controls(self, error, flags, setup, arm):
         idle = self.motion is None and self.parking_phase is None and self.batch_name is None
@@ -720,6 +767,9 @@ class RingDebugPanel(QWidget):
             link = "机械臂 32 无回执 · 检查 USB 和供电"
         elif not flags & SETUP_FIXED:
             link = "等待 32 的点位状态 · 检查机械臂调试固件"
+        elif (setup and setup[1] == SETUP_FAULT and flags >> 4 in (0, 11)
+              and arm.reason in SETUP_FAILURE_REASONS):
+            link = f"机械臂 32 · {SETUP_FAILURE_REASONS[arm.reason]}"
         elif flags >> 4:
             link = f"机械臂 32 · {MOTION_ERRORS.get(flags >> 4, '运动故障')}"
         else:
@@ -748,6 +798,8 @@ class RingDebugPanel(QWidget):
                 "parking_pose": [field.value() for field in self.view_fields],
                 "parking_uv": [field.value() for field in self.parking_uv],
                 "parking_tolerance": [field.value() for field in self.parking_tolerance],
+                "parking_gains": [field.value() for field in self.parking_gains],
+                "parking_directions": [field.currentData() for field in self.parking_directions],
                 "tray_pose": [field.value() for field in self.tray_fields],
                 "batch_targets": [choice.currentData() for choice in self.batch_targets],
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -8,11 +8,11 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QLibraryInfo, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
+    QLineEdit, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabBar, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -644,7 +644,12 @@ class DebugWindow(QMainWindow):
         self.buf2_scroll.setWidget(self.buf2_panel)
         self.buf2_panel.preview_requested.connect(self.enable_buf2_preview)
         box.addWidget(self.buf2_scroll, 3)
-        self.preview.installEventFilter(self)
+        self.ring_move_shortcuts = []
+        for direction, key in enumerate(("W", "S", "A", "D", "Q", "E"), 1):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(lambda direction=direction: self.move_ring_base(direction))
+            self.ring_move_shortcuts.append(shortcut)
         self.ring_stop_shortcut = QShortcut(QKeySequence("Esc"), self)
         self.ring_stop_shortcut.setAutoRepeat(False)
         self.ring_stop_shortcut.activated.connect(self.ring_panel.stop_motion)
@@ -753,6 +758,8 @@ class DebugWindow(QMainWindow):
         self.buf2_editor.setVisible(buf2_page)
         self.ring_panel.active = ring_page
         self.buf2_panel.active = buf2_page
+        for shortcut in self.ring_move_shortcuts:
+            shortcut.setEnabled(ring_page)
         self.ring_stop_shortcut.setEnabled(self.ring_panel.active)
         hsv = self.pick_profiles[self.pick_stage][1] if self.fixed_pick else self.hsv
         hsv_active = mode == "material" and hsv is not None
@@ -981,19 +988,9 @@ class DebugWindow(QMainWindow):
             self.last_render = None
             self.refresh()
 
-    def eventFilter(self, watched, event):
-        if (event.type() == QEvent.Type.KeyPress and watched is self.preview and self.mode == "ring"
-                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
-            directions = {
-                Qt.Key.Key_W: 1, Qt.Key.Key_S: 2, Qt.Key.Key_A: 3, Qt.Key.Key_D: 4,
-                Qt.Key.Key_Q: 5, Qt.Key.Key_E: 6,
-            }
-            direction = directions.get(event.key())
-            if direction is not None:
-                if not event.isAutoRepeat():
-                    self.ring_panel.move_base_by_key(direction)
-                return True
-        return super().eventFilter(watched, event)
+    def move_ring_base(self, direction):
+        if not isinstance(QApplication.focusWidget(), (QLineEdit, QDoubleSpinBox, QComboBox)):
+            self.ring_panel.move_base_by_key(direction)
 
     def change_bench_color(self):
         if self.mode != "material" or self.fixed_pick:

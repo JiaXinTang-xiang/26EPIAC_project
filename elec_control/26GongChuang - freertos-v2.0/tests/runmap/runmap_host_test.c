@@ -501,6 +501,20 @@ static void nudge_tests(void)
     update();
     tick += RUNMAP_POST_TURN_PAUSE_MS; update();
     check(stopped() && Runmap_NudgeStatus(&result) == 22 && result == 4, "matching stop cancels a nudge");
+
+    host_boot_cal_state = IMU_BOOT_FAILED;
+    JY62_AngleValid = 0U;
+    check(Runmap_CanNudge(), "bench nudge is available after IMU calibration failure");
+    Runmap_RequestNudge(23, 3, 4);
+    Runmap_Update();
+    check(!stopped() && Runmap_NudgeStatus(&result) == 23 && result == 0,
+          "bench nudge sends wheel speeds without angle feedback");
+    tick += 160; Runmap_Update();
+    tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
+    check(stopped() && Runmap_NudgeStatus(&result) == 23 && result == 1,
+          "bench nudge stops and acknowledges without angle feedback");
+    host_boot_cal_state = IMU_BOOT_READY;
+    fresh();
 }
 
 int main(void)
