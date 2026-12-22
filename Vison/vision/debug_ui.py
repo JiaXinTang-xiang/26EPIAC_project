@@ -983,18 +983,25 @@ class DebugWindow(QMainWindow):
             self.refresh()
 
     def eventFilter(self, watched, event):
-        if (event.type() == QEvent.Type.KeyPress and getattr(self, "mode", None) == "ring"
+        if (event.type() == QEvent.Type.WindowDeactivate and watched is self
+                and getattr(self, "mode", None) == "ring" and self.ring_panel.drive_key is not None):
+            self.ring_panel.release_base_key(self.ring_panel.drive_key)
+        if (event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and getattr(self, "mode", None) == "ring"
                 and isinstance(watched, QWidget) and watched.window() is self
                 and event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)):
             key = event.key()
+            pressing = event.type() == QEvent.Type.KeyPress
             if key == Qt.Key.Key_Escape:
-                if not event.isAutoRepeat():
+                if pressing and not event.isAutoRepeat():
                     self.ring_panel.stop_motion()
                 return True
             direction = RING_MOVE_KEYS.get(key)
             if direction is not None:
                 if not event.isAutoRepeat():
-                    self.ring_panel.move_base_by_key(direction)
+                    if pressing:
+                        self.ring_panel.move_base_by_key(direction)
+                    else:
+                        self.ring_panel.release_base_key(direction)
                 return True
         return super().eventFilter(watched, event)
 

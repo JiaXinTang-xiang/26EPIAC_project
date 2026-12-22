@@ -71,6 +71,18 @@ static void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks)
     nudge_ticks = ticks;
 }
 static void Runmap_StopNudge(uint32_t id) { stopped_nudge = id; }
+static uint32_t drive_id, finished_drive;
+static uint8_t drive_token;
+static int8_t drive_forward, drive_left, drive_ccw;
+static void Runmap_StartDrive(uint32_t id) { drive_id = id; }
+static void Runmap_SetDriveSpeed(uint8_t token, int8_t forward, int8_t left, int8_t ccw)
+{
+    drive_token = token;
+    drive_forward = forward;
+    drive_left = left;
+    drive_ccw = ccw;
+}
+static void Runmap_FinishDrive(uint32_t id) { finished_drive = id; }
 
 static uint8_t Runmap_RequestArmStart(RunmapRouteId route)
 {
@@ -101,6 +113,12 @@ int main(void)
     check(nudge_id == 20 && nudge_direction == 3 && nudge_ticks == 4,"setup direction and duration decoded");
     ChassisArmLink_Receive(LINK_SETUP_STOP,20,0,&status);
     check(stopped_nudge == 20,"setup stop targets the requested nudge");
+    ChassisArmLink_Receive(LINK_DRIVE_START,21,0,&status);
+    ChassisArmLink_Receive(LINK_DRIVE_SPEED,0x00EC32,21,&status);
+    ChassisArmLink_Receive(LINK_DRIVE_FINISH,21,0,&status);
+    check(drive_id == 21 && drive_token == 21 && drive_forward == 50 &&
+          drive_left == -20 && drive_ccw == 0 && finished_drive == 21,
+          "continuous drive start, signed velocities and finish are decoded");
     ChassisArmLink_Receive(LINK_IDLE,0,0,&status);
     check(ChassisArmLink_IsArmReady(),"fresh arm idle opens calibration gate");
     fake_tick += LINK_FRESH_MS + 1U;

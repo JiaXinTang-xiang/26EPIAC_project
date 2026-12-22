@@ -529,6 +529,33 @@ static void nudge_tests(void)
     tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
     check(stopped() && Runmap_NudgeStatus(&result) == 25 && result == 4,
           "bench rotation can still be stopped at the increased wheel speed");
+    Runmap_StartDrive(26);
+    Runmap_SetDriveSpeed(26, 50, 0, 0);
+    Runmap_Update();
+    check(near(motor_rpm[0], RUNMAP_NUDGE_TRANSLATION_RPM / 2) &&
+          Runmap_NudgeStatus(&result) == 26 && result == 0, "continuous drive consumes latest speed");
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        tick += 70;
+        Runmap_SetDriveSpeed(26, 25, 25, 0);
+        Runmap_Update();
+    }
+    check(!stopped() && Runmap_NudgeStatus(&result) == 26 && result == 0,
+          "speed refresh continues past the old short step duration");
+    Runmap_FinishDrive(26);
+    Runmap_SetDriveSpeed(26, 100, 0, 0);
+    Runmap_Update();
+    tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
+    check(stopped() && Runmap_NudgeStatus(&result) == 26 && result == 1,
+          "finishing drive stops before reporting completion");
+    Runmap_StartDrive(27);
+    Runmap_SetDriveSpeed(27, 0, 0, 50);
+    Runmap_Update();
+    check(near(motor_rpm[0], RUNMAP_NUDGE_ROTATION_RPM / 2), "continuous rotation uses signed speed");
+    tick += RUNMAP_DRIVE_LEASE_MS; Runmap_Update();
+    tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
+    check(stopped() && Runmap_NudgeStatus(&result) == 27 && result == 4,
+          "missing speed frames stops continuous drive");
     host_boot_cal_state = IMU_BOOT_READY;
     fresh();
 }

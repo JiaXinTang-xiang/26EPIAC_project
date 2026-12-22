@@ -50,6 +50,23 @@ static void ChassisArmLink_Receive(uint8_t type, uint32_t id, uint8_t station, c
         setup_still_seen = 1U;
         return;
     }
+    if (type == LINK_DRIVE_START)
+    {
+        if ((!task_id || completed) && setup_still_seen &&
+            HAL_GetTick() - setup_still_tick <= LINK_FRESH_MS)
+            Runmap_StartDrive(id);
+        return;
+    }
+    if (type == LINK_DRIVE_SPEED)
+    {
+        Runmap_SetDriveSpeed(station, (int8_t)id, (int8_t)(id >> 8), (int8_t)(id >> 16));
+        return;
+    }
+    if (type == LINK_DRIVE_FINISH)
+    {
+        Runmap_FinishDrive(id);
+        return;
+    }
     if (type == LINK_SETUP_MOVE)
     {
         if ((!task_id || completed) && setup_still_seen &&
@@ -157,7 +174,7 @@ void ChassisArmLink_Task(void *argument)
             uint32_t setup_id = Runmap_NudgeStatus(&setup_result);
             if (setup_id) Link_Send(&huart1, LINK_SETUP_STATUS, setup_id, setup_result);
             if ((!task_id || completed) && Runmap_CanNudge())
-                Link_Send(&huart1, LINK_SETUP_READY, setup_id, 0U);
+                Link_Send(&huart1, LINK_SETUP_READY, setup_id, 1U);
             if (id == 0U && station >= LINK_IMU_CHECK && station <= LINK_IMU_ERR)
             {
                 /* 单独发显示数据，保留原空闲握手和任务工位字段；链路重连后会收到同一结果。 */

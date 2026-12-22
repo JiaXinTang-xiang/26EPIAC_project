@@ -2,7 +2,7 @@
 
 from collections import deque
 import json
-from math import cos, radians, sin
+from math import cos, hypot, radians, sin
 from pathlib import Path
 from time import monotonic
 
@@ -16,7 +16,7 @@ from Vison.vision.parking_control import ParkingPID
 from Vison.vision.ring_alignment import station_angle
 from Vison.vision.fixed_pick_debug import DEFAULT_STORE_POSE, MOTION_ERRORS, SETUP_FAILURE_REASONS
 from Vison.vision.uart_protocol import (
-    BENCH_CLAW_OPEN, SETUP_ARM_READY,
+    BASE_DRIVE_MAX_AGE_S, BENCH_CLAW_OPEN, SETUP_ARM_READY,
     SETUP_BASE_READY, SETUP_BUSY, SETUP_CLAW, SETUP_DONE, SETUP_FAULT, SETUP_FIXED, SETUP_FIXED_STORE_PREVIEW, SETUP_NUDGE,
     SETUP_PARK_VIEW, SETUP_PICK, SETUP_PLACE, SETUP_REJECTED, SETUP_STOP, SETUP_STOPPED,
     SETUP_TRAY_PICK, SETUP_TRAY_SELECT, SETUP_TRAY_STORE,
@@ -63,6 +63,12 @@ class RingDebugPanel(QWidget):
         self.after = 0.0
         self.parking_frame = None
         self.parking_samples = 0
+        self.parking_supported = False
+        self.drive_request = None
+        self.drive_finished_at = None
+        self.drive_key = None
+        self.drive_sent_at = None
+        self.drive_started = False
         self.active = False
         self.points = {}
         self.tray_pose_provider = tray_pose_provider
@@ -156,7 +162,7 @@ class RingDebugPanel(QWidget):
 
         self.parking_panel = QGroupBox("2 号靶定位与车身对齐")
         settings = QFormLayout(self.parking_panel)
-        settings.addRow(QLabel("W/S/A/D 或方向键平移 · Q/E 转向 · Esc 停止"))
+        settings.addRow(QLabel("按住 W/S/A/D 或方向键平移 · Q/E 转向 · 松键或 Esc 停止"))
         self.parking_uv = []
         for label, limit in (("2 号目标 U", self.width), ("2 号目标 V", self.height)):
             field = QDoubleSpinBox()
@@ -167,12 +173,12 @@ class RingDebugPanel(QWidget):
             settings.addRow(label, field)
             self.parking_uv.append(field)
         self.parking_tolerance = []
-        for label, value, unit, maximum in (
-            ("2 号位置容差", 3.0, " px", 99.0),
-            ("车身角度容差", 1.0, "°", 45.0),
+        for label, value, unit, minimum, maximum in (
+            ("2 号位置容差", 3.0, " px", 0.1, 99.0),
+            ("车身角度容差", 1.0, "°", 0.0, 45.0),
         ):
             field = QDoubleSpinBox()
-            field.setRange(0.1, maximum)
+            field.setRange(minimum, maximum)
             field.setValue(value)
             field.setSuffix(unit)
             field.setKeyboardTracking(False)
@@ -297,6 +303,11 @@ class RingDebugPanel(QWidget):
                     index = field.findData(direction)
                     if index >= 0:
                         field.setCurrentIndex(index)
+                verified = saved.get("parking_directions_verified")
+                if same_camera and isinstance(verified, list) and len(verified) == 3 and all(
+                    isinstance(value, bool) for value in verified
+                ):
+                    self.parking.set_verified_directions(verified)
                 targets = saved.get("batch_targets", (1, 2, 3))
                 if sorted(targets) == [1, 2, 3]:
                     for choice, number in zip(self.batch_targets, targets):
@@ -428,6 +439,13 @@ class RingDebugPanel(QWidget):
         self.positioned = False
         self.changed.emit()
 
+    def parking_velocity_ready(self):
+        axis = {"x": 0, "y": 1}.get(self.parking_phase)
+        if axis is not None:
+            return bool(self.parking.polarity[axis])
+        required = (0, 1, 2) if self.parking_phase == "heading" else (0, 1)
+        return all(self.parking.polarity[index] for index in required)
+
     def parking_direction_edited(self, *_):
         self.parking = ParkingPID()
 
@@ -447,12 +465,11 @@ class RingDebugPanel(QWidget):
         if (directions[0] <= 2) == (directions[1] <= 2):
             self.message.setText("X 和 Y 请分别选前后方向和横移方向")
             return
-        if self.save_config(self.points, directions=directions):
-            learned = self.parking.polarity.copy()
+        verified = [True, True, True]
+        if self.save_config(self.points, directions=directions, verified=verified):
             for field, direction in zip(self.parking_directions, directions):
                 field.setCurrentIndex(field.findData(direction))
-            self.parking = ParkingPID()
-            self.parking.polarity = [int(bool(polarity)) for polarity in learned]
+            self.parking.set_verified_directions(verified)
             names = " / ".join(BASE_DIRECTIONS[direction - 1] for direction in directions)
             self.message.setText(f"已保存 X / Y / 转角方向 · {names}")
 
@@ -476,6 +493,10 @@ class RingDebugPanel(QWidget):
         self.batch_steps.clear()
         self.batch_name = None
         self.base_ready = False
+        self.drive_request = self.drive_finished_at = self.drive_key = self.drive_sent_at = None
+        self.drive_started = False
+        if self.session is not None:
+            self.session.clear_base_drive()
         if send_stop and self.session is not None:
             self.session.setup_command(SETUP_STOP)
         self.message.setText(f"已请求停止 · 核对{label}时的实际料位" if label
@@ -503,7 +524,33 @@ class RingDebugPanel(QWidget):
             self.message.setText(f"{label} · {detail}")
             return
         self.positioned = False
-        self.command(SETUP_NUDGE, direction, 4, label=label)
+        if self.parking_supported:
+            self.parking_phase = "keyboard"
+            self.drive_key = direction
+            self.drive_request = self.session.begin_base_drive()
+            self.drive_started = False
+            self.drive_sent_at = monotonic()
+            self.send_keyboard_speed(self.drive_sent_at)
+            self.message.setText(f"{label} · 松键停止")
+        else:
+            self.command(SETUP_NUDGE, direction, 4, label=label)
+
+    def send_keyboard_speed(self, now):
+        speed = [0, 0, 0]
+        direction = self.drive_key - 1
+        speed[direction // 2] = 100 if direction % 2 == 0 else -100
+        self.session.drive_base(self.drive_request, now, tuple(speed))
+
+    def release_base_key(self, direction):
+        if self.drive_key == direction:
+            self.drive_key = None
+            now = monotonic()
+            if not self.session.finish_base_drive(self.drive_request, now):
+                self.drive_request = self.drive_sent_at = None
+                self.complete_parking()
+                return
+            self.drive_finished_at = now
+            self.message.setText("等待底盘停轮")
 
     def command(self, action, yaw=0, out=0, down=0, *, slot=None, label=None):
         if self.session is None or self.motion is not None:
@@ -662,6 +709,7 @@ class RingDebugPanel(QWidget):
         snapshot = self.session.setup_snapshot() if self.session else None
         setup = snapshot[1] if snapshot is not None and now - snapshot[0] < 0.8 else None
         flags = setup[2] if setup else 0
+        self.parking_supported = bool(self.session and self.session.supports_base_drive(now))
         if setup is None:
             self.at_parking_view = self.positioned = False
         if self.motion:
@@ -721,8 +769,13 @@ class RingDebugPanel(QWidget):
                 label = self.motion_label or "当前动作"
                 detail = "等待串口状态更新" if setup is None else "等待 32 完成"
                 self.message.setText(f"{label} · {detail}")
-        if self.parking_phase in ("position", "heading", "x", "y") and self.motion is None:
-            self.continue_parking(now, setup, flags, error)
+        if self.parking_phase == "keyboard":
+            self.continue_drive(now, snapshot, setup, flags, error)
+        elif self.parking_phase in ("position", "heading", "x", "y") and self.motion is None:
+            if self.drive_request is not None or (self.parking_supported and self.parking_velocity_ready()):
+                self.continue_drive(now, snapshot, setup, flags, error)
+            else:
+                self.continue_parking(now, setup, flags, error)
         self.update_controls(error, flags, setup, arm)
 
     def continue_parking(self, now, setup, flags, error):
@@ -765,26 +818,138 @@ class RingDebugPanel(QWidget):
             self.message.setText(f"对车停止 · {exc}")
             return
         if direction is None:
-            self.parking_phase = None
-            if translate_axis is not None:
-                axis = "X（ΔU）" if translate_axis == 0 else "Y（ΔV）"
-                self.message.setText(f"{axis}已到位 · 可保存方向或继续测试")
-                return
-            self.positioned = True
-            if self.batch_name:
-                if align_heading:
-                    self.advance_batch()
-                else:
-                    self.begin_parking("heading")
-                return
-            self.message.setText("2 号位置和车身角度已对齐" if align_heading else
-                                 "已到 2 号目标位置 · 请点「对齐车身」")
+            self.complete_parking()
         elif direction == "angle":
             self.message.setText("等待三个稳定靶心，确认车身角度")
         else:
             label = "视觉 PID · 已修正方向" if self.parking.direction_corrected else "视觉 PID"
             self.command(SETUP_NUDGE, direction, ticks,
                          label=f"{label} · {BASE_DIRECTIONS[direction - 1]} {ticks * 40} ms")
+
+    def continue_drive(self, now, snapshot, setup, flags, error):
+        if setup is None:
+            self.stop_motion(send_stop=snapshot is not None)
+            self.message.setText("视觉 PID 已停止 · 等待串口状态")
+            return
+        if self.drive_request is not None and snapshot[0] >= self.drive_sent_at and setup[0] == self.drive_request:
+            if setup[1] == SETUP_BUSY:
+                self.drive_started = True
+            elif self.drive_started or self.drive_finished_at is not None or setup[1] != SETUP_DONE:
+                self.complete_drive(setup[1])
+                return
+        if self.drive_finished_at is not None:
+            if now - self.drive_finished_at > 2.0:
+                self.stop_motion()
+                self.message.setText("视觉 PID 已停止 · 未收到底盘停轮回执")
+            return
+        if self.drive_request is not None and not self.drive_started and now - self.drive_sent_at > 1.0:
+            self.stop_motion()
+            self.message.setText("底盘未应答速度指令 · 已停止")
+            return
+        if self.drive_request is not None and not self.parking_supported:
+            self.stop_motion()
+            self.message.setText("连续调试已停止 · 底盘速度状态丢失")
+            return
+        if self.parking_phase == "keyboard":
+            self.send_keyboard_speed(now)
+            return
+        self.update_drive_velocity(now, flags, error)
+
+    def complete_drive(self, status):
+        self.session.clear_base_drive()
+        self.drive_request = self.drive_sent_at = None
+        self.drive_started = False
+        if status == SETUP_DONE and self.drive_finished_at is not None:
+            self.drive_finished_at = None
+            self.complete_parking()
+        else:
+            self.stop_motion(send_stop=False)
+            self.message.setText("连续调试已停止 · 底盘回报未完成")
+
+    def update_drive_velocity(self, now, flags, error):
+        stamp = (self.result or {}).get("read_time_monotonic_s")
+        if error is None or stamp is None or now - stamp > BASE_DRIVE_MAX_AGE_S or (
+            self.light is not None and self.light.request is not None
+        ):
+            if self.drive_request is not None:
+                self.stop_motion()
+                self.message.setText("视觉 PID 已停止 · 2 号靶画面丢失")
+            elif now - self.after > 3:
+                self.stop_motion()
+                self.message.setText("视觉 PID 已停止 · 等不到新画面")
+            return
+        if self.drive_request is None and not flags & SETUP_BASE_READY:
+            if now - self.after > 3:
+                self.stop_motion()
+                self.message.setText("视觉 PID 已停止 · 等待底盘就绪")
+            return
+        if stamp <= self.after or (self.parking_frame is not None and stamp <= self.parking_frame):
+            return
+        self.parking_frame = stamp
+        gains = tuple(field.value() for field in self.parking_gains)
+        directions = self.parking.effective_directions(tuple(field.currentData() for field in self.parking_directions))
+        position_tolerance, yaw_tolerance = (field.value() for field in self.parking_tolerance)
+        if (directions[0] <= 2) == (directions[1] <= 2):
+            self.stop_motion()
+            self.message.setText("X 和 Y 请分别选前后方向和横移方向")
+            return
+        velocity = self.parking.velocity(
+            error, stamp, (gains[:3], gains[3:6], gains[6:]), directions,
+            align_heading=self.parking_phase == "heading",
+            position_tolerance=position_tolerance, yaw_tolerance=yaw_tolerance,
+            translation_axis={"x": 0, "y": 1}.get(self.parking_phase),
+        )
+        if velocity is None:
+            self.parking_samples = 0
+            if self.drive_request is not None:
+                self.session.drive_base(self.drive_request, stamp, (0, 0, 0))
+            self.message.setText("等待三个靶心 · 底盘零速")
+            return
+        if not any(velocity):
+            axis = {"x": 0, "y": 1}.get(self.parking_phase)
+            position_error = hypot(*error[:2]) if axis is None else abs(error[axis])
+            if position_error > position_tolerance or (
+                self.parking_phase == "heading" and abs(error[2]) > yaw_tolerance
+            ):
+                self.stop_motion()
+                self.message.setText("视觉 PID 已停止 · 输出为零，请检查 PID 参数")
+                return
+            self.parking_samples += 1
+            if self.parking_samples >= 3:
+                if self.drive_request is None:
+                    self.complete_parking()
+                else:
+                    self.session.drive_base(self.drive_request, stamp, (0, 0, 0), finish=True)
+                    self.drive_finished_at = now
+                    self.message.setText("视觉 PID 已到位 · 等待底盘停轮")
+                return
+        else:
+            self.parking_samples = 0
+            if self.drive_request is None:
+                self.drive_request = self.session.begin_base_drive()
+                self.drive_sent_at = now
+                self.drive_started = False
+        if self.drive_request is not None:
+            self.session.drive_base(self.drive_request, stamp, velocity)
+            self.message.setText(f"视觉 PID · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
+
+    def complete_parking(self):
+        phase, self.parking_phase = self.parking_phase, None
+        if phase == "keyboard":
+            self.message.setText("底盘已停")
+            return
+        if phase in ("x", "y"):
+            self.message.setText(f"{phase.upper()} 轴已到位 · 可保存方向或继续测试")
+            return
+        self.positioned = True
+        if self.batch_name:
+            if phase == "heading":
+                self.advance_batch()
+            else:
+                self.begin_parking("heading")
+            return
+        self.message.setText("2 号位置和车身角度已对齐" if phase == "heading" else
+                             "已到 2 号目标位置 · 请点「对齐车身」")
 
     def update_controls(self, error, flags, setup, arm):
         idle = self.motion is None and self.parking_phase is None and self.batch_name is None
@@ -851,7 +1016,7 @@ class RingDebugPanel(QWidget):
         if self.parking_phase is not None:
             self.stop_motion()
 
-    def save_config(self, points, *, directions=None):
+    def save_config(self, points, *, directions=None, verified=None):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             pending = self.path.with_suffix(".tmp")
@@ -865,6 +1030,9 @@ class RingDebugPanel(QWidget):
                 "parking_gains": [field.value() for field in self.parking_gains],
                 "parking_directions": (directions if directions is not None else
                                        [field.currentData() for field in self.parking_directions]),
+                "parking_directions_verified": (verified if verified is not None else
+                                                [polarity == 1 and not self.parking.swap_translation_axes
+                                                 for polarity in self.parking.polarity]),
                 "tray_pose": [field.value() for field in self.tray_fields],
                 "batch_targets": [choice.currentData() for choice in self.batch_targets],
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

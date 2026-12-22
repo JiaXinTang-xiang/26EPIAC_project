@@ -15,6 +15,10 @@ CMD_QR, CMD_MATERIAL, CMD_RING, CMD_ECHO = 0x10, 0x12, 0x13, 0x7F
 CMD_RING_MEASURE, CMD_RING_MEASURE_ACK = 0x15, 0x24
 CMD_SETUP, CMD_SETUP_STATUS = 0x05, 0x25
 CMD_LIGHT, CMD_LIGHT_ACK = 0x06, 0x26
+CMD_BASE_DRIVE, CMD_BASE_CAPABILITY = 0x07, 0x27
+BASE_DRIVE = struct.Struct("<HbbbB")
+BASE_DRIVE_MAX_AGE_S = 0.25
+BASE_DRIVE_SCALE = 100
 LIGHT_COMMAND = struct.Struct("<HB")
 LIGHT_BRIGHTNESS_COMMAND = struct.Struct("<HBB")
 LIGHT_ACK = struct.Struct("<HBB")
@@ -53,6 +57,7 @@ BENCH_Z_HELD, BENCH_Z_RESET_WAIT = 13, 14
 BENCH_MANUAL_Z_FLAG, BENCH_Z_HELD_FLAG = 0x40, 0x80  # 状态帧 aligned_frames 字节
 BENCH_FIXED_TRACK_FLAG = 0x20
 BENCH_FIXED_STORE_VIEW_FLAG = 0x10
+BENCH_BASE_DRIVE_FLAG = 0x01  # 0x27 底盘能力帧
 BENCH_ALIGNED_COUNT_MASK = 0x0F
 BENCH_HAS_Z, BENCH_PICK_PENDING, BENCH_CLAW_OPEN = 1 << 3, 1 << 4, 1 << 5
 BENCH_QT_DIRECT = 1 << 6
@@ -156,7 +161,7 @@ class FrameParser:
             # 主控到视觉的已知控制命令严格检查长度，坏长度不能阻塞后续好帧。
             expected = {CMD_MODE: 4, CMD_QUERY: 2, CMD_ARM_STATUS: ARM_STATUS.size,
                         CMD_ECHO_REPORT: 3, CMD_RING_MEASURE_ACK: RING_MEASUREMENT_ACK.size,
-                        CMD_SETUP_STATUS: SETUP_STATUS.size, CMD_LIGHT_ACK: LIGHT_ACK.size}
+                        CMD_SETUP_STATUS: SETUP_STATUS.size, CMD_LIGHT_ACK: LIGHT_ACK.size, CMD_BASE_CAPABILITY: 1}
             if self.direction == SOF_MCU and command in expected and self.buffer[1] != expected[command]:
                 if self.on_error is not None:
                     self.on_error("载荷长度错误", bytes(self.buffer[:3]))

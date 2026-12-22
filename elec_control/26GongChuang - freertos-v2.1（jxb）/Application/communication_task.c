@@ -44,6 +44,8 @@ static uint16_t setup_id;
 static uint8_t setup_result = SETUP_DONE, setup_base_active, setup_base_stopping;
 static uint32_t setup_base_id, setup_base_ready_ms, setup_base_started_ms;
 static uint8_t setup_base_seen;
+static uint8_t setup_drive_supported, setup_drive_active, setup_drive_finishing;
+static uint32_t setup_drive_ms;
 static uint32_t tray_startup_tick;
 static uint32_t host_binary_ms, formal_ms, echo_ms;
 /* 仅通信任务写入，供Watch查看。 */
@@ -621,6 +623,11 @@ static void ArmLink_StopSetup(void)
     if (setup_base_active)
     {
         Link_Send(&huart5, LINK_SETUP_STOP, setup_base_id, 0U);
+        if (setup_drive_active && !setup_base_stopping)
+        {
+            setup_drive_ms = HAL_GetTick();
+            setup_base_started_ms = setup_drive_ms;
+        }
         setup_base_stopping = 1U;
         return;
     }
@@ -689,9 +696,61 @@ static void ArmLink_SetupCommand(const uint8_t *data, uint8_t len, uint32_t now)
     ArmLink_SendSetupStatus(now);
 }
 
+/* 连续速度不走点位指令队列。两板以同一请求号绑定开始、更新和停止。 */
+static void ArmLink_BaseDrive(const uint8_t *data, uint32_t now)
+{
+    uint16_t request = Vision_GetU16(data);
+    int8_t forward = (int8_t)data[2], left = (int8_t)data[3], ccw = (int8_t)data[4];
+    uint8_t finish = data[5];
+    if (!request || finish > 1U || forward < -LINK_DRIVE_SCALE || forward > LINK_DRIVE_SCALE ||
+        left < -LINK_DRIVE_SCALE || left > LINK_DRIVE_SCALE ||
+        ccw < -LINK_DRIVE_SCALE || ccw > LINK_DRIVE_SCALE || (ccw && (forward || left)) ||
+        (finish && (forward || left || ccw))) return;
+    if (setup_drive_active && setup_id == request)
+    {
+        if (setup_base_stopping || setup_drive_finishing) return;
+        if (!ArmLink_SetupPoseHeld())
+        {
+            ArmLink_StopSetup();
+            return;
+        }
+        if (finish)
+        {
+            setup_drive_finishing = 1U;
+            setup_drive_ms = now;
+        }
+    }
+    else if (!finish && request != setup_id && setup_result != SETUP_BUSY &&
+             ARM_QT_BENCH_MODE && job == JOB_IDLE && setup_drive_supported &&
+             ArmBench_SetupReady() && ArmLink_SetupBaseReady(now))
+    {
+        setup_id = request;
+        if (++setup_base_id == 0U) ++setup_base_id;
+        setup_base_active = setup_drive_active = 1U;
+        setup_base_stopping = setup_drive_finishing = 0U;
+        setup_base_started_ms = setup_drive_ms = now;
+        setup_result = SETUP_BUSY;
+        Link_Send(&huart5, LINK_DRIVE_START, setup_base_id, 0U);
+    }
+    else return;
+    if (finish)
+        Link_Send(&huart5, LINK_DRIVE_FINISH, setup_base_id, 0U);
+    else
+    {
+        uint32_t speeds = (uint32_t)data[2] | ((uint32_t)data[3] << 8) | ((uint32_t)data[4] << 16);
+        Link_Send(&huart5, LINK_DRIVE_SPEED, speeds, (uint8_t)setup_base_id);
+        setup_drive_ms = now;
+    }
+}
+
 static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, uint32_t now)
 {
     if (host_rx_lost) return;
+    if (cmd == VISION_BASE_DRIVE && len == VISION_BASE_DRIVE_LEN)
+    {
+        ArmLink_BaseDrive(data, now);
+        return;
+    }
     if (cmd == VISION_LIGHT && (len == VISION_LIGHT_LEN || len == VISION_LIGHT_BRIGHTNESS_LEN))
     {
         uint8_t reply[4] = {data[0], data[1], data[2], 1U};
@@ -757,7 +816,15 @@ static void ArmLink_VisionFrame(uint8_t cmd, const uint8_t *data, uint8_t len, u
         if (data[2] == VISION_DEBUG_STATUS)
         {
             ArmBench_Heartbeat(now);
-            if (data[3] == 0U && ARM_QT_BENCH_MODE) ArmLink_SendSetupStatus(now);
+            if (data[3] == 0U && ARM_QT_BENCH_MODE)
+            {
+                ArmLink_SendSetupStatus(now);
+                if (setup_drive_supported)
+                {
+                    const uint8_t capability = 1U;
+                    (void)ArmLink_SendVision(VISION_BASE_CAPABILITY, &capability, 1U);
+                }
+            }
             if (data[3] == 1U && !ArmBench_Active())
             {
                 formal_seen = 1U;
@@ -821,6 +888,24 @@ static void ArmLink_VisionPoll(uint32_t now)
     {
         if (!setup_base_active)
             setup_result = ArmBench_SetupStatus();
+        else if (setup_drive_active)
+        {
+            if (setup_base_stopping || setup_drive_finishing)
+            {
+                if (now - setup_base_started_ms >= 100U)
+                {
+                    Link_Send(&huart5, setup_base_stopping ? LINK_SETUP_STOP : LINK_DRIVE_FINISH, setup_base_id, 0U);
+                    setup_base_started_ms = now;
+                }
+                if (now - setup_drive_ms >= LINK_FRESH_MS)
+                {
+                    setup_base_active = setup_drive_active = setup_base_seen = 0U;
+                    setup_result = SETUP_FAULT;
+                }
+            }
+            else if (now - setup_drive_ms >= LINK_DRIVE_LEASE_MS || !ArmLink_SetupPoseHeld())
+                ArmLink_StopSetup();
+        }
         else if (now - setup_base_started_ms > 2U * LINK_FRESH_MS)
         {
             ArmLink_StopSetup();
@@ -1098,9 +1183,10 @@ static void ArmLink_ScreenPoll(void)
 
 static void ArmLink_Receive(uint8_t type, uint32_t id, uint8_t received_station)
 {
-    if (type == LINK_SETUP_READY && received_station == 0U)
+    if (type == LINK_SETUP_READY && received_station <= 1U)
     {
         setup_base_seen = 1U;
+        setup_drive_supported = received_station;
         setup_base_ready_ms = HAL_GetTick();
         if (!setup_base_active && (int32_t)(id - setup_base_id) > 0)
             setup_base_id = id;
@@ -1111,7 +1197,7 @@ static void ArmLink_Receive(uint8_t type, uint32_t id, uint8_t received_station)
         if (received_station >= SETUP_DONE && received_station <= SETUP_STOPPED)
         {
             setup_result = received_station;
-            setup_base_active = 0U;
+            setup_base_active = setup_drive_active = 0U;
         }
         return;
     }

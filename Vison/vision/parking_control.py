@@ -3,6 +3,8 @@
 import math
 import numpy as np
 
+from Vison.vision.uart_protocol import BASE_DRIVE_SCALE
+
 
 class ParkingPID:
     """用停轮后的像素误差和拟合角计算下一次短步。输出单位为 40 ms 的 tick。"""
@@ -12,11 +14,15 @@ class ParkingPID:
         self.swap_translation_axes = False
         self.reset()
 
+    def set_verified_directions(self, verified):
+        self.polarity = [int(value) for value in verified]
+        self.swap_translation_axes = False
+        self.reset()
+
     def reset(self):
         self.previous = None
         self.last_move = None
         self.integral = [0.0, 0.0, 0.0]
-        self.attempts = 0
         self.probed_axes = set()
         self.direction_corrected = False
 
@@ -71,8 +77,6 @@ class ParkingPID:
         else:
             return None, 0
 
-        if self.attempts >= 28:
-            raise ValueError("多次点动后仍未对齐，请检查方向和 PID")
         value = error[axis]
         kp, ki, kd = gains[axis]
         limit = 8  # 两板现有短步协议的最大 tick
@@ -111,7 +115,6 @@ class ParkingPID:
         if output < 0:
             direction = ((direction - 1) ^ 1) + 1
         self.last_move = axis, signed_ticks, error
-        self.attempts += 1
         return direction, ticks
 
     def discard_measurement(self):
@@ -119,6 +122,50 @@ class ParkingPID:
             self.probed_axes.discard(self.last_move[0])
         self.last_move = self.previous = None
         self.integral[:] = (0.0, 0.0, 0.0)
+
+    def velocity(self, error, stamp, gains, directions, *, align_heading,
+                 position_tolerance, yaw_tolerance, translation_axis=None):
+        """已验证方向后，每张新画面更新一次速度，输出百分比。"""
+        u, v, angle = error
+        distance = math.hypot(u, v)
+        if translation_axis is not None:
+            axes = (translation_axis,) if abs(error[translation_axis]) > position_tolerance else ()
+        elif distance > position_tolerance:
+            axes = (0, 1)
+        elif align_heading and angle is None:
+            return None
+        else:
+            axes = (2,) if align_heading and abs(angle) > yaw_tolerance else ()
+        output = [0, 0, 0]
+        for axis in range(3):
+            if axis not in axes:
+                self.integral[axis] = 0.0
+                continue
+            value = error[axis]
+            kp, ki, kd = gains[axis]
+            derivative = 0.0
+            if self.previous is not None:
+                previous, previous_stamp = self.previous
+                dt = stamp - previous_stamp
+                if dt > 0 and previous[axis] is not None:
+                    difference = value - previous[axis]
+                    if axis == 2:
+                        difference = (difference + 90) % 180 - 90
+                    derivative = difference / dt
+                    if value * previous[axis] <= 0:
+                        self.integral[axis] = 0.0
+                    candidate = self.integral[axis] + value * dt
+                    if ki and abs(kp * value + ki * candidate + kd * derivative) <= 8:
+                        self.integral[axis] = candidate
+            correction = kp * value + ki * self.integral[axis] + kd * derivative
+            direction = directions[axis] - 1
+            signed = correction if direction % 2 == 0 else -correction
+            if signed != 0:
+                # 速度百分比按整数传输，保留小偏差下的微调。
+                percent = max(1, min(BASE_DRIVE_SCALE, round(abs(signed) * BASE_DRIVE_SCALE / 8)))
+                output[direction // 2] = percent if signed > 0 else -percent
+        self.previous = error, stamp
+        return tuple(output)
 
 
 class ParkingControl:
@@ -131,7 +178,6 @@ class ParkingControl:
 
     def reset_attempts(self):
         self.previous = None
-        self.attempts = 0
         self.stagnant = 0
 
     def next_move(self, error, *, align_heading=True, position_tolerance=3.0, yaw_tolerance=1.0):
@@ -174,9 +220,6 @@ class ParkingControl:
             ticks = 4 * (1 + self.stagnant) if self.rotation is None else -0.75 * angle / self.rotation
         else:
             return None, 0
-        if self.attempts >= 28:
-            raise ValueError("多次点动后仍未对齐")
         signed_ticks = (1 if ticks >= 0 else -1) * max(1, min(8, round(abs(ticks))))
         self.previous = axis, signed_ticks, error
-        self.attempts += 1
         return 2 * axis + (1 if signed_ticks > 0 else 2), abs(signed_ticks)

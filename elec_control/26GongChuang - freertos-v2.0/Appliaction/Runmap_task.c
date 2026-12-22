@@ -10,6 +10,7 @@
 #include "chassis_odometry.h"
 #include "imu_feedback.h"
 #include <float.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* 固定地图坐标：左下角(0,0)，X向右、Y向上，单位mm，均表示车心。
@@ -129,7 +130,9 @@ static volatile uint8_t command;
 static volatile struct {
     uint32_t id, started_ms;
     uint16_t duration_ms;
-    uint8_t direction, result, phase, cancel;
+    uint8_t direction, result, phase, cancel, streaming, finish;
+    uint32_t speed_tick;
+    int8_t forward, left, ccw;
 } nudge;
 /* 复核样本来自零速之后的完整轮反馈和新航向。 */
 static ChassisPose settle_pose;
@@ -256,12 +259,51 @@ void Runmap_RequestNudge(uint32_t id, uint8_t direction, uint8_t ticks)
             ticks > 0U && ticks <= RUNMAP_NUDGE_MAX_TICKS)
         {
             nudge.direction = direction;
+            nudge.streaming = 0U;
             nudge.duration_ms = ticks * RUNMAP_NUDGE_TICK_MS;
             nudge.cancel = 0U;
             nudge.result = 0U;
             nudge.phase = 1U;
         }
     }
+    taskEXIT_CRITICAL();
+}
+
+void Runmap_StartDrive(uint32_t id)
+{
+    taskENTER_CRITICAL();
+    if (id != 0U && (nudge.id == 0U || (int32_t)(id - nudge.id) > 0) && Runmap_NudgeIdle())
+    {
+        nudge.id = id;
+        nudge.streaming = 1U;
+        nudge.finish = nudge.cancel = nudge.result = 0U;
+        nudge.forward = nudge.left = nudge.ccw = 0;
+        nudge.speed_tick = HAL_GetTick();
+        nudge.phase = 2U;
+    }
+    taskEXIT_CRITICAL();
+}
+
+void Runmap_SetDriveSpeed(uint8_t token, int8_t forward, int8_t left, int8_t ccw)
+{
+    if (abs((int)forward) > RUNMAP_DRIVE_SCALE || abs((int)left) > RUNMAP_DRIVE_SCALE ||
+        abs((int)ccw) > RUNMAP_DRIVE_SCALE || (ccw && (forward || left))) return;
+    taskENTER_CRITICAL();
+    if (nudge.streaming && nudge.phase == 2U && (uint8_t)nudge.id == token &&
+        !nudge.finish && !nudge.cancel)
+    {
+        nudge.forward = forward;
+        nudge.left = left;
+        nudge.ccw = ccw;
+        nudge.speed_tick = HAL_GetTick();
+    }
+    taskEXIT_CRITICAL();
+}
+
+void Runmap_FinishDrive(uint32_t id)
+{
+    taskENTER_CRITICAL();
+    if (nudge.streaming && nudge.phase == 2U && nudge.id == id) nudge.finish = 1U;
     taskEXIT_CRITICAL();
 }
 
@@ -302,7 +344,32 @@ static void Runmap_PollNudge(uint32_t now, uint8_t stop)
         nudge.started_ms = now;
         nudge.phase = 2U;
     }
-    if (!cancel && now - nudge.started_ms < nudge.duration_ms)
+    if (nudge.streaming)
+    {
+        int8_t forward, left, ccw;
+        uint8_t finish;
+        uint32_t speed_tick;
+        taskENTER_CRITICAL();
+        forward = nudge.forward;
+        left = nudge.left;
+        ccw = nudge.ccw;
+        finish = nudge.finish;
+        speed_tick = nudge.speed_tick;
+        taskEXIT_CRITICAL();
+        uint8_t expired = HAL_GetTick() - speed_tick >= RUNMAP_DRIVE_LEASE_MS;
+        if (!cancel && !finish && !expired)
+        {
+            float scale = RUNMAP_NUDGE_TRANSLATION_RPM /
+                          fmaxf(RUNMAP_DRIVE_SCALE, abs((int)forward) + abs((int)left));
+            HAL_StatusTypeDef sent = ccw ?
+                Motor_RotateAtRpm(-ccw * RUNMAP_NUDGE_ROTATION_RPM / RUNMAP_DRIVE_SCALE) :
+                (forward || left ? Motor_MovePlanar(forward * scale, left * scale) : Motor_Stop());
+            if (sent == HAL_OK) return;
+            nudge.result = 3U;
+        }
+        else if (nudge.result == 0U && (cancel || expired)) nudge.result = 4U;
+    }
+    else if (!cancel && now - nudge.started_ms < nudge.duration_ms)
     {
         const float rpm = RUNMAP_NUDGE_TRANSLATION_RPM;
         HAL_StatusTypeDef sent;

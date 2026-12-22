@@ -6,7 +6,8 @@ import threading
 import time
 
 from Vison.vision.uart_protocol import (
-    ARM_STATUS, BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
+    ARM_STATUS, BASE_DRIVE, BASE_DRIVE_MAX_AGE_S, BENCH_BASE_DRIVE_FLAG, CMD_BASE_CAPABILITY, CMD_BASE_DRIVE,
+    BENCH_DEFAULT_DEPTH, CMD_ACK, CMD_ARM_STATUS, CMD_DEBUG, CMD_ECHO, CMD_MODE,
     CMD_QUERY, CMD_RING_MEASURE, CMD_RING_MEASURE_ACK, CMD_TRACK, DEBUG_PICK, DEBUG_STATUS, DEBUG_STOP,
     DEBUG_TRY_Z, MODE_TASKS, OK, RING_MEASUREMENT, RING_MEASUREMENT_ACK, TASK_MODES,
     TRACK_MAX_AGE_S, TRACK_SAMPLE, ArmStatus, FrameParser, ModeRequest, encode_result, pack_frame, track_sample,
@@ -48,6 +49,10 @@ class VisionSession:
         self.setup_status = None
         self.setup_id = 0
         self.setup_stop = None
+        self.base_drive = None
+        self.base_drive_next = 0.0
+        self.base_drive_sent = None
+        self.base_capability = None
         self.light_request_id = 0
         self.light_pending = self.light_ack = None
 
@@ -86,6 +91,7 @@ class VisionSession:
             if action == SETUP_STOP:
                 self.controls.clear()
                 self.reference = None
+                self.base_drive = None
                 self.setup_stop = pack_frame(CMD_SETUP, SETUP_COMMAND.pack(self.setup_id, action, 0, 0, 0))
             else:
                 self.setup_id = self.setup_id % 65535 + 1
@@ -98,6 +104,34 @@ class VisionSession:
                     payload += SETUP_TRAY_SLOT.pack(slot)
                 self.controls.append(pack_frame(CMD_SETUP, payload))
             return self.setup_id
+
+    def begin_base_drive(self):
+        with self.lock:
+            self.setup_id = self.setup_id % 65535 + 1
+            self.base_drive_sent = None
+            return self.setup_id
+
+    def drive_base(self, request, stamp, velocity, *, finish=False):
+        with self.lock:
+            if request == self.setup_id:
+                self.base_drive = request, stamp, velocity, finish
+
+    def finish_base_drive(self, request, stamp):
+        with self.lock:
+            if self.base_drive_sent == request:
+                self.base_drive = request, stamp, (0, 0, 0), True
+                self.base_drive_next = 0.0
+                return True
+            self.base_drive = None
+            return False
+
+    def clear_base_drive(self):
+        with self.lock:
+            self.base_drive = None
+
+    def supports_base_drive(self, now):
+        with self.lock:
+            return bool(self.base_capability is not None and now - self.base_capability < 0.8)
 
     def setup_snapshot(self):
         with self.lock:
@@ -136,6 +170,7 @@ class VisionSession:
         self.request = ModeRequest(self.request.generation + 1, mode, request_id, source)
         self.pending = self.request
         self.latest = None
+        self.base_drive = None
         self.next_send = 0.0
         self.last_track_frame_id = None
         self.qr_sent = False
@@ -179,6 +214,8 @@ class VisionSession:
                 if self.setup_status is None and self.setup_id == 0:
                     self.setup_id = reported[0]
                 self.setup_status = now, reported
+            elif command == CMD_BASE_CAPABILITY and len(payload) == 1:
+                self.base_capability = now if payload[0] & BENCH_BASE_DRIVE_FLAG else None
             elif command == CMD_LIGHT_ACK and len(payload) == LIGHT_ACK.size:
                 result = LIGHT_ACK.unpack(payload)
                 if result[0] == self.light_request_id:
@@ -202,6 +239,10 @@ class VisionSession:
             self.controls.clear()
             self.stop_frame = None
             self.setup_stop = self.setup_status = None
+            self.base_drive = None
+            self.base_drive_next = 0.0
+            self.base_drive_sent = None
+            self.base_capability = None
             self.light_pending = self.light_ack = None
             self.arm_status = None
             self.arm_poll_next = 0.0
@@ -230,6 +271,14 @@ class VisionSession:
         if self.poll_arm and now >= self.arm_poll_next:
             self.arm_poll_next = now + 0.2
             return pack_frame(CMD_DEBUG, struct.pack("<HBB", 0, DEBUG_STATUS, int(self.formal)))
+        if self.base_drive is not None and now >= self.base_drive_next:
+            self.base_drive_next = now + 0.04
+            request, stamp, velocity, finish = self.base_drive
+            if finish or 0 <= now - stamp <= min(self.max_age_s, BASE_DRIVE_MAX_AGE_S):
+                if not finish:
+                    self.base_drive_sent = request
+                return pack_frame(CMD_BASE_DRIVE, BASE_DRIVE.pack(request, *velocity, int(finish)))
+            self.base_drive = None
         request = self.request
         if request.mode is None:
             return None

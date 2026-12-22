@@ -53,8 +53,10 @@
 #define RUNMAP_POST_TURN_PAUSE_MS          100U    // 发零速后的最短观察时间，主动停车计程也共用此值
 #define HEADING_HOLD_IMU_TIMEOUT_MS        200U    // 已有角度数据最大帧龄ms；不是转弯/行驶总时长限制
 #define RUNMAP_POSITION_FRESH_MS           100U    // 已有四轮位置批次最大帧龄ms；暂旧零速等待，恢复后续走本段
-#define RUNMAP_NUDGE_TRANSLATION_RPM        20.0f  // 键盘和视觉短步前后/横移轮速
+#define RUNMAP_NUDGE_TRANSLATION_RPM        10.0f  // 键盘和视觉前后/横移最大轮速
 #define RUNMAP_NUDGE_ROTATION_RPM           12.0f  // 键盘和视觉短步原地转向轮速
+#define RUNMAP_DRIVE_LEASE_MS                250U  // 连续调试速度失效时间
+#define RUNMAP_DRIVE_SCALE                   100   // 轮速百分比满量程
 #define RUNMAP_NUDGE_TICK_MS                 40U    // 台架点动协议单位，ms；不影响地图路线
 #define RUNMAP_NUDGE_MAX_TICKS                8U    // 台架单次点动最多 320 ms；与板间命令范围一致
 
