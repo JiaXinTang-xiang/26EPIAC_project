@@ -636,7 +636,7 @@ class RingDebugPanel(QWidget):
                             self.message.setText("对车观察位就绪 · 识别 2 号后可到目标位置")
                     elif action == SETUP_NUDGE:
                         self.message.setText(f"{label} · 底盘已停" if self.parking_phase is None else
-                                             "底盘停稳 · 等待新画面")
+                                             f"{label} · 等待新画面")
                     elif self.batch_name:
                         self.advance_batch()
                     elif label:
@@ -654,15 +654,24 @@ class RingDebugPanel(QWidget):
                         SETUP_FAULT: f"32 · {MOTION_ERRORS.get(flags >> 4, '运动或位置反馈故障')}",
                         SETUP_STOPPED: "32 已停止",
                     }.get(setup[1], "32 动作异常")
-                    self.message.setText(f"{label} · {reason}，请核对实际料位" if label else reason)
+                    if action == SETUP_NUDGE:
+                        detail = {
+                            SETUP_REJECTED: "底盘拒绝短步 · 检查两板连接和观察位",
+                            SETUP_FAULT: "底盘短步故障 · 检查两板和电机反馈",
+                            SETUP_STOPPED: "底盘已停止",
+                        }.get(setup[1], "底盘短步异常")
+                        self.message.setText(f"{label} · {detail}" if label else detail)
+                    else:
+                        self.message.setText(f"{label} · {reason}，请核对实际料位" if label else reason)
             elif snapshot is None:
                 label = self.motion_label or "当前动作"
                 self.stop_motion(send_stop=False)
-                self.message.setText(f"{label} · 串口断开，请核对实际料位")
+                detail = "串口断开" if action == SETUP_NUDGE else "串口断开，请核对实际料位"
+                self.message.setText(f"{label} · {detail}")
             elif action == SETUP_NUDGE and (setup is None or now - sent_at >= 2):
                 label = self.motion_label
                 self.stop_motion()
-                self.message.setText(f"{label} · 未收到完成回执，请核对实际料位" if label else "动作回执超时")
+                self.message.setText(f"{label} · 未收到底盘完成回执" if label else "底盘回执超时")
             else:
                 label = self.motion_label or "当前动作"
                 detail = "等待串口状态更新" if setup is None else "等待 32 完成"
@@ -697,7 +706,7 @@ class RingDebugPanel(QWidget):
             position_tolerance, yaw_tolerance = (field.value() for field in self.parking_tolerance)
             gains = tuple(field.value() for field in self.parking_gains)
             directions = tuple(field.currentData() for field in self.parking_directions)
-            if directions[0] in (directions[1], ((directions[1] - 1) ^ 1) + 1):
+            if (directions[0] <= 2) == (directions[1] <= 2):
                 raise ValueError("ΔU 和 ΔV 请分别选前后方向和横移方向")
             direction, ticks = self.parking.next_move(
                 error, stamp, (gains[:3], gains[3:]), directions, align_heading=align_heading,
