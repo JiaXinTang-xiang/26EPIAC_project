@@ -261,10 +261,11 @@ class MaterialBlob:
 
 
 class MaterialConfirmation:
-    """同色轮廓中心在连续三张新帧内对应上才输出。"""
+    """同色轮廓中心连续对应到足够的新帧后才输出。"""
 
-    def __init__(self, max_gap_s):
+    def __init__(self, max_gap_s, frames=3):
         self.max_gap_s = max_gap_s
+        self.frames = frames
         self.reset()
 
     def reset(self):
@@ -291,10 +292,10 @@ class MaterialConfirmation:
         used = set()
         for _, index, previous_index in sorted(pairs):
             if counts[index] == 1 and previous_index not in used:
-                counts[index] = min(self.previous[previous_index][1] + 1, 3)
+                counts[index] = min(self.previous[previous_index][1] + 1, self.frames)
                 used.add(previous_index)
         self.previous = list(zip(blobs, counts))
-        self.confirmed = [blob for blob, count in self.previous if count == 3]
+        self.confirmed = [blob for blob, count in self.previous if count == self.frames]
         return self.confirmed
 
 
@@ -348,8 +349,13 @@ def measure_ellipse(contour, mask, valid, area, profile):
     return ellipse, circularity, fill_ratio, edge_support
 
 
-def draw_material_shape(image, contour, ellipse, color):
-    cv2.polylines(image, [np.asarray(contour, dtype=np.int32)], True, (40, 195, 255), 2)
+def best_material_candidate(candidates):
+    return max(candidates, key=lambda item: (item.shape_score, item.area), default=None)
+
+
+def draw_material_shape(image, contour, ellipse, color, *, show_contour=True):
+    if show_contour or ellipse is None:
+        cv2.polylines(image, [np.asarray(contour, dtype=np.int32)], True, (40, 195, 255), 2)
     if ellipse is not None:
         cv2.ellipse(image, ellipse, color, 2, cv2.LINE_AA)
 

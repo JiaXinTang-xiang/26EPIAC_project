@@ -13,7 +13,8 @@ import numpy as np
 from Vison.vision.camera import CameraStream
 from Vison.vision.image_correction import ImageCorrection
 from Vison.vision.material_hsv import (
-    DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, MaterialConfirmation, draw_material_shape,
+    DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, MaterialConfirmation, best_material_candidate,
+    draw_material_shape,
 )
 from Vison.vision.recognition import QrDetector, YoloDetector
 from Vison.vision.serial_link import SerialLink, VisionSession
@@ -126,7 +127,7 @@ def expire_result(result, now, max_age_s):
 
 
 def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None, *,
-                  target_color=None, selected_colors=None):
+                  target_color=None, selected_colors=None, one_per_color=False):
     """根据模式处理一帧，输出 JSON 兼容结果；此函数没有通信或动作副作用。"""
     started = time.monotonic()
     result = empty_result(mode, "not_found", coordinate_space=packet.coordinate_space)
@@ -140,13 +141,14 @@ def process_frame(packet, mode, yolo, qr, hsv=None, material_confirmation=None, 
         detections, _, conflicts = hsv.detect(packet.image, packet.coordinate_space, packet.valid_mask,
                                               target_color=target_color, selected_colors=selected_colors)
         ambiguous = bool(conflicts)
-        if selected_colors is not None:
+        if selected_colors is not None or one_per_color:
             by_color = {}
             for item in detections:
                 by_color.setdefault(item.competition_id, []).append(item)
             detections = []
             for candidates in by_color.values():
-                target = choose_track_target(candidates, lambda item: item.shape_score)
+                target = (best_material_candidate(candidates) if one_per_color else
+                          choose_track_target(candidates, lambda item: item.shape_score))
                 if target is None:
                     ambiguous = True
                 else:
@@ -205,7 +207,7 @@ def report_camera_problem(result, previous_problem):
     return problem
 
 
-def annotate_frame(image, result):
+def annotate_frame(image, result, *, show_contour=True):
     """在识别图的像素坐标上标出二维码与检测结果，保留原帧。"""
     frame = image.copy()
     for item in result.get("detections", []):
@@ -213,7 +215,7 @@ def annotate_frame(image, result):
         u, v = (int(round(value)) for value in item["center"])
         color = (0, 220, 255) if item["competition_id"] is None else (80, 240, 80)
         if "ellipse" in item:
-            draw_material_shape(frame, item["contour"], item["ellipse"], color)
+            draw_material_shape(frame, item["contour"], item["ellipse"], color, show_contour=show_contour)
         else:
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.drawMarker(frame, (u, v), color, cv2.MARKER_CROSS, 14, 2)

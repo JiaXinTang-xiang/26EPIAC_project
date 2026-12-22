@@ -23,7 +23,7 @@ from Vison.vision.light_controls import LightControls
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.material_hsv import (
     DEFAULT_PROFILE, HsvMaterialDetector, HsvProfile, HsvRange, draw_material_shape,
-    MaterialConfirmation, estimate_range, sample_patch,
+    MaterialConfirmation, best_material_candidate, estimate_range, sample_patch,
 )
 from Vison.vision.serial_link import SerialLink, VisionSession
 
@@ -113,15 +113,16 @@ class Calibrator(QMainWindow):
     profile_saved = Signal(object, object)
 
     def __init__(self, profile, path, stream, correction, picture, max_age, *,
-                 serial_port=None, shared_light=None):
+                 serial_port=None, shared_light=None, single_target=False):
         super().__init__()
-        self.confirmation = MaterialConfirmation(max_age)
+        self.confirmation = MaterialConfirmation(max_age, frames=2 if single_target else 3)
         self.setWindowTitle("物料 HSV 取色")
         self.resize(1190, 730)
         self.profile, self.path, self.stream, self.correction = profile, path, stream, correction
         session = VisionSession(poll_arm=False) if serial_port else None
         self.serial_link = SerialLink(serial_port, session) if session is not None else None
         self.embedded = shared_light is not None
+        self.single_target = single_target
         self.light = shared_light if self.embedded else LightControls(session)
         self.picture, self.max_age = picture, max_age
         self.samples = defaultdict(lambda: deque(maxlen=12))
@@ -234,6 +235,7 @@ class Calibrator(QMainWindow):
 
     def select_color(self, *_):
         color_id = self.color.currentData()
+        self.confirmation.reset()
         bounds = self.profile.colors.get(color_id)
         self.editor_ready = False
         for widget, value in zip(self.bounds, vars(bounds).values() if bounds else (0,) * 6):
@@ -402,7 +404,9 @@ class Calibrator(QMainWindow):
         color_id = self.color.currentData()
         blobs, mask, conflicts = self.detector.detect(packet.image, packet.coordinate_space,
                                                        packet.valid_mask, color_id)
-        if self.stream is not None and not self.freeze.isChecked():
+        if self.single_target and blobs:
+            blobs = [best_material_candidate(blobs)]
+        if (self.stream is not None or self.single_target) and not self.freeze.isChecked():
             blobs = self.confirmation.update(blobs, packet.sequence, packet.timestamp)
         else:
             self.confirmation.reset()
@@ -415,7 +419,7 @@ class Calibrator(QMainWindow):
             x0, y0, _, _ = blob.bbox
             point = tuple(round(value) for value in blob.center)
             ink = (105, 255, 100) if blob.competition_id == color_id else (20, 205, 255)
-            draw_material_shape(display, blob.contour, blob.ellipse, ink)
+            draw_material_shape(display, blob.contour, blob.ellipse, ink, show_contour=not self.single_target)
             cv2.drawMarker(display, point, ink, cv2.MARKER_CROSS, 12, 2)
             if blob.ellipse is None:
                 dimensions = "轮廓质心"

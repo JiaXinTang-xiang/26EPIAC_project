@@ -89,15 +89,16 @@ class VisionWorker(QThread):
         self.config = config
         self.hsv = hsv
         self.lock = Lock()
-        self.request = (0, None, False, monotonic(), None, None, None, None)
+        self.request = (0, None, False, monotonic(), None, None, None, None, None, False)
         self.latest = None
 
     def select(self, mode, raw, target_color=None, *, fixed_hsv=None, observation_roi=None,
-               selected_colors=None):
+               selected_colors=None, confirmation_frames=None, one_per_color=False):
         with self.lock:
             generation = self.request[0] + 1
             self.request = (
-                generation, mode, raw, monotonic(), target_color, fixed_hsv, observation_roi, selected_colors,
+                generation, mode, raw, monotonic(), target_color, fixed_hsv, observation_roi,
+                selected_colors, confirmation_frames, one_per_color,
             )
             self.latest = None
             return generation
@@ -113,7 +114,7 @@ class VisionWorker(QThread):
 
     def run(self):
         capture = self.config["capture"]
-        material_confirmation = MaterialConfirmation(capture["max_frame_age_s"])
+        material_confirmation = None
         ring_confirmation = RingConfirmation(capture["max_frame_age_s"])
         size = capture["width"], capture["height"]
         camera = correction = None
@@ -124,10 +125,14 @@ class VisionWorker(QThread):
         try:
             while not self.isInterruptionRequested():
                 with self.lock:
-                    generation, mode, raw, started, target_color, fixed_hsv, roi, selected_colors = self.request
+                    request = self.request
+                (generation, mode, raw, started, target_color, fixed_hsv, roi,
+                 selected_colors, frames, one_per_color) = request
                 fixed = fixed_hsv is not None
                 if generation != active:
-                    material_confirmation.reset()
+                    material_confirmation = None if fixed and frames is None else MaterialConfirmation(
+                        capture["max_frame_age_s"], frames or 3,
+                    )
                     ring_confirmation.reset()
                     if (mode, raw) != active_view:
                         if camera is not None and not camera.close():
@@ -137,7 +142,7 @@ class VisionWorker(QThread):
                         active_view = mode, raw
                     active = generation
                     hsv = fixed_hsv if fixed else self.hsv
-                    if fixed and roi is not None:
+                    if fixed and hsv.profile.roi != roi:
                         hsv = HsvMaterialDetector(replace(hsv.profile, roi=roi))
                     sequence, processed_at = None, None
                     failed = False
@@ -155,7 +160,8 @@ class VisionWorker(QThread):
                         camera.start()
                     packet, error = camera.snapshot()
                     if packet is None or monotonic() - packet.timestamp > capture["max_frame_age_s"]:
-                        material_confirmation.reset()
+                        if material_confirmation is not None:
+                            material_confirmation.reset()
                         ring_confirmation.reset()
                         if qr is not None:
                             qr.reset()
@@ -174,8 +180,9 @@ class VisionWorker(QThread):
                             qr = QrDetector(self.config["qr"])
                         if (mode == "ring" or (mode == "material" and hsv is None)) and yolo is None:
                             yolo = YoloDetector(self.config["models"], self.config["inference"])
-                        result = process_frame(packet, mode, yolo, qr, hsv, None if fixed else material_confirmation,
-                                               target_color=target_color, selected_colors=selected_colors)
+                        result = process_frame(packet, mode, yolo, qr, hsv, material_confirmation,
+                                               target_color=target_color, selected_colors=selected_colors,
+                                               one_per_color=one_per_color)
                         if fixed:
                             result["recognition_roi"] = roi
                         if mode == "ring" and not raw:
@@ -185,7 +192,8 @@ class VisionWorker(QThread):
                         result["processing_ms"] = round((now - began) * 1000, 1)
                         _, current_error = camera.snapshot()
                         if current_error:
-                            material_confirmation.reset()
+                            if material_confirmation is not None:
+                                material_confirmation.reset()
                             ring_confirmation.reset()
                             if qr is not None:
                                 qr.reset()
@@ -233,11 +241,11 @@ class CameraView(QWidget):
     def reference(self):
         return self.manual_reference or self.default_reference
 
-    def set_frame(self, image, result, hint):
+    def set_frame(self, image, result, hint, *, show_contour=True):
         if image is None:
             self.image = QImage()
         else:
-            frame = annotate_frame(image, result)
+            frame = annotate_frame(image, result, show_contour=show_contour)
             height, width = frame.shape[:2]
             self.image = QImage(frame.data, width, height, frame.strides[0],
                                 QImage.Format.Format_BGR888).copy()
@@ -698,18 +706,22 @@ class DebugWindow(QMainWindow):
         self.generation = self.worker.select(
             "material" if panel.observing else None, True,
             fixed_hsv=self.pick_profiles["buf2"][1],
+            observation_roi=panel.observation_roi,
             selected_colors=panel.observation_colors(),
+            confirmation_frames=2,
+            one_per_color=True,
         )
         self.preview.default_reference = panel.values(panel.uv)
         self.preview.update()
         self.toggle.setText("关闭底料识别" if panel.observing else "开启底料识别")
         self.last_render = None
-        detail = "先手选锚定颜色或读取任务码" if panel.target_color() is None and panel.observing else ""
-        self.render_result(None, empty_result("material", "waiting" if panel.observing else "paused", detail), 0)
+        self.render_result(None, empty_result("material", "waiting" if panel.observing else "paused"), 0)
+        self.refresh_observation_roi()
 
     def show_buf2_editor(self, visible):
         self.buf2_editor.setText("返回识别画面" if visible else "调观察位阈值")
         if visible:
+            self.select_roi.setChecked(False)
             self.buf2_panel.observing = True
             self.enable_buf2_preview()
             self.select_hsv_editor()
@@ -751,7 +763,8 @@ class DebugWindow(QMainWindow):
         self.pick_light_request = None
         self.fixed_panel.active = self.fixed_pick and self.observing
         self.select_roi.setChecked(False)
-        self.observation_controls.setVisible(self.fixed_pick)
+        self.observation_controls.setVisible(self.fixed_pick or buf2_page)
+        self.open_hsv_editor.setVisible(self.fixed_pick)
         self.buf2_editor.setVisible(buf2_page)
         self.ring_panel.active = ring_page
         self.buf2_panel.active = buf2_page
@@ -819,14 +832,17 @@ class DebugWindow(QMainWindow):
     def toggle_roi_selection(self, enabled):
         if enabled:
             self.open_hsv_editor.setChecked(False)
+            self.buf2_editor.setChecked(False)
         self.preview.select_observation(enabled)
-        self.fixed_panel.editing_roi = enabled
-        self.fixed_panel.refresh_controls()
+        if self.fixed_pick:
+            self.fixed_panel.editing_roi = enabled
+            self.fixed_panel.refresh_controls()
         self.refresh_observation_roi()
 
     def set_observation_roi(self, roi):
         if self.select_roi.isEnabled():
-            self.fixed_panel.set_recognition_roi(roi)
+            panel = self.buf2_panel if self.buf2_panel.active else self.fixed_panel
+            panel.set_recognition_roi(roi)
         self.select_roi.setChecked(False)
         self.refresh_observation_roi()
 
@@ -839,6 +855,11 @@ class DebugWindow(QMainWindow):
             active and not marking and not panel.auto_marking and not panel.waiting_for_turn
             and panel.motion is None and not panel.auto_running
         )
+        if self.buf2_panel.active:
+            buf2 = self.buf2_panel
+            active = buf2.observing
+            roi = buf2.observation_roi if active else None
+            can_edit = active and not (buf2.motion or buf2.tracking or buf2.steps)
         self.select_roi.setEnabled(can_edit)
         self.clear_roi.setEnabled(can_edit and roi is not None)
         self.hsv_stage.setEnabled(can_edit)
@@ -850,7 +871,7 @@ class DebugWindow(QMainWindow):
             self.preview.marking_point = marking
             self.preview.setCursor(Qt.CursorShape.CrossCursor if marking else Qt.CursorShape.ArrowCursor)
         markers = {}
-        if active and panel.at_view:
+        if self.fixed_pick and active and panel.at_view:
             markers = panel.marked_slots if panel.marking else panel.observation_anchors
         if markers != self.preview.pick_markers:
             self.preview.pick_markers = markers.copy()
@@ -917,7 +938,7 @@ class DebugWindow(QMainWindow):
             path, detector = self.pick_profiles[stage]
             profile = replace(detector.profile, colors=dict(detector.profile.colors))
             editor = Calibrator(profile, path, None, None, None, self.config["capture"]["max_frame_age_s"],
-                                shared_light=self.light)
+                                shared_light=self.light, single_target=stage == "buf2")
             editor.profile_saved.connect(
                 lambda saved, path, stage=stage: self.apply_saved_pick_profile(stage, saved, path)
             )
@@ -1185,6 +1206,7 @@ class DebugWindow(QMainWindow):
                 self.ring_panel.refresh(None)
             if self.buf2_panel.active:
                 self.buf2_panel.refresh(None, self.arm_status)
+                self.refresh_observation_roi()
             self.refresh_hsv_editor()
             return
         _, image, result, fps = snapshot
@@ -1199,6 +1221,7 @@ class DebugWindow(QMainWindow):
             self.ring_panel.refresh(current)
         if self.buf2_panel.active:
             self.buf2_panel.refresh(current, self.arm_status)
+            self.refresh_observation_roi()
             self.preview.default_reference = self.buf2_panel.values(self.buf2_panel.uv)
             self.buf2_editor.setEnabled(not self.buf2_panel.tracking and not self.buf2_panel.steps
                                         and self.buf2_panel.motion is None)
@@ -1233,7 +1256,7 @@ class DebugWindow(QMainWindow):
             ])
         elif image is not None and self.mode == "stack":
             image = self.buf2_panel.draw(image, result)
-        self.preview.set_frame(image, result, status)
+        self.preview.set_frame(image, result, status, show_contour=self.mode != "stack")
         if image is None:
             self.frame_stats.setText("—")
         else:
@@ -1328,6 +1351,7 @@ QTabBar::tab { background: #1a2534; color: #b2c2d6; padding: 11px 24px; margin-r
 QTabBar::tab:selected { color: #b9ecff; background: #233f54; border-bottom: 2px solid #64d8ff; }
 QTabBar::tab:hover, QPushButton:hover { background: #2a4358; }
 QPushButton { border: 1px solid #466079; border-radius: 5px; padding: 7px 14px; background: #233346; }
+QPushButton:checked { border-color: #64d8ff; background: #294658; }
 QPushButton:disabled, QDoubleSpinBox:disabled, QCheckBox:disabled, QComboBox:disabled { color: #8999ac; background: #1b2634; }
 QTableWidget { background: #141d29; alternate-background-color: #202d3d; border: 1px solid #2d3a4c; }
 QHeaderView::section { background: #233346; color: #d0deee; border: 0; padding: 7px 1px; }

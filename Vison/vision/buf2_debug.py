@@ -9,7 +9,7 @@ from time import monotonic
 import cv2
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QButtonGroup, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -20,7 +20,7 @@ from Vison.vision.ring_debug import TABLE_ABOVE_Z_MM
 from Vison.vision.task_code import parse_task_code
 from Vison.vision.uart_protocol import (
     BASE_DRIVE_MAX_AGE_S, BENCH_CLAW_OPEN, SETUP_ARM_READY, SETUP_BASE_READY, SETUP_BUSY,
-    SETUP_DONE, SETUP_FAULT,
+    SETUP_CLAW_OPEN, SETUP_DONE, SETUP_FAULT,
     SETUP_FIXED_STORE_PREVIEW, SETUP_PARK_VIEW,
     SETUP_PLACE, SETUP_STOP, SETUP_TRAY_PICK,
 )
@@ -41,7 +41,9 @@ class Buf2Panel(QWidget):
         self.camera = config["cameras"]["work"]
         self.max_age = config["capture"]["max_frame_age_s"]
         self.qr_task = None
-        self.active = self.observing = self.at_view = self.tracking = False
+        self.active = self.at_view = False
+        self.tracking = self.parking_completed = None
+        self.observing = True
         self.motion = None
         self.steps = deque()
         self.stack_after_tracking = False
@@ -54,6 +56,8 @@ class Buf2Panel(QWidget):
         self.arrival_frames = 0
         self.drive_acknowledged = False
         self.center = None
+        self.detected_bottom_colors = None
+        self.observation_roi = None
         self.points = {}
         self.tray_pose = None
 
@@ -62,28 +66,28 @@ class Buf2Panel(QWidget):
         flow = QFormLayout(flow_box)
         self.view = QPushButton("到观察位")
         self.view.setToolTip("空爪到位后可追踪底料，夹着物料也可回观察位")
-        self.track = QPushButton("追踪 2 号底料")
+        self.track = QPushButton("到 2 号目标位置")
+        self.align = QPushButton("对齐车身")
+        self.align.setToolTip("用 1、3 号底料中心的连线修角度，同时修正 2 号底料的位置")
         self.stop = QPushButton("停止")
+        self.full_cycle = QPushButton("整车全流程")
+        self.full_cycle.setToolTip("观察位 → 自动识别 2 号 → 定位 → 对齐车身 → 连续取仓放 3 件")
         self.take = QPushButton("取仓")
         self.take.setToolTip("托盘转到选中仓，夹取后带料回 BUF2 观察位")
         self.place = QPushButton("堆叠放置")
+        self.place.setToolTip("在当前车身位置按选中点位放下夹爪内的物料，可用于固定底盘试放")
         self.single = QPushButton("堆叠 1 件")
         self.batch = QPushButton("连续堆叠 3 件")
-        for buttons in ((self.view, self.track, self.stop), (self.take, self.place),
-                        (self.single, self.batch)):
+        for buttons in ((self.full_cycle, self.stop), (self.view, self.track, self.align),
+                        (self.take, self.single, self.batch)):
             row = QHBoxLayout()
             for button in buttons:
                 row.addWidget(button)
             flow.addRow(row)
         self.slot = QComboBox()
-        self.target = QComboBox()
         for number in (1, 2, 3):
             self.slot.addItem(f"{number} 号仓", number)
-            self.target.addItem(f"{number} 号位", number)
-        row = QHBoxLayout()
-        row.addWidget(self.slot)
-        row.addWidget(self.target)
-        flow.addRow("单件仓／堆叠位", row)
+        flow.addRow("取料仓", self.slot)
         self.task_input = QLineEdit()
         self.task_input.setPlaceholderText("留空用已扫码任务 · 可填测试任务码")
         flow.addRow("任务码", self.task_input)
@@ -113,10 +117,11 @@ class Buf2Panel(QWidget):
         observation.addRow(self.save_view)
         layout.addWidget(self.observation_panel)
 
-        self.tracking_panel = QGroupBox("2 号底料")
+        self.tracking_panel = QGroupBox("2 号底料定位与车身对齐")
         tracking = QFormLayout(self.tracking_panel)
         self.color = QComboBox()
-        self.color.addItem("自动 · 第一批 2 号位", None)
+        self.color.addItem("自动", None)
+        self.color.setToolTip("有任务码按第一批 2 号位识别；无任务码按画面中间的底料识别")
         for number, name in COLORS.items():
             self.color.addItem(name, number)
         tracking.addRow("锚定颜色", self.color)
@@ -131,9 +136,6 @@ class Buf2Panel(QWidget):
         self.frame_count.setValue(3)
         self.frame_count.setKeyboardTracking(False)
         tracking.addRow("稳定帧数", self.frame_count)
-        self.align_heading = QCheckBox("同时对齐车身")
-        self.align_heading.setToolTip("用 1、3 号底料中心的连线修角度，同步追踪 2 号底料")
-        tracking.addRow(self.align_heading)
         self.yaw_tolerance = self.spin(0, 45, ring_panel.parking_tolerance[1].value())
         self.yaw_tolerance.setSuffix("°")
         tracking.addRow("车身角度容差", self.yaw_tolerance)
@@ -144,15 +146,30 @@ class Buf2Panel(QWidget):
         tracking.addRow(self.readout)
         layout.addWidget(self.tracking_panel)
 
-        self.point_panel = QGroupBox("堆叠点位")
+        self.point_panel = QGroupBox("1～3 号堆叠点位")
         points = QFormLayout(self.point_panel)
+        self.target = QButtonGroup(self)
+        row = QHBoxLayout()
+        for number in (1, 2, 3):
+            button = QPushButton(f"{number} 号位")
+            button.setCheckable(True)
+            self.target.addButton(button, number)
+            row.addWidget(button)
+        self.target.button(1).setChecked(True)
+        points.addRow(row)
         self.point_fields = self.pose_fields(points, (90, 32, 0), "堆叠 Z (mm)")
         self.preview_depth = QPushButton("到堆叠高度")
-        self.preview_depth.setToolTip("走到选定点位并保持夹爪状态。Z 为 0 时到最高位。")
+        self.preview_depth.setToolTip("可夹着物料反复试走。Z 为 0 时到最高位。")
         self.save_point = QPushButton("保存当前点位")
+        self.open_claw = QPushButton("张开夹爪")
+        self.open_claw.setToolTip("在当前位置松开物料，云台、伸缩和 Z 轴保持当前位置")
         row = QHBoxLayout()
         row.addWidget(self.preview_depth)
         row.addWidget(self.save_point)
+        points.addRow(row)
+        row = QHBoxLayout()
+        row.addWidget(self.open_claw)
+        row.addWidget(self.place)
         points.addRow(row)
         layout.addWidget(self.point_panel)
 
@@ -173,25 +190,27 @@ class Buf2Panel(QWidget):
         self.select_point()
         self.update_mapping()
         self.view.clicked.connect(self.go_view)
-        self.track.clicked.connect(self.start_tracking)
+        self.track.clicked.connect(lambda: self.start_tracking("position"))
+        self.align.clicked.connect(lambda: self.start_tracking("heading"))
         self.stop.clicked.connect(self.stop_all)
         self.take.clicked.connect(self.take_piece)
         self.place.clicked.connect(self.place_piece)
         self.single.clicked.connect(self.single_cycle)
         self.batch.clicked.connect(self.batch_cycle)
+        self.full_cycle.clicked.connect(lambda: self.run_stack(take=True, batch=True, full_cycle=True))
         self.preview_depth.clicked.connect(self.try_depth)
+        self.open_claw.clicked.connect(lambda: self.command(SETUP_CLAW_OPEN, (0, 0, 0), "张开夹爪"))
         self.save_view.clicked.connect(self.save)
         self.save_point.clicked.connect(self.save_stack_point)
         self.sync_tray.clicked.connect(self.load_tray_from_ring)
         self.save_tray.clicked.connect(self.save_tray_pose)
-        self.target.currentIndexChanged.connect(self.select_point)
+        self.target.idClicked.connect(self.select_point)
         self.task_input.editingFinished.connect(self.settings_changed)
         self.color.currentIndexChanged.connect(self.settings_changed)
-        self.align_heading.toggled.connect(self.settings_changed)
         self.capture_uv.clicked.connect(self.capture_center)
         self.brightness.valueChanged.connect(self.apply_light)
-        for field in (*self.uv, self.tolerance, self.frame_count):
-            field.valueChanged.connect(self.clear_samples)
+        for field in (*self.uv, self.tolerance, self.yaw_tolerance, self.frame_count):
+            field.valueChanged.connect(self.clear_parking)
         for field in self.view_fields:
             field.valueChanged.connect(self.pose_changed)
         self.refresh(None, None)
@@ -226,12 +245,12 @@ class Buf2Panel(QWidget):
             if saved.get("image") == [self.camera, self.width, self.height]:
                 for field, value in zip(self.uv, saved.get("target_uv", ())):
                     field.setValue(value)
+                self.observation_roi = self.valid_roi(saved.get("observation_roi"))
             self.color.setCurrentIndex(max(0, self.color.findData(saved.get("color"))))
             self.task_input.setText(saved.get("test_task", ""))
             self.brightness.setValue(saved.get("light", self.brightness.value()))
             self.tolerance.setValue(saved.get("tolerance", self.tolerance.value()))
             self.frame_count.setValue(saved.get("frames", 3))
-            self.align_heading.setChecked(saved.get("align_heading", False) is True)
             self.yaw_tolerance.setValue(saved.get("yaw_tolerance", self.yaw_tolerance.value()))
             for key, pose in saved.get("points", {}).items():
                 if key in ("1", "2", "3") and self.valid_pose(pose):
@@ -252,15 +271,35 @@ class Buf2Panel(QWidget):
                 and all(isinstance(value, (int, float)) and low <= value <= high
                         for value, low, high in zip(pose, (-180, 0, 0), (180, 200, 171.87))))
 
+    def valid_roi(self, roi):
+        if isinstance(roi, (list, tuple)) and len(roi) == 4 and all(type(value) is int for value in roi):
+            x0, y0, x1, y1 = roi
+            if 0 <= x0 < x1 <= self.width and 0 <= y0 < y1 <= self.height:
+                return tuple(roi)
+        return None
+
+    def set_recognition_roi(self, roi):
+        if roi == self.observation_roi:
+            return
+        previous = self.observation_roi
+        self.observation_roi = roi
+        if not self.save():
+            self.observation_roi = previous
+            return
+        self.clear_parking()
+        self.preview_requested.emit()
+        self.message.setText("识别区已保存" if roi is not None else "已恢复全图识别")
+
     def save(self, *, points=None, tray=None):
         points = self.points if points is None else points
         tray = self.tray_pose if tray is None else tray
         data = {
             "image": [self.camera, self.width, self.height],
             "view_pose": self.values(self.view_fields), "target_uv": self.values(self.uv),
+            "observation_roi": self.observation_roi,
             "color": self.color.currentData(), "test_task": self.task_input.text().strip(),
             "light": self.brightness.value(), "tolerance": self.tolerance.value(),
-            "align_heading": self.align_heading.isChecked(), "yaw_tolerance": self.yaw_tolerance.value(),
+            "yaw_tolerance": self.yaw_tolerance.value(),
             "frames": self.frame_count.value(),
             "points": points, "tray": tray,
         }
@@ -278,8 +317,10 @@ class Buf2Panel(QWidget):
 
     def save_stack_point(self):
         points = self.points.copy()
-        points[self.target.currentData()] = self.values(self.point_fields)
-        self.save(points=points)
+        number = self.target.checkedId()
+        points[number] = self.point_pose(number, self.values(self.point_fields))
+        if self.save(points=points):
+            self.message.setText(f"{number} 号堆叠点已保存")
 
     def save_tray_pose(self):
         self.save(tray=self.values(self.tray_fields))
@@ -289,12 +330,19 @@ class Buf2Panel(QWidget):
             field.setValue(source.value())
         self.message.setText("已读取加工区的出仓点")
 
+    def point_pose(self, number, pose):
+        if number == 2:
+            return (*self.values(self.view_fields[:2]), pose[2])
+        return pose
+
     def select_point(self):
-        number = self.target.currentData()
-        self.point_panel.setTitle(f"堆叠点位 · {number} 号")
+        number = self.target.checkedId()
+        self.point_panel.setTitle("2 号堆叠点位 · 角度和伸出沿用观察位" if number == 2 else f"{number} 号堆叠点位")
         pose = self.points.get(number, (*self.ring_panel.point_pose(number)[:2], 0))
-        for field, value in zip(self.point_fields, pose):
+        for field, value in zip(self.point_fields, self.point_pose(number, pose)):
             field.setValue(value)
+        for field in self.point_fields[:2]:
+            field.setReadOnly(number == 2)
 
     def task(self):
         text = self.task_input.text().strip()
@@ -310,64 +358,55 @@ class Buf2Panel(QWidget):
         return task["first_colors"][task["first_positions"].index(2)] if task else None
 
     def observation_colors(self):
-        if self.align_heading.isChecked():
-            try:
-                task = self.task()
-            except ValueError:
-                task = None
-            if task:
-                return frozenset(task["first_colors"])
-            return frozenset(COLORS)
-        color = self.target_color()
-        return frozenset() if color is None else frozenset((color,))
+        try:
+            task = self.task()
+        except ValueError:
+            task = None
+        return frozenset(task["first_colors"] if task else COLORS)
 
-    def bottom_centers(self, result):
+    def bottom_targets(self, result):
         by_color = {}
         for item in (result or {}).get("detections", ()):
-            by_color.setdefault(item["competition_id"], []).append(tuple(item["center"]))
-        unique = {color: points[0] for color, points in by_color.items() if len(points) == 1}
-        anchor = unique.get(self.target_color())
-        centers = {} if anchor is None else {2: anchor}
-        if not self.align_heading.isChecked() or anchor is None:
-            return centers
+            by_color.setdefault(item["competition_id"], []).append(item)
+        unique = {color: items[0] for color, items in by_color.items() if len(items) == 1}
+        selected = self.target_color()
         try:
             task = self.task()
         except ValueError:
             task = None
         if task:
             colors = dict(zip(task["first_positions"], task["first_colors"]))
-            if colors[2] != self.target_color():
-                return centers
-            centers.update({number: unique[colors[number]] for number in (1, 3)
-                            if colors[number] in unique})
+            if colors[2] == selected:
+                return {number: unique[color] for number, color in colors.items() if color in unique}
+        elif self.detected_bottom_colors is not None:
+            return {number: unique[color] for number, color in self.detected_bottom_colors.items() if color in unique}
         elif len(by_color) == len(unique) == 3:
-            ends = sorted(point for color, point in unique.items() if color != self.target_color())
-            if ends[0][0] < anchor[0] < ends[1][0]:
-                centers.update({1: ends[0], 3: ends[1]})
-        return centers
+            ordered = sorted(unique.values(), key=lambda item: item["center"][0])
+            left, middle, right = (item["center"][0] for item in ordered)
+            if left < middle < right and selected in (None, ordered[1]["competition_id"]):
+                return dict(enumerate(ordered, 1))
+        return {2: unique[selected]} if selected in unique else {}
 
     @staticmethod
-    def bottom_angle(centers):
-        if 1 not in centers or 3 not in centers:
+    def bottom_angle(targets):
+        if 1 not in targets or 3 not in targets:
             return None
-        (u1, v1), (u3, v3) = centers[1], centers[3]
+        (u1, v1), (u3, v3) = targets[1]["center"], targets[3]["center"]
         if hypot(u3 - u1, v3 - v1) < 20:
             return None
         return (degrees(atan2(v3 - v1, u3 - u1)) + 90) % 180 - 90
 
     def draw(self, image, result):
-        if not self.align_heading.isChecked():
-            return image
-        centers = self.bottom_centers(result)
-        if not centers:
+        targets = self.bottom_targets(result)
+        if not targets:
             return image
         annotated = image.copy()
-        for number, center in centers.items():
-            u, v = map(round, center)
+        for number, item in targets.items():
+            u, v = map(round, item["center"])
             cv2.putText(annotated, str(number), (u + 8, v - 8),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 240, 80), 2)
-        if self.bottom_angle(centers) is not None:
-            cv2.line(annotated, tuple(map(round, centers[1])), tuple(map(round, centers[3])),
+        if self.bottom_angle(targets) is not None:
+            cv2.line(annotated, tuple(map(round, targets[1]["center"])), tuple(map(round, targets[3]["center"])),
                      (80, 240, 80), 2, cv2.LINE_AA)
         return annotated
 
@@ -378,7 +417,7 @@ class Buf2Panel(QWidget):
             self.mapping.setText(str(exc))
             return
         if task is None:
-            self.mapping.setText("连续三件需扫码或输入测试任务码")
+            self.mapping.setText("无任务码 · 自动识别中间底料 · 全流程按 1→1、2→2、3→3 试放")
             return
         targets = dict(zip(task["first_colors"], task["first_positions"]))
         bottom = "、".join(f"{number} 号{COLORS[color]}" for color, number in
@@ -389,8 +428,13 @@ class Buf2Panel(QWidget):
 
     def settings_changed(self):
         self.update_mapping()
-        self.clear_samples()
+        self.clear_parking()
         self.preview_requested.emit()
+
+    def clear_parking(self):
+        self.parking_completed = None
+        self.detected_bottom_colors = None
+        self.clear_samples()
 
     def clear_samples(self):
         self.measurement = None
@@ -399,13 +443,20 @@ class Buf2Panel(QWidget):
         self.after = monotonic()
 
     def apply_light(self):
-        if self.active:
-            self.light.apply(self.brightness.value())
+        percent = self.brightness.value()
+        if self.active and not (
+            self.light.applied_percent == percent
+            or (self.light.request is not None and self.light.percent == percent)
+        ):
+            self.light.apply(percent)
             self.clear_samples()
 
     def pose_changed(self):
         self.at_view = False
-        self.clear_samples()
+        self.clear_parking()
+        if self.target.checkedId() == 2:
+            for field, source in zip(self.point_fields[:2], self.view_fields[:2]):
+                field.setValue(source.value())
 
     def capture_center(self):
         if self.center is not None:
@@ -419,7 +470,8 @@ class Buf2Panel(QWidget):
         encoded = tuple(round(value * 100) for value in pose)
         request = self.session.setup_command(action, *encoded, slot=slot)
         self.motion = request, sent, action, label
-        self.at_view = False
+        if action != SETUP_CLAW_OPEN:
+            self.at_view = False
         self.clear_samples()
         self.message.setText(f"{label} · 等待 32")
         self.controls(None, None)
@@ -435,32 +487,33 @@ class Buf2Panel(QWidget):
         else:
             self.command(SETUP_PARK_VIEW, pose, "到 BUF2 观察位")
 
-    def start_tracking(self):
-        if self.target_color() is None:
-            self.message.setText("先设置 2 号位颜色或读取任务码")
-            return
-        now = monotonic()
-        if self.session is None or not self.session.supports_base_drive(now, combined=self.align_heading.isChecked()):
-            detail = ("两板未报告平移与转向联合控制，可关闭「同时对齐车身」单测平移"
-                      if self.align_heading.isChecked() else "两板未报告连续速度能力")
+    def start_tracking(self, phase):
+        align = phase == "heading"
+        if self.session is None or not self.session.supports_base_drive(monotonic(), combined=align):
+            detail = ("两板未报告平移与转向联合控制" if align else "两板未报告连续速度能力")
             self.cancel(detail, keep_view=True)
             return
-        if self.align_heading.isChecked():
-            try:
-                task = self.task()
-            except ValueError:
-                task = None
-            if task and self.target_color() != task["first_colors"][task["first_positions"].index(2)]:
-                self.cancel("锚定颜色与任务码的 2 号底料不同，请选自动或修正测试任务码", keep_view=True)
-                return
-        self.observing = True
-        self.preview_requested.emit()
-        self.tracking = True
+        try:
+            task = self.task()
+        except ValueError:
+            task = None
+        if task and self.target_color() != task["first_colors"][task["first_positions"].index(2)]:
+            self.cancel("锚定颜色与任务码的 2 号底料不同，请选自动或修正测试任务码", keep_view=True)
+            return
+        self.apply_light()
+        if not self.observing:
+            self.observing = True
+            self.preview_requested.emit()
+        self.tracking = phase
         self.parking.reset()
         self.arrival_frames = 0
         self.drive_acknowledged = False
-        self.clear_samples()
-        self.message.setText("追踪 2 号底料中心 · 等待画面")
+        if align:
+            self.parking_completed = None
+            self.clear_samples()
+        else:
+            self.clear_parking()
+        self.message.setText("对齐车身 · 等待 1～3 号底料" if align else "前往 2 号目标位置 · 等待画面")
         self.controls(None, None)
 
     def cancel(self, message, *, send_stop=False, keep_view=False):
@@ -473,10 +526,11 @@ class Buf2Panel(QWidget):
         self.drive_acknowledged = False
         self.motion = None
         self.steps.clear()
-        self.stack_after_tracking = self.tracking = False
+        self.stack_after_tracking = False
+        self.tracking = None
         if not keep_view:
             self.at_view = False
-        self.clear_samples()
+        self.clear_parking()
         self.message.setText(message)
         self.controls(None, None)
 
@@ -488,7 +542,7 @@ class Buf2Panel(QWidget):
         if self.motion or self.tracking or self.steps:
             self.stop_all()
         self.at_view = False
-        self.clear_samples()
+        self.clear_parking()
 
     def stack_step(self, number, pose):
         if pose[2] <= TABLE_ABOVE_Z_MM:
@@ -512,15 +566,15 @@ class Buf2Panel(QWidget):
             take,
             (SETUP_FIXED_STORE_PREVIEW, self.values(self.view_fields), None, "带料回 BUF2 观察位"),
         ))
-        self.apply_light()
         self.observing = True
         self.preview_requested.emit()
         self.advance()
 
     def try_depth(self):
-        pose = self.values(self.point_fields)
+        number = self.target.checkedId()
+        pose = self.point_pose(number, self.values(self.point_fields))
         self.command(SETUP_FIXED_STORE_PREVIEW, pose,
-                     f"到 {self.target.currentData()} 号堆叠高度 · Z {pose[2]:g} mm")
+                     f"到 {number} 号堆叠高度 · Z {pose[2]:g} mm")
 
     def place_piece(self):
         self.run_stack()
@@ -531,39 +585,43 @@ class Buf2Panel(QWidget):
     def batch_cycle(self):
         self.run_stack(take=True, batch=True)
 
-    def run_stack(self, *, take=False, batch=False, follow=False):
+    def run_stack(self, *, take=False, batch=False, follow=False, full_cycle=False):
         try:
-            if (batch or follow) and self.target_color() is None:
-                raise ValueError("先设置 2 号位颜色或读取任务码")
             if (batch or follow) and not self.session.supports_base_drive(
-                    monotonic(), combined=self.align_heading.isChecked()):
-                raise ValueError("两板未就绪，无法开始 BUF2 连续视觉对位")
+                    monotonic(), combined=True):
+                raise ValueError("两板未就绪，无法开始 BUF2 位置与车身对齐")
             if batch:
                 task = self.task()
-                if task is None:
+                if task is None and not full_cycle:
                     raise ValueError("先扫码或输入测试任务码")
-                targets = dict(zip(task["first_colors"], task["first_positions"]))
-                if self.target_color() != next(color for color, number in targets.items() if number == 2):
-                    raise ValueError("锚定颜色与任务码的 2 号底料不同，请选自动或修正测试任务码")
-                plan = [(slot, targets[color]) for slot, color in enumerate(task["second_colors"], 1)]
+                if task is None:
+                    plan = [(number, number) for number in (1, 2, 3)]
+                else:
+                    if not full_cycle and self.target_color() != task["first_colors"][task["first_positions"].index(2)]:
+                        raise ValueError("锚定颜色与任务码的 2 号底料不同，请选自动或修正测试任务码")
+                    targets = dict(zip(task["first_colors"], task["first_positions"]))
+                    plan = [(slot, targets[color]) for slot, color in enumerate(task["second_colors"], 1)]
                 if any(number not in self.points for _, number in plan):
                     raise ValueError("先示教并保存 1～3 号堆叠点")
             else:
-                plan = [(self.slot.currentData(), self.target.currentData())]
+                plan = [(self.slot.currentData(), self.target.checkedId())]
             steps = []
             for slot, number in plan:
                 if take:
                     steps.append(self.take_step(slot))
                 pose = self.points[number] if batch else self.values(self.point_fields)
-                steps.append(self.stack_step(number, pose))
+                steps.append(self.stack_step(number, self.point_pose(number, pose)))
         except ValueError as exc:
             self.message.setText(str(exc))
             return
+        if full_cycle:
+            self.color.setCurrentIndex(0)
+            self.clear_parking()
         self.steps.extend(steps)
         if batch or follow:
             self.stack_after_tracking = True
-            if self.at_view:
-                self.start_tracking()
+            if self.at_view and not full_cycle:
+                self.start_tracking("position")
             else:
                 self.go_view()
         else:
@@ -601,7 +659,7 @@ class Buf2Panel(QWidget):
                     self.at_view = True
                     self.clear_samples()
                     if self.stack_after_tracking:
-                        self.start_tracking()
+                        self.start_tracking("position")
                     else:
                         self.message.setText("观察位已到达")
                 elif self.steps:
@@ -626,25 +684,29 @@ class Buf2Panel(QWidget):
             return
         result = result or {}
         stamp = result.get("read_time_monotonic_s")
-        centers = self.bottom_centers(result) if (
+        targets = self.bottom_targets(result) if (
             result.get("valid") and result.get("coordinate_space") == "raw_image_px"
+            and result.get("recognition_roi") == self.observation_roi
             and stamp is not None and self.after < stamp <= now
             and now - stamp <= min(self.max_age, BASE_DRIVE_MAX_AGE_S)
         ) else {}
-        self.center = centers.get(2)
-        if self.center is None:
-            self.readout.setText("等待 2 号底料")
+        anchor = targets.get(2)
+        self.center = None if anchor is None else anchor["center"]
+        if anchor is None:
+            finding_middle = self.target_color() is None and self.detected_bottom_colors is None
+            self.readout.setText("等待三种底料确定 2 号位" if finding_middle else "等待 2 号底料")
             return
-        angle = self.bottom_angle(centers)
+        if self.tracking and self.detected_bottom_colors is None and self.target_color() is None and len(targets) == 3:
+            self.detected_bottom_colors = {number: item["competition_id"] for number, item in targets.items()}
+        angle = self.bottom_angle(targets)
         target_u, target_v = self.values(self.uv)
         du, dv = self.center[0] - target_u, self.center[1] - target_v
         self.measurement = stamp, (du, dv, angle)
-        angle_text = ""
-        if self.align_heading.isChecked():
-            angle_text = " · 等待 1、3 号底料" if angle is None else f" · 连线 {angle:+.2f}°"
-        self.readout.setText(f"{COLORS[self.target_color()]} · ΔU {du:+.1f}，ΔV {dv:+.1f} px{angle_text}")
+        angle_text = " · 等待 1、3 号底料" if angle is None else f" · 连线 {angle:+.2f}°"
+        self.readout.setText(f"2 号{COLORS[anchor['competition_id']]} · ΔU {du:+.1f}，ΔV {dv:+.1f} px{angle_text}")
 
     def update_drive(self, now, snapshot, setup, arm):
+        align = self.tracking == "heading"
         if setup is None:
             self.cancel("连续追踪已停止 · 等待两板状态", send_stop=snapshot is not None)
             return
@@ -657,7 +719,7 @@ class Buf2Panel(QWidget):
         if not arm.flags & BENCH_CLAW_OPEN:
             self.cancel("连续追踪已停止 · 夹爪已合", send_stop=True)
             return
-        if not self.session.supports_base_drive(now, combined=self.align_heading.isChecked()):
+        if not self.session.supports_base_drive(now, combined=align):
             self.cancel("连续追踪已停止 · 两板连续速度状态丢失", send_stop=True)
             return
         if self.drive_request is not None and snapshot[0] >= self.drive_started_at and setup[0] == self.drive_request:
@@ -696,7 +758,6 @@ class Buf2Panel(QWidget):
         if (directions[0] <= 2) == (directions[1] <= 2):
             self.cancel("检查 BUF1 的 X/Y 方向设置", send_stop=True, keep_view=True)
             return
-        align = self.align_heading.isChecked()
         position_tolerance, yaw_tolerance = self.tolerance.value(), self.yaw_tolerance.value()
         velocity = self.parking.velocity(
             error, stamp, (gains[:3], gains[3:6], gains[6:]), directions, align_heading=align,
@@ -704,6 +765,7 @@ class Buf2Panel(QWidget):
         )
         if velocity is None:
             self.arrival_frames = 0
+            self.parking.discard_measurement()
             if self.drive_request is not None:
                 self.session.drive_base(self.drive_request, stamp, (0, 0, 0))
             self.message.setText("等待 1、3 号底料 · 底盘零速")
@@ -727,33 +789,45 @@ class Buf2Panel(QWidget):
             self.drive_started_at = now
         if self.drive_request is not None:
             self.session.drive_base(self.drive_request, stamp, velocity)
-        self.message.setText(f"连续 PID · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
+        label = "连续对齐车身" if align else "前往 2 号目标位置"
+        self.message.setText(f"{label} · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
 
     def finish_tracking(self):
         self.session.clear_base_drive()
         self.drive_request = self.drive_started_at = self.drive_finished_at = None
-        self.tracking = False
-        self.message.setText("2 号底料和车身已对准" if self.align_heading.isChecked() else "2 号底料已对准")
+        self.parking_completed, self.tracking = self.tracking, None
+        if self.parking_completed == "position":
+            if self.stack_after_tracking:
+                self.start_tracking("heading")
+            else:
+                self.message.setText("已到 2 号目标位置 · 请点「对齐车身」")
+            return
+        self.light.apply(0)
         if self.stack_after_tracking:
             self.stack_after_tracking = False
             self.advance()
+        else:
+            self.message.setText("2 号位置和车身角度已对齐")
 
     def controls(self, setup, arm):
         idle = not (self.motion or self.tracking or self.steps)
         ready = bool(self.active and idle and arm and setup and setup[2] & SETUP_ARM_READY)
         claw_open = bool(arm and arm.flags & BENCH_CLAW_OPEN)
         for widget in (self.observation_panel, self.tracking_panel, self.point_panel, self.tray_panel,
-                       self.target, self.slot, self.task_input):
+                       self.slot, self.task_input):
             widget.setEnabled(idle)
         self.view.setEnabled(ready)
-        self.track.setEnabled(ready and claw_open and self.at_view and self.target_color() is not None)
+        self.track.setEnabled(ready and claw_open and self.at_view)
+        self.align.setEnabled(self.track.isEnabled() and self.parking_completed is not None)
         self.stop.setEnabled(bool(self.session and (not idle or (setup and setup[1] == SETUP_BUSY))))
         self.capture_uv.setEnabled(idle and self.at_view and self.center is not None)
         self.take.setEnabled(ready and claw_open)
         self.place.setEnabled(ready and not claw_open)
+        self.open_claw.setEnabled(ready and not claw_open)
         self.preview_depth.setEnabled(ready)
         self.single.setEnabled(ready and claw_open)
         self.batch.setEnabled(ready and claw_open)
+        self.full_cycle.setEnabled(ready and claw_open)
         if self.session is None:
             text = "机械臂串口未启用"
         elif not idle:
