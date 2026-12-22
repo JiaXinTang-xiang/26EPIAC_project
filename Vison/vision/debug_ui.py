@@ -180,6 +180,7 @@ class VisionWorker(QThread):
                             result["recognition_roi"] = roi
                         if mode == "ring" and not raw:
                             result["ring_centers"] = ring_confirmation.update(packet, result["detections"])
+                            result["ring_fitted_centers"] = ring_confirmation.fitted_centers
                         now = monotonic()
                         result["processing_ms"] = round((now - began) * 1000, 1)
                         _, current_error = camera.snapshot()

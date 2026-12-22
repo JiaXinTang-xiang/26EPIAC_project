@@ -55,6 +55,7 @@ class RingConfirmation:
         self.samples = {number: deque(maxlen=3) for number in (1, 2, 3)}
         self.timestamp = None
         self.centers = {}
+        self.fitted_centers = {}
 
     def update(self, packet, detections):
         if packet.timestamp == self.timestamp:
@@ -65,6 +66,7 @@ class RingConfirmation:
         edges = None
         height, width = packet.image.shape[:2]
         centers = {}
+        fitted = {}
         for number, history in self.samples.items():
             boxes = [item["bbox"] for item in detections if item["competition_id"] == number]
             center = None
@@ -81,10 +83,12 @@ class RingConfirmation:
             if center is None or any(math.dist(center, old) > 3.0 for old in history):
                 history.clear()
             if center is not None:
+                fitted[number] = center
                 history.append(center)
             if len(history) == 3:
                 centers[number] = tuple(float(value) for value in np.median(history, axis=0))
         self.centers = centers
+        self.fitted_centers = fitted
         return centers
 
 

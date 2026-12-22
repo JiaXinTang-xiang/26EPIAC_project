@@ -125,7 +125,7 @@ class ParkingPID:
 
     def velocity(self, error, stamp, gains, directions, *, align_heading,
                  position_tolerance, yaw_tolerance, translation_axis=None):
-        """已验证方向后，每张新画面更新一次速度，输出百分比。"""
+        """每张新画面更新一次速度，输出百分比。"""
         u, v, angle = error
         distance = math.hypot(u, v)
         if translation_axis is not None:

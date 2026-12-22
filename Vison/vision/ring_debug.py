@@ -439,13 +439,6 @@ class RingDebugPanel(QWidget):
         self.positioned = False
         self.changed.emit()
 
-    def parking_velocity_ready(self):
-        axis = {"x": 0, "y": 1}.get(self.parking_phase)
-        if axis is not None:
-            return bool(self.parking.polarity[axis])
-        required = (0, 1, 2) if self.parking_phase == "heading" else (0, 1)
-        return all(self.parking.polarity[index] for index in required)
-
     def parking_direction_edited(self, *_):
         self.parking = ParkingPID()
 
@@ -672,7 +665,15 @@ class RingDebugPanel(QWidget):
                 or not 0 <= now - stamp <= self.max_age):
             return {}, None, None
         centers = result.get("ring_centers", {})
+        if self.parking_supported or self.drive_request is not None:
+            centers = result.get("ring_fitted_centers", centers)
         angle = station_angle(centers)
+        if (self.parking_supported or self.drive_request is not None) and 2 not in centers:
+            # 圆边短暂模糊时，当前帧唯一的 2 号框仍可用于平移。
+            candidates = [item["center"] for item in result.get("detections", ())
+                          if item.get("competition_id") == 2]
+            if len(candidates) == 1:
+                centers = {**centers, 2: tuple(candidates[0])}
         point = centers.get(2)
         if point is None:
             return centers, angle, None
@@ -683,6 +684,7 @@ class RingDebugPanel(QWidget):
 
     def refresh(self, result):
         self.result = result
+        self.parking_supported = bool(self.session and self.session.supports_base_drive(monotonic()))
         centers, angle, error = self.sample()
         lines = ["  ·  ".join(
             f"{target} 号 ({centers[target][0]:.1f}, {centers[target][1]:.1f})" if target in centers
@@ -695,7 +697,7 @@ class RingDebugPanel(QWidget):
         if angle is not None:
             lines.append(f"三靶拟合角 {(angle + 90) % 180 - 90:+.2f}°")
         else:
-            lines.append("等待三个稳定靶心拟合直线")
+            lines.append("等待三个靶心拟合直线")
         if result and result.get("coordinate_space") == "raw_image_px" and result.get("frame_id") is not None:
             lines = ["切回畸变矫正画面后开始测量"]
         self.readout.setText("\n".join(lines))
@@ -709,7 +711,6 @@ class RingDebugPanel(QWidget):
         snapshot = self.session.setup_snapshot() if self.session else None
         setup = snapshot[1] if snapshot is not None and now - snapshot[0] < 0.8 else None
         flags = setup[2] if setup else 0
-        self.parking_supported = bool(self.session and self.session.supports_base_drive(now))
         if setup is None:
             self.at_parking_view = self.positioned = False
         if self.motion:
@@ -772,7 +773,7 @@ class RingDebugPanel(QWidget):
         if self.parking_phase == "keyboard":
             self.continue_drive(now, snapshot, setup, flags, error)
         elif self.parking_phase in ("position", "heading", "x", "y") and self.motion is None:
-            if self.drive_request is not None or (self.parking_supported and self.parking_velocity_ready()):
+            if self.drive_request is not None or self.parking_supported:
                 self.continue_drive(now, snapshot, setup, flags, error)
             else:
                 self.continue_parking(now, setup, flags, error)
@@ -822,7 +823,7 @@ class RingDebugPanel(QWidget):
         elif direction == "angle":
             self.message.setText("等待三个稳定靶心，确认车身角度")
         else:
-            label = "视觉 PID · 已修正方向" if self.parking.direction_corrected else "视觉 PID"
+            label = "短步 PID · 已修正方向" if self.parking.direction_corrected else "短步 PID"
             self.command(SETUP_NUDGE, direction, ticks,
                          label=f"{label} · {BASE_DIRECTIONS[direction - 1]} {ticks * 40} ms")
 
@@ -868,15 +869,12 @@ class RingDebugPanel(QWidget):
 
     def update_drive_velocity(self, now, flags, error):
         stamp = (self.result or {}).get("read_time_monotonic_s")
-        if error is None or stamp is None or now - stamp > BASE_DRIVE_MAX_AGE_S or (
-            self.light is not None and self.light.request is not None
-        ):
+        if error is None or stamp is None or now - stamp > BASE_DRIVE_MAX_AGE_S:
+            self.parking_samples = 0
+            self.parking.discard_measurement()
             if self.drive_request is not None:
-                self.stop_motion()
-                self.message.setText("视觉 PID 已停止 · 2 号靶画面丢失")
-            elif now - self.after > 3:
-                self.stop_motion()
-                self.message.setText("视觉 PID 已停止 · 等不到新画面")
+                self.session.drive_base(self.drive_request, now, (0, 0, 0))
+            self.message.setText("等待 2 号靶 · 底盘零速")
             return
         if self.drive_request is None and not flags & SETUP_BASE_READY:
             if now - self.after > 3:
@@ -931,7 +929,7 @@ class RingDebugPanel(QWidget):
                 self.drive_started = False
         if self.drive_request is not None:
             self.session.drive_base(self.drive_request, stamp, velocity)
-            self.message.setText(f"视觉 PID · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
+            self.message.setText(f"连续 PID · 前后 {velocity[0]:+d}% · 横移 {velocity[1]:+d}% · 转向 {velocity[2]:+d}%")
 
     def complete_parking(self):
         phase, self.parking_phase = self.parking_phase, None
@@ -971,7 +969,7 @@ class RingDebugPanel(QWidget):
         self.test_x.setEnabled(self.position.isEnabled())
         self.test_y.setEnabled(self.position.isEnabled())
         self.align.setEnabled(self.base_ready and self.positioned and fresh_sample)
-        self.position.setToolTip("按 2 号靶心的像素偏差平移底盘" if self.base_ready else
+        self.position.setToolTip(("连续速度跟随" if self.parking_supported else "底盘回报短步模式") if self.base_ready else
                                  "需两块 32 就绪，机械臂空爪到对车观察位")
         self.stop.setEnabled(self.session is not None and (not idle or bool(setup and setup[1] == SETUP_BUSY)))
         self.to_place_depth.setEnabled(ready)
