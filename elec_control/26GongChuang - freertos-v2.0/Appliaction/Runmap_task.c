@@ -304,7 +304,7 @@ static void Runmap_PollNudge(uint32_t now, uint8_t stop)
     }
     if (!cancel && now - nudge.started_ms < nudge.duration_ms)
     {
-        const float rpm = RUNMAP_APPROACH_RPM;
+        const float rpm = RUNMAP_NUDGE_TRANSLATION_RPM;
         HAL_StatusTypeDef sent;
         switch (nudge.direction)
         {
@@ -312,7 +312,10 @@ static void Runmap_PollNudge(uint32_t now, uint8_t stop)
         case 2U: sent = Motor_MovePlanar(-rpm, 0); break;
         case 3U: sent = Motor_MovePlanar(0, rpm); break;
         case 4U: sent = Motor_MovePlanar(0, -rpm); break;
-        default: sent = Motor_TrimHeading(nudge.direction == 5U); break;
+        default:
+            sent = Motor_RotateAtRpm(nudge.direction == 5U ? -RUNMAP_NUDGE_ROTATION_RPM
+                                                           : RUNMAP_NUDGE_ROTATION_RPM);
+            break;
         }
         if (sent == HAL_OK) return;
         nudge.result = 3U;

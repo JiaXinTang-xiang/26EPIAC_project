@@ -513,6 +513,22 @@ static void nudge_tests(void)
     tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
     check(stopped() && Runmap_NudgeStatus(&result) == 23 && result == 1,
           "bench nudge stops and acknowledges without angle feedback");
+    check(RUNMAP_NUDGE_TRANSLATION_RPM > RUNMAP_APPROACH_RPM &&
+          RUNMAP_NUDGE_ROTATION_RPM > RUNMAP_TURN_TRIM_RPM,
+          "bench speeds are independent from route finishing speeds");
+    Runmap_RequestNudge(24, 1, 4);
+    Runmap_Update();
+    check(near(motor_rpm[0], RUNMAP_NUDGE_TRANSLATION_RPM), "bench forward uses configured wheel speed");
+    tick += 160; Runmap_Update();
+    tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
+    Runmap_RequestNudge(25, 5, 4);
+    Runmap_Update();
+    check(near(motor_rpm[0], RUNMAP_NUDGE_ROTATION_RPM), "bench rotation uses configured wheel speed");
+    Runmap_StopNudge(25);
+    Runmap_Update();
+    tick += RUNMAP_POST_TURN_PAUSE_MS; Runmap_Update();
+    check(stopped() && Runmap_NudgeStatus(&result) == 25 && result == 4,
+          "bench rotation can still be stopped at the increased wheel speed");
     host_boot_cal_state = IMU_BOOT_READY;
     fresh();
 }

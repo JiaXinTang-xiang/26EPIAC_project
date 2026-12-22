@@ -6,7 +6,6 @@
 #include "PID_control.h"
 #include "imu_feedback.h"
 #include <float.h>
-static HAL_StatusTypeDef Motor_Turn_Drive(fp32 out); // 保留轮速分配，增加发送结果返回
 static uint8_t HeadingHold_ImuFresh(void); // 转弯与平移共用同一个角度数据有效性判断
 
 pid_type_def imu_pid;                      	 // 角度环 PID 结构体
@@ -98,7 +97,7 @@ int Motor_TurnTo(float target_yaw_deg)
          * TURN_MIN_RPM须在0~TURN_MAX_RPM内；0表示停用此补偿，不新增时间/次数参数。 */
         imu_pid.out=error>0.0f ? -TURN_MIN_RPM : TURN_MIN_RPM;
     }
-    if ((finish ? Motor_Stop() : Motor_Turn_Drive(imu_pid.out)) != HAL_OK)
+    if ((finish ? Motor_Stop() : Motor_RotateAtRpm(imu_pid.out)) != HAL_OK)
     {
         Run=0;
         PID_clear(&imu_pid);
@@ -116,7 +115,7 @@ int Motor_TurnTo(float target_yaw_deg)
  * 原地旋转的轮子分配：右侧(01/02) 与 左侧(03/04) 对转。
  * 使用已验证的X型轮组分配，不改对角配对；本次不处理旋转中心平移。
  */
-static HAL_StatusTypeDef Motor_Turn_Drive(fp32 out)
+HAL_StatusTypeDef Motor_RotateAtRpm(float out)
 {
     fp32 speed = fabsf(out);
     HAL_StatusTypeDef status;
@@ -137,7 +136,7 @@ static HAL_StatusTypeDef Motor_Turn_Drive(fp32 out)
 /* 使用与主转弯相同的轮组映射，补角轮速独立于角度PID。 */
 HAL_StatusTypeDef Motor_TrimHeading(uint8_t ccw)
 {
-    return Motor_Turn_Drive(ccw ? -RUNMAP_TURN_TRIM_RPM : RUNMAP_TURN_TRIM_RPM);
+    return Motor_RotateAtRpm(ccw ? -RUNMAP_TURN_TRIM_RPM : RUNMAP_TURN_TRIM_RPM);
 }
 
 /* 四轮零速都尝试发送，任一轮失败就返回失败；不要因前一轮失败漏发其余轮。 */

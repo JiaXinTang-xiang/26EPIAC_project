@@ -153,7 +153,7 @@ class RingDebugPanel(QWidget):
 
         self.parking_panel = QGroupBox("2 号靶定位与车身对齐")
         settings = QFormLayout(self.parking_panel)
-        settings.addRow(QLabel("W/S 前后 · A/D 横移 · Q/E 转向 · Esc 停止"))
+        settings.addRow(QLabel("W/S/A/D 或方向键平移 · Q/E 转向 · Esc 停止"))
         self.parking_uv = []
         for label, limit in (("2 号目标 U", self.width), ("2 号目标 V", self.height)):
             field = QDoubleSpinBox()
@@ -191,9 +191,9 @@ class RingDebugPanel(QWidget):
             settings.addRow(label, row)
         self.parking_directions = []
         for label, choices, initial in (
-            ("ΔU 为正", (3, 4, 1, 2), 3),
-            ("ΔV 为正", (1, 2, 3, 4), 2),
-            ("拟合角为正", (5, 6), 6),
+            ("ΔU 为正", (3, 4, 1, 2), 4),
+            ("ΔV 为正", (1, 2, 3, 4), 1),
+            ("拟合角为正", (5, 6), 5),
         ):
             field = QComboBox()
             for direction in choices:
@@ -452,13 +452,26 @@ class RingDebugPanel(QWidget):
     def move_base_by_key(self, direction):
         if not self.active:
             return
-        if self.motion is not None or self.parking_phase is not None:
+        label = BASE_DIRECTIONS[direction - 1]
+        if self.parking_phase is not None or self.batch_name is not None:
+            self.message.setText(f"{label} · 正在自动执行，按 Esc 停止后可手动")
             return
-        if not self.base_ready or not self.at_parking_view:
-            self.message.setText("底盘未就绪 · 请到对车观察位并检查两板状态")
+        if self.motion is not None:
+            return
+        snapshot = self.session.setup_snapshot() if self.session is not None else None
+        if snapshot is None or monotonic() - snapshot[0] >= 0.8:
+            self.message.setText(f"{label} · 未收到机械臂串口状态")
+            return
+        _, status, flags = snapshot[1]
+        if status == SETUP_BUSY or not flags & SETUP_ARM_READY:
+            self.message.setText(f"{label} · 机械臂尚未就绪")
+            return
+        if not flags & SETUP_BASE_READY:
+            detail = "请空爪到对车观察位" if not self.at_parking_view else "底盘未就绪 · 检查两板串口和底盘固件"
+            self.message.setText(f"{label} · {detail}")
             return
         self.positioned = False
-        self.command(SETUP_NUDGE, direction, 4, label=BASE_DIRECTIONS[direction - 1])
+        self.command(SETUP_NUDGE, direction, 4, label=label)
 
     def command(self, action, yaw=0, out=0, down=0, *, slot=None, label=None):
         if self.session is None or self.motion is not None:
