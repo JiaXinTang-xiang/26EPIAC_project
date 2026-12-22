@@ -643,7 +643,7 @@ class DebugWindow(QMainWindow):
         self.ring_panel.changed.connect(self.redraw_ring)
         self.ring_panel.preview_required.connect(self.enable_ring_alignment_preview)
         self.buf2_panel = Buf2Panel(
-            self.config, self.serial_session, self.light, self.fixed_panel, self.ring_panel,
+            self.config, self.serial_session, self.light, self.ring_panel,
         )
         self.buf2_scroll = QScrollArea()
         self.buf2_scroll.setWidgetResizable(True)
@@ -695,17 +695,16 @@ class DebugWindow(QMainWindow):
         if not panel.active:
             return
         panel.clear_samples()
-        color = panel.target_color()
         self.generation = self.worker.select(
             "material" if panel.observing else None, True,
-            target_color=color, fixed_hsv=self.pick_profiles["buf2"][1],
-            selected_colors=frozenset() if color is None else None,
+            fixed_hsv=self.pick_profiles["buf2"][1],
+            selected_colors=panel.observation_colors(),
         )
         self.preview.default_reference = panel.values(panel.uv)
         self.preview.update()
         self.toggle.setText("关闭底料识别" if panel.observing else "开启底料识别")
         self.last_render = None
-        detail = "先手选锚定颜色或读取任务码" if color is None and panel.observing else ""
+        detail = "先手选锚定颜色或读取任务码" if panel.target_color() is None and panel.observing else ""
         self.render_result(None, empty_result("material", "waiting" if panel.observing else "paused", detail), 0)
 
     def show_buf2_editor(self, visible):
@@ -1232,6 +1231,8 @@ class DebugWindow(QMainWindow):
                 dict(item, center=centers.get(item["competition_id"], item["center"]))
                 for item in result["detections"]
             ])
+        elif image is not None and self.mode == "stack":
+            image = self.buf2_panel.draw(image, result)
         self.preview.set_frame(image, result, status)
         if image is None:
             self.frame_stats.setText("—")
