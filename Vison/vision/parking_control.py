@@ -8,16 +8,62 @@ class ParkingPID:
     """用停轮后的像素误差和拟合角计算下一次短步。输出单位为 40 ms 的 tick。"""
 
     def __init__(self):
+        self.polarity = [0, 0, 0]
+        self.swap_translation_axes = False
+        self.reset()
+
+    def reset(self):
         self.previous = None
+        self.last_move = None
         self.integral = [0.0, 0.0, 0.0]
         self.attempts = 0
+        self.probed_axes = set()
+        self.direction_corrected = False
+
+    def effective_directions(self, directions):
+        if self.swap_translation_axes:
+            directions = (directions[1], directions[0], directions[2])
+        return tuple(((direction - 1) ^ 1) + 1 if polarity < 0 else direction
+                     for direction, polarity in zip(directions, self.polarity))
 
     def next_move(self, error, stamp, gains, directions, *, align_heading,
-                  position_tolerance, yaw_tolerance):
+                  position_tolerance, yaw_tolerance, translation_axis=None):
+        self.direction_corrected = False
+        corrected_axis = None
+        if self.last_move is not None:
+            moved_axis, signed_ticks, before = self.last_move
+            self.last_move = None
+            after = error[moved_axis]
+            if after is not None:
+                change = after - before[moved_axis]
+                if moved_axis < 2 and not any(self.polarity[:2]):
+                    other_axis = 1 - moved_axis
+                    other_change = error[other_axis] - before[other_axis]
+                    if abs(other_change) >= max(1.5, 2 * abs(change)):
+                        # 相机转过约 90° 时，信号可能主要出现在另一条图像轴。
+                        self.swap_translation_axes = not self.swap_translation_axes
+                        self.probed_axes.difference_update((0, 1))
+                        self.integral[:2] = (0.0, 0.0)
+                        self.previous = None
+                        self.direction_corrected = True
+                        moved_axis, change = other_axis, other_change
+                if moved_axis == 2:
+                    change = (change + 90) % 180 - 90
+                # 正向修正应让该轴的带符号误差减小。跨过目标也用带符号变化判方向。
+                threshold = 0.2 if moved_axis == 2 else 1.0
+                if abs(change) >= threshold and not self.polarity[moved_axis]:
+                    polarity = -1 if change * signed_ticks > 0 else 1
+                    if polarity != (self.polarity[moved_axis] or 1):
+                        corrected_axis = moved_axis
+                        self.integral[moved_axis] = 0.0
+                        self.direction_corrected = True
+                    self.polarity[moved_axis] = polarity
+
         u, v, angle = error
-        position_aligned = math.hypot(u, v) <= position_tolerance
+        distance = math.hypot(u, v) if translation_axis is None else abs(error[translation_axis])
+        position_aligned = distance <= position_tolerance
         if not position_aligned:
-            axis = 0 if abs(u) >= abs(v) else 1
+            axis = translation_axis if translation_axis is not None else int(abs(v) > abs(u))
         elif align_heading and angle is None:
             return "angle", 0
         elif align_heading and abs(angle) > yaw_tolerance:
@@ -28,11 +74,11 @@ class ParkingPID:
         if self.attempts >= 28:
             raise ValueError("多次点动后仍未对齐，请检查方向和 PID")
         value = error[axis]
-        kp, ki, kd = gains[1 if axis == 2 else 0]
+        kp, ki, kd = gains[axis]
         limit = 8  # 两板现有短步协议的最大 tick
         integral = self.integral[axis]
         derivative = 0.0
-        if self.previous is not None:
+        if self.previous is not None and axis != corrected_axis:
             old_error, old_stamp = self.previous
             dt = stamp - old_stamp
             if dt > 0 and old_error[axis] is not None:
@@ -56,12 +102,23 @@ class ParkingPID:
         output = kp * value + ki * integral + kd * derivative
         if output == 0:
             raise ValueError("当前方向 PID 输出为 0，请检查参数")
+        if not self.polarity[axis] and axis not in self.probed_axes:
+            limit = 2  # 每轴首次用小短步确认实际画面方向。
+            self.probed_axes.add(axis)
         ticks = max(1, min(limit, round(abs(output))))
-        direction = directions[axis]
+        direction = self.effective_directions(directions)[axis]
+        signed_ticks = ticks if output * (self.polarity[axis] or 1) > 0 else -ticks
         if output < 0:
             direction = ((direction - 1) ^ 1) + 1
+        self.last_move = axis, signed_ticks, error
         self.attempts += 1
         return direction, ticks
+
+    def discard_measurement(self):
+        if self.last_move is not None:
+            self.probed_axes.discard(self.last_move[0])
+        self.last_move = self.previous = None
+        self.integral[:] = (0.0, 0.0, 0.0)
 
 
 class ParkingControl:

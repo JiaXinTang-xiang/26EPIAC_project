@@ -79,6 +79,8 @@ class RingDebugPanel(QWidget):
         self.full_cycle = QPushButton("整车全流程")
         self.full_cycle.setToolTip("到观察位 → 到 2 号靶 → 对齐车身 → 放完 3 件 → 抓回 3 件并入仓")
         self.position = QPushButton("到 2 号目标位置")
+        self.test_x = QPushButton("只测 X")
+        self.test_y = QPushButton("只测 Y")
         self.align = QPushButton("对齐车身")
         self.align.setToolTip("按三靶拟合线修航向，并继续修正 2 号靶心位置")
         self.stop = QPushButton("停止")
@@ -105,6 +107,7 @@ class RingDebugPanel(QWidget):
         actions_box = QGroupBox("流程测试")
         actions = QFormLayout(actions_box)
         for buttons in ((self.full_cycle, self.stop), (self.view, self.position, self.align),
+                        (self.test_x, self.test_y),
                         (self.tray_pick, self.place, self.batch_place),
                         (self.single_pick, self.batch_pick)):
             row = QHBoxLayout()
@@ -176,7 +179,7 @@ class RingDebugPanel(QWidget):
             settings.addRow(label, field)
             self.parking_tolerance.append(field)
         self.parking_gains = []
-        for label, kp in (("平移 PID", 0.12), ("转角 PID", 1.0)):
+        for label, kp in (("X（ΔU）PID", 0.12), ("Y（ΔV）PID", 0.12), ("转角 PID", 1.0)):
             row = QHBoxLayout()
             for name, default in zip(("P", "I", "D"), (kp, 0.0, 0.0)):
                 field = QDoubleSpinBox()
@@ -191,8 +194,8 @@ class RingDebugPanel(QWidget):
             settings.addRow(label, row)
         self.parking_directions = []
         for label, choices, initial in (
-            ("ΔU 为正", (3, 4, 1, 2), 4),
-            ("ΔV 为正", (1, 2, 3, 4), 1),
+            ("X（ΔU）为正", (3, 4, 1, 2), 4),
+            ("Y（ΔV）为正", (1, 2, 3, 4), 1),
             ("拟合角为正", (5, 6), 5),
         ):
             field = QComboBox()
@@ -203,9 +206,12 @@ class RingDebugPanel(QWidget):
             self.parking_directions.append(field)
         self.capture_uv = QPushButton("读取 2 号靶心")
         self.store_parking = QPushButton("保存对车参数")
+        self.store_directions = QPushButton("保存 PID 方向")
+        self.store_directions.setToolTip("保存当前手选方向或试走修正后的方向，并保留 PID 参数")
         row = QHBoxLayout()
         row.addWidget(self.capture_uv)
         row.addWidget(self.store_parking)
+        row.addWidget(self.store_directions)
         settings.addRow(row)
         settings.addRow(self.readout)
         layout.addWidget(self.parking_panel)
@@ -280,6 +286,8 @@ class RingDebugPanel(QWidget):
                     if key == "parking_uv" and not same_camera:
                         continue
                     values = saved.get(key, ())
+                    if key == "parking_gains" and len(values) == 6:
+                        values = values[:3] + values  # 原共用平移参数沿用到 X 和 Y。
                     if len(values) == len(fields) and all(
                         field.minimum() <= value <= field.maximum() for field, value in zip(fields, values)
                     ):
@@ -309,8 +317,10 @@ class RingDebugPanel(QWidget):
 
         self.target.currentIndexChanged.connect(self.select)
         self.full_cycle.clicked.connect(lambda: self.start_batch(retrieve=False, align_first=True))
-        self.position.clicked.connect(lambda: self.start_parking(align_heading=False))
-        self.align.clicked.connect(lambda: self.start_parking(align_heading=True))
+        self.position.clicked.connect(lambda: self.start_parking("position"))
+        self.test_x.clicked.connect(lambda: self.start_parking("x"))
+        self.test_y.clicked.connect(lambda: self.start_parking("y"))
+        self.align.clicked.connect(lambda: self.start_parking("heading"))
         self.stop.clicked.connect(self.stop_motion)
         self.view.clicked.connect(self.go_to_view)
         self.claw.clicked.connect(lambda: self.command(SETUP_CLAW))
@@ -331,10 +341,13 @@ class RingDebugPanel(QWidget):
         self.view_light.valueChanged.connect(self.apply_view_light)
         self.capture_uv.clicked.connect(self.capture_target_pixel)
         self.store_parking.clicked.connect(self.save_parking)
+        self.store_directions.clicked.connect(self.save_pid_directions)
         for field in self.view_fields:
             field.valueChanged.connect(self.view_edited)
         for field in (*self.parking_uv, *self.parking_tolerance):
             field.valueChanged.connect(self.target_edited)
+        for field in self.parking_directions:
+            field.currentIndexChanged.connect(self.parking_direction_edited)
         self.select()
 
     def sync_tray_pose(self):
@@ -379,21 +392,23 @@ class RingDebugPanel(QWidget):
         self.show_points()
         self.refresh(self.result)
 
-    def start_parking(self, *, align_heading):
-        button = self.align if align_heading else self.position
+    def start_parking(self, phase):
+        button = {"heading": self.align, "position": self.position, "x": self.test_x, "y": self.test_y}[phase]
         if not button.isEnabled():
             return
-        self.begin_parking("heading" if align_heading else "position")
+        self.begin_parking(phase)
         self.refresh(self.result)
 
     def begin_parking(self, phase):
         self.positioned = False
         self.parking_phase = phase
-        self.parking = ParkingPID()
+        self.parking.reset()
         self.after = monotonic()
         self.parking_frame = None
         self.parking_samples = 0
-        self.message.setText("对齐车身 · 等待新帧" if phase == "heading" else "前往 2 号目标位置 · 等待新帧")
+        label = {"heading": "对齐车身", "position": "前往 2 号目标位置",
+                 "x": "只测 X（ΔU）", "y": "只测 Y（ΔV）"}[phase]
+        self.message.setText(f"{label} · 等待新帧")
 
     def apply_view_light(self, *_):
         if self.light is not None:
@@ -413,6 +428,9 @@ class RingDebugPanel(QWidget):
         self.positioned = False
         self.changed.emit()
 
+    def parking_direction_edited(self, *_):
+        self.parking = ParkingPID()
+
     def capture_target_pixel(self):
         centers, _, _ = self.sample()
         if self.capture_uv.isEnabled() and 2 in centers:
@@ -424,9 +442,23 @@ class RingDebugPanel(QWidget):
         if self.save_config(self.points):
             self.message.setText("已保存观察位、亮度和对车参数")
 
+    def save_pid_directions(self):
+        directions = self.parking.effective_directions(tuple(field.currentData() for field in self.parking_directions))
+        if (directions[0] <= 2) == (directions[1] <= 2):
+            self.message.setText("X 和 Y 请分别选前后方向和横移方向")
+            return
+        if self.save_config(self.points, directions=directions):
+            learned = self.parking.polarity.copy()
+            for field, direction in zip(self.parking_directions, directions):
+                field.setCurrentIndex(field.findData(direction))
+            self.parking = ParkingPID()
+            self.parking.polarity = [int(bool(polarity)) for polarity in learned]
+            names = " / ".join(BASE_DIRECTIONS[direction - 1] for direction in directions)
+            self.message.setText(f"已保存 X / Y / 转角方向 · {names}")
+
     def go_to_view(self):
         self.at_parking_view = self.positioned = False
-        self.parking = ParkingPID()
+        self.parking.reset()
         self.apply_view_light()
         pose = tuple(round(field.value() * 100) for field in self.view_fields)
         snapshot, _ = self.session.status_snapshot()
@@ -689,7 +721,7 @@ class RingDebugPanel(QWidget):
                 label = self.motion_label or "当前动作"
                 detail = "等待串口状态更新" if setup is None else "等待 32 完成"
                 self.message.setText(f"{label} · {detail}")
-        if self.parking_phase in ("position", "heading") and self.motion is None:
+        if self.parking_phase in ("position", "heading", "x", "y") and self.motion is None:
             self.continue_parking(now, setup, flags, error)
         self.update_controls(error, flags, setup, arm)
 
@@ -705,7 +737,8 @@ class RingDebugPanel(QWidget):
         stamp = (self.result or {}).get("read_time_monotonic_s")
         if stamp is None or error is None:
             self.parking_samples = 0
-            self.parking = ParkingPID()
+            if stamp is not None and stamp > self.after:
+                self.parking.discard_measurement()
             return
         if (not flags & SETUP_BASE_READY or stamp <= self.after
                 or (self.parking_frame is not None and stamp <= self.parking_frame)):
@@ -715,6 +748,7 @@ class RingDebugPanel(QWidget):
         if self.parking_samples < 3:
             return
         align_heading = self.parking_phase == "heading"
+        translate_axis = {"x": 0, "y": 1}.get(self.parking_phase)
         try:
             position_tolerance, yaw_tolerance = (field.value() for field in self.parking_tolerance)
             gains = tuple(field.value() for field in self.parking_gains)
@@ -722,8 +756,9 @@ class RingDebugPanel(QWidget):
             if (directions[0] <= 2) == (directions[1] <= 2):
                 raise ValueError("ΔU 和 ΔV 请分别选前后方向和横移方向")
             direction, ticks = self.parking.next_move(
-                error, stamp, (gains[:3], gains[3:]), directions, align_heading=align_heading,
+                error, stamp, (gains[:3], gains[3:6], gains[6:]), directions, align_heading=align_heading,
                 position_tolerance=position_tolerance, yaw_tolerance=yaw_tolerance,
+                translation_axis=translate_axis,
             )
         except ValueError as exc:
             self.stop_motion()
@@ -731,6 +766,10 @@ class RingDebugPanel(QWidget):
             return
         if direction is None:
             self.parking_phase = None
+            if translate_axis is not None:
+                axis = "X（ΔU）" if translate_axis == 0 else "Y（ΔV）"
+                self.message.setText(f"{axis}已到位 · 可保存方向或继续测试")
+                return
             self.positioned = True
             if self.batch_name:
                 if align_heading:
@@ -743,8 +782,9 @@ class RingDebugPanel(QWidget):
         elif direction == "angle":
             self.message.setText("等待三个稳定靶心，确认车身角度")
         else:
+            label = "视觉 PID · 已修正方向" if self.parking.direction_corrected else "视觉 PID"
             self.command(SETUP_NUDGE, direction, ticks,
-                         label=f"视觉 PID · {BASE_DIRECTIONS[direction - 1]} {ticks * 40} ms")
+                         label=f"{label} · {BASE_DIRECTIONS[direction - 1]} {ticks * 40} ms")
 
     def update_controls(self, error, flags, setup, arm):
         idle = self.motion is None and self.parking_phase is None and self.batch_name is None
@@ -763,6 +803,8 @@ class RingDebugPanel(QWidget):
         self.capture_uv.setEnabled(idle and self.at_parking_view and fresh_sample)
         self.store_parking.setEnabled(idle)
         self.position.setEnabled(self.base_ready and fresh_sample)
+        self.test_x.setEnabled(self.position.isEnabled())
+        self.test_y.setEnabled(self.position.isEnabled())
         self.align.setEnabled(self.base_ready and self.positioned and fresh_sample)
         self.position.setToolTip("按 2 号靶心的像素偏差平移底盘" if self.base_ready else
                                  "需两块 32 就绪，机械臂空爪到对车观察位")
@@ -809,7 +851,7 @@ class RingDebugPanel(QWidget):
         if self.parking_phase is not None:
             self.stop_motion()
 
-    def save_config(self, points):
+    def save_config(self, points, *, directions=None):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             pending = self.path.with_suffix(".tmp")
@@ -821,7 +863,8 @@ class RingDebugPanel(QWidget):
                 "parking_uv": [field.value() for field in self.parking_uv],
                 "parking_tolerance": [field.value() for field in self.parking_tolerance],
                 "parking_gains": [field.value() for field in self.parking_gains],
-                "parking_directions": [field.currentData() for field in self.parking_directions],
+                "parking_directions": (directions if directions is not None else
+                                       [field.currentData() for field in self.parking_directions]),
                 "tray_pose": [field.value() for field in self.tray_fields],
                 "batch_targets": [choice.currentData() for choice in self.batch_targets],
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
