@@ -15,7 +15,7 @@
  */
 #define ARM_HOME1_DIRECTION 0U
 #define ARM_HOME2_DIRECTION 0U
-#define ARM_HOME1_SPEED_RPM 500U             /* 升降回零速度，转/分。 */
+#define ARM_HOME1_SPEED_RPM 1500U             /* 升降回零速度，转/分。 */
 #define ARM_HOME2_SPEED_RPM 100U             /* 伸缩回零速度，转/分。 */
 #define ARM_HOME1_CURRENT_MA 200U            /* 升降找零阈值，毫安。 */
 #define ARM_HOME2_CURRENT_MA 200U            /* 伸缩找零阈值，毫安。 */
@@ -183,7 +183,7 @@
 #define ARM_BENCH_DOWN_MM 0.0f   /* 抓取台架观察位保持在回零最高点。 */
 #define ARM_BENCH_OBSERVE_ANGLE_DEG ARM_PICK_PLACE_KEY2_ANGLE_DEG /* 相对标定零点的绝对角度。 */
 #define ARM_BENCH_OBSERVE_SPEED_DEG_S ARM_PICK_PLACE_GIMBAL_DEG_S
-#define ARM_BENCH_LIFT_RPM 500U
+#define ARM_BENCH_LIFT_RPM 1500U
 #define ARM_BENCH_EXTEND_RPM 300U
 #define ARM_BENCH_OVERLAP_FINAL_DEG 5.0f /* 转向接近目标时提前完成剩余伸出。 */
 #define ARM_BENCH_OVERLAP_LARGE_TURN_DEG 60.0f /* 大转角过半后允许短伸。 */
@@ -209,7 +209,6 @@
 #define ARM_BENCH_DEADBAND_PX 4.0f
 #define ARM_BENCH_SAMPLE_MAX_AGE_MS 500U
 #define ARM_BENCH_Z_HEARTBEAT_MS 650U
-#define ARM_BENCH_Z_TIMEOUT_MS 8000U
 #define ARM_BENCH_STILL_PX 2
 #define ARM_BENCH_STILL_MS 250U
 #define ARM_BENCH_PICK_WAIT_MS 5000U
