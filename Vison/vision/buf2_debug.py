@@ -12,14 +12,15 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from Vison.vision.fixed_pick_debug import MOTION_ERRORS
+from Vison.vision.fixed_pick_debug import MOTION_ERRORS, SETUP_FAILURE_REASONS
 from Vison.vision.material_colors import MATERIAL_COLORS
 from Vison.vision.parking_control import ParkingControl
 from Vison.vision.ring_debug import TABLE_ABOVE_Z_MM
 from Vison.vision.task_code import parse_task_code
 from Vison.vision.uart_protocol import (
-    BENCH_CLAW_OPEN, SETUP_ABOVE, SETUP_ARM_READY, SETUP_BASE_READY, SETUP_BUSY,
-    SETUP_DONE, SETUP_FAULT, SETUP_JOG, SETUP_NUDGE, SETUP_PARK_VIEW,
+    BENCH_CLAW_OPEN, SETUP_ARM_READY, SETUP_BASE_READY, SETUP_BUSY,
+    SETUP_DONE, SETUP_FAULT,
+    SETUP_FIXED_STORE_PREVIEW, SETUP_NUDGE, SETUP_PARK_VIEW,
     SETUP_PLACE, SETUP_STOP, SETUP_TRAY_PICK,
 )
 
@@ -54,9 +55,11 @@ class Buf2Panel(QWidget):
         flow_box = QGroupBox("BUF2 流程测试")
         flow = QFormLayout(flow_box)
         self.view = QPushButton("到观察位")
+        self.view.setToolTip("空爪到位后可追踪底料，夹着物料也可回观察位")
         self.track = QPushButton("追踪 2 号底料")
         self.stop = QPushButton("停止")
         self.take = QPushButton("取仓")
+        self.take.setToolTip("托盘转到选中仓，夹取后带料回 BUF2 观察位")
         self.place = QPushButton("堆叠放置")
         self.single = QPushButton("堆叠 1 件")
         self.batch = QPushButton("连续堆叠 3 件")
@@ -131,8 +134,8 @@ class Buf2Panel(QWidget):
         self.point_panel = QGroupBox("堆叠点位")
         points = QFormLayout(self.point_panel)
         self.point_fields = self.pose_fields(points, (90, 32, 0), "堆叠 Z (mm)")
-        self.point_fields[2].setSpecialValueText("待示教")
         self.preview_depth = QPushButton("到堆叠高度")
+        self.preview_depth.setToolTip("走到选定点位并保持夹爪状态。Z 为 0 时到最高位。")
         self.save_point = QPushButton("保存当前点位")
         row = QHBoxLayout()
         row.addWidget(self.preview_depth)
@@ -142,8 +145,10 @@ class Buf2Panel(QWidget):
 
         self.tray_panel = QGroupBox("仓口设置")
         tray = QFormLayout(self.tray_panel)
-        self.tray_fields = self.pose_fields(tray, fixed_panel.store_point, "出仓抓取 Z (mm)")
-        self.sync_tray = QPushButton("读取原料区存储位")
+        self.tray_fields = self.pose_fields(
+            tray, self.values(ring_panel.tray_fields[:3]), "出仓抓取 Z (mm)",
+        )
+        self.sync_tray = QPushButton("读取加工区仓口")
         self.save_tray = QPushButton("保存仓口")
         row = QHBoxLayout()
         row.addWidget(self.sync_tray)
@@ -164,7 +169,7 @@ class Buf2Panel(QWidget):
         self.preview_depth.clicked.connect(self.try_depth)
         self.save_view.clicked.connect(self.save)
         self.save_point.clicked.connect(self.save_stack_point)
-        self.sync_tray.clicked.connect(self.load_tray_from_fixed)
+        self.sync_tray.clicked.connect(self.load_tray_from_ring)
         self.save_tray.clicked.connect(self.save_tray_pose)
         self.target.currentIndexChanged.connect(self.select_point)
         self.task_input.editingFinished.connect(self.settings_changed)
@@ -262,9 +267,10 @@ class Buf2Panel(QWidget):
     def save_tray_pose(self):
         self.save(tray=self.values(self.tray_fields))
 
-    def load_tray_from_fixed(self):
-        for field, value in zip(self.tray_fields, self.fixed_panel.store_point):
-            field.setValue(value)
+    def load_tray_from_ring(self):
+        for field, source in zip(self.tray_fields, self.ring_panel.tray_fields):
+            field.setValue(source.value())
+        self.message.setText("已读取加工区的出仓点")
 
     def select_point(self):
         number = self.target.currentData()
@@ -346,7 +352,12 @@ class Buf2Panel(QWidget):
         self.apply_light()
         self.observing = True
         self.preview_requested.emit()
-        self.command(SETUP_PARK_VIEW, self.values(self.view_fields), "到 BUF2 观察位")
+        pose = self.values(self.view_fields)
+        snapshot, _ = self.session.status_snapshot()
+        if snapshot and not snapshot[1].flags & BENCH_CLAW_OPEN:
+            self.command(SETUP_FIXED_STORE_PREVIEW, pose, "带料回 BUF2 观察位")
+        else:
+            self.command(SETUP_PARK_VIEW, pose, "到 BUF2 观察位")
 
     def start_tracking(self):
         if self.target_color() is None:
@@ -390,20 +401,28 @@ class Buf2Panel(QWidget):
         pose = self.values(self.tray_fields)
         if pose[2] <= 0:
             raise ValueError("请填写出仓抓取 Z")
-        return SETUP_TRAY_PICK, pose, slot, f"从 {slot} 号仓取料"
+        return SETUP_TRAY_PICK, pose, slot, f"从 {slot} 号仓取料 · 出仓 Z {pose[2]:g} mm"
 
     def take_piece(self):
         try:
-            action, pose, slot, label = self.take_step(self.slot.currentData())
+            take = self.take_step(self.slot.currentData())
         except ValueError as exc:
             self.message.setText(str(exc))
             return
-        self.command(action, pose, label, slot=slot)
+        # 使用可带料移动的指令，普通观察位指令要求空爪。
+        self.steps.extend((
+            take,
+            (SETUP_FIXED_STORE_PREVIEW, self.values(self.view_fields), None, "带料回 BUF2 观察位"),
+        ))
+        self.apply_light()
+        self.observing = True
+        self.preview_requested.emit()
+        self.advance()
 
     def try_depth(self):
         pose = self.values(self.point_fields)
-        self.steps.append((SETUP_JOG, pose, None, "到堆叠高度 · 保持夹爪"))
-        self.command(SETUP_ABOVE, (*pose[:2], 0), "先到堆叠点上方")
+        self.command(SETUP_FIXED_STORE_PREVIEW, pose,
+                     f"到 {self.target.currentData()} 号堆叠高度 · Z {pose[2]:g} mm")
 
     def place_piece(self):
         self.run_stack()
@@ -460,7 +479,16 @@ class Buf2Panel(QWidget):
         setup = snapshot[1] if snapshot and now - snapshot[0] < 0.8 else None
         if self.motion:
             request, sent, action, label = self.motion
-            if setup and snapshot[0] >= sent and setup[0] == request and setup[1] != SETUP_BUSY:
+            finished = setup and snapshot[0] >= sent and setup[0] == request and setup[1] != SETUP_BUSY
+            if finished and action == SETUP_TRAY_PICK and setup[1] == SETUP_DONE:
+                feedback, _ = self.session.status_snapshot()
+                # 状态查询先回动作结果，再回夹爪状态。等待本次完成后的夹爪反馈。
+                finished = feedback is not None and feedback[0] >= snapshot[0]
+                if finished and feedback[1].flags & BENCH_CLAW_OPEN:
+                    self.cancel(f"{label} · 32 仍报告张爪，后续动作已取消")
+                    self.controls(setup, feedback[1])
+                    return
+            if finished:
                 self.motion = None
                 if setup[1] != SETUP_DONE:
                     reason = (MOTION_ERRORS.get(setup[2] >> 4, "运动故障")
@@ -479,8 +507,13 @@ class Buf2Panel(QWidget):
                     self.advance()
                 else:
                     self.message.setText(f"{label} · 32 动作完成")
-            elif setup is None or (action == SETUP_NUDGE and now - sent > 2):
+            elif snapshot is None:
+                self.cancel(f"{label} · 串口断开，请核对实际料位")
+            elif action == SETUP_NUDGE and (setup is None or now - sent > 2):
                 self.cancel(f"{label} · 无完成回执，已停止", send_stop=True)
+            else:
+                detail = "等待串口状态更新" if setup is None else "等待 32 完成"
+                self.message.setText(f"{label} · {detail}")
         if self.at_view and self.motion is None:
             self.observe_center(result, now, setup)
         self.controls(setup, arm)
@@ -543,20 +576,23 @@ class Buf2Panel(QWidget):
         for widget in (self.observation_panel, self.tracking_panel, self.point_panel, self.tray_panel,
                        self.target, self.slot, self.task_input):
             widget.setEnabled(idle)
-        self.view.setEnabled(ready and claw_open)
+        self.view.setEnabled(ready)
         self.track.setEnabled(ready and claw_open and self.at_view and self.target_color() is not None)
         self.stop.setEnabled(bool(self.session and (not idle or (setup and setup[1] == SETUP_BUSY))))
         self.capture_uv.setEnabled(idle and self.at_view and self.center is not None
                                    and len(self.samples) >= self.frame_count.value())
         self.take.setEnabled(ready and claw_open)
         self.place.setEnabled(ready and not claw_open)
-        self.preview_depth.setEnabled(ready and self.point_fields[2].value() > TABLE_ABOVE_Z_MM)
+        self.preview_depth.setEnabled(ready)
         self.single.setEnabled(ready and claw_open)
         self.batch.setEnabled(ready and claw_open)
         if self.session is None:
             text = "机械臂串口未启用"
         elif not idle:
             text = "正在执行 BUF2 测试"
+        elif (setup and setup[1] == SETUP_FAULT and arm and setup[2] >> 4 in (0, 11)
+              and arm.reason in SETUP_FAILURE_REASONS):
+            text = f"机械臂 32 · {SETUP_FAILURE_REASONS[arm.reason]}"
         elif ready:
             text = "机械臂 32 已就绪"
         else:

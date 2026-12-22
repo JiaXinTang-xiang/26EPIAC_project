@@ -56,6 +56,9 @@ int Motor_TurnTo(float target_yaw_deg);
 /* 转弯停稳后的低速补角，非零ccw为逆时针。由运动任务周期调用并负责停轮。
  * 例：Motor_TrimHeading(error_deg > 0.0f)，返回四轮发送结果。 */
 HAL_StatusTypeDef Motor_TrimHeading(uint8_t ccw);
+/* 台架短步直接发平移轮速，单位RPM，前进/左移为正。仅运动任务调用并负责停轮。
+ * 例：Motor_MovePlanar(0.0f, RUNMAP_APPROACH_RPM) 向左短移。 */
+HAL_StatusTypeDef Motor_MovePlanar(float forward_rpm, float left_rpm);
 
 /**
  * @brief  锁定绝对目标航向（当前实测HWT101顺时针减小、逆时针增大），开始新的直行航向控制段

@@ -311,6 +311,29 @@ void HeadingHold_GetWheelTargets(float *right_rpm, float *left_rpm)
     taskEXIT_CRITICAL();
 }
 
+/* 航向控制和台架短步共用四轮分配。此函数只投递当前周期的速度。 */
+static HAL_StatusTypeDef Motor_SendPlanar(float forward_rpm, float left_rpm, float correction,
+                                          float wheel[4])
+{
+    wheel[0] = forward_rpm + left_rpm - correction;
+    wheel[1] = forward_rpm - left_rpm - correction;
+    wheel[2] = forward_rpm + left_rpm + correction;
+    wheel[3] = forward_rpm - left_rpm + correction;
+    for (uint8_t i = 0U; i < 4U; i++)
+    {
+        uint8_t dir = wheel[i] >= 0.0f ? (i < 2U ? 1U : 0U) : (i < 2U ? 0U : 1U);
+        HAL_StatusTypeDef sent = StepMotor_SpeedMode_Run((u8)(i + 1U), dir, 3U, fabsf(wheel[i]));
+        if (sent != HAL_OK) return sent;
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef Motor_MovePlanar(float forward_rpm, float left_rpm)
+{
+    float wheel[4];
+    return Motor_SendPlanar(forward_rpm, left_rpm, 0.0f, wheel);
+}
+
 /**
  * @brief 车体基础平移与原航向PID合成；仅Runmap运动任务调用。
  * @note ID1右前、2右后、3左后、4左前；已确认左横移方向码为1/0/0/1。
@@ -321,8 +344,6 @@ void HeadingHold_GetWheelTargets(float *right_rpm, float *left_rpm)
 HAL_StatusTypeDef HeadingHold_UpdatePlanar(float forward_rpm, float left_rpm)
 {
     float magnitude, correction, limit, wheel[4];
-    uint8_t i, dir;
-    HAL_StatusTypeDef result = HAL_OK;
     if (left_rpm == 0.0f && forward_rpm >= 0.0f)
         return HeadingHold_UpdateForward(forward_rpm); // 已验证的正向直行完全走原实现
     magnitude = fabsf(forward_rpm) + fabsf(left_rpm);
@@ -341,15 +362,11 @@ HAL_StatusTypeDef HeadingHold_UpdatePlanar(float forward_rpm, float left_rpm)
     heading_hold_pid.max_out = limit;
     correction = PID_calc(&heading_hold_pid, 0.0f, heading_hold_error_deg);
     if (fabsf(heading_hold_error_deg) <= HEADING_HOLD_DEADBAND_DEG) correction = 0.0f;
-    wheel[0] = forward_rpm + left_rpm - correction;
-    wheel[1] = forward_rpm - left_rpm - correction;
-    wheel[2] = forward_rpm + left_rpm + correction;
-    wheel[3] = forward_rpm - left_rpm + correction;
-    for (i = 0U; i < 4U; i++)
+    HAL_StatusTypeDef result = Motor_SendPlanar(forward_rpm, left_rpm, correction, wheel);
+    if (result != HAL_OK)
     {
-        dir = wheel[i] >= 0.0f ? (i < 2U ? 1U : 0U) : (i < 2U ? 0U : 1U);
-        result = StepMotor_SpeedMode_Run((u8)(i + 1U), dir, 3U, fabsf(wheel[i]));
-        if (result != HAL_OK) { HeadingHold_Stop(); return result; }
+        HeadingHold_Stop();
+        return result;
     }
     taskENTER_CRITICAL();
     heading_hold_correction_rpm = correction;
